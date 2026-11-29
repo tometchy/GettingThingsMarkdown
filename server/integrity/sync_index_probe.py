@@ -27,6 +27,9 @@ from sync_identity import DEVICE_ID, require, validate_config, verify_device
 LIMIT=4*1024*1024
 MAX_PROBE_FILES=10000
 IDENTITY=("config.xml","cert.pem","key.pem")
+# Syncthing protocol.FlagLocalReceiveOnly (1<<3) is included in IsInvalid.
+# It means a locally changed receive-only item, NOT a transferable entry.
+RECEIVE_ONLY=8
 
 
 def isolated():
@@ -58,6 +61,23 @@ def tree(root):
             names.append(path.relative_to(root).as_posix())
             require(len(names)<=MAX_PROBE_FILES,"index_probe_file_limit")
     return sorted(names)
+
+
+def classify(local,name):
+    require(isinstance(local,dict),"index_probe_missing_entry")
+    require(local.get("name")==name and local.get("type")=="FILE_INFO_TYPE_FILE"
+            and local.get("deleted") is False and local.get("ignored") is False
+            and local.get("mustRescan") is False,"index_probe_wrong_entry")
+    flags=local.get("localFlags")
+    require(type(flags) is int and flags>=0 and type(local.get("invalid")) is bool,
+            "index_probe_unknown_flags")
+    # Only these two precise observations are expected. Never silently
+    # accept corruption, ignored entries, unknown flags or other invalidity.
+    if flags==0 and local["invalid"] is False:
+        return "valid"
+    if flags==RECEIVE_ONLY and local["invalid"] is True:
+        return "receive_only_pending"
+    raise RecoveryError("index_probe_unexpected_flags_"+str(flags)[:10])
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -131,13 +151,13 @@ def probe(root,identity,device,folder,timeout=120):
                     and status["pullErrors"]==0,"index_probe_folder_not_clean")
             indexed=0
             locally_changed=0
+            valid=0
             for name in names:
                 local=api("db/file",{"folder":folder,"file":name}).get("local")
-                require(isinstance(local,dict) and local.get("name")==name
-                        and local.get("deleted") is False and not local.get("invalid")
-                        and not local.get("ignored"),"index_probe_missing_or_invalid_entry")
+                classification=classify(local,name)
                 indexed+=1
-                locally_changed+=bool(local.get("localFlags",0))
+                locally_changed+=classification=="receive_only_pending"
+                valid+=classification=="valid"
             connections=api("system/connections")["connections"]
             require(not any(v.get("connected") for v in connections.values()),
                     "index_probe_unexpected_peer")
@@ -145,6 +165,8 @@ def probe(root,identity,device,folder,timeout=120):
             readonly(root)
             require(tree(root)==names,"index_probe_tree_changed")
             return {"state":"offline_index_observed","filesIndexed":indexed,
+                    "validEntries":valid,"receiveOnlyPendingEntries":locally_changed,
+                    "indexReadyForActivation":False,
                     "entriesWithLocalFlags":locally_changed,
                     "receiveOnlyChangedFiles":status.get("receiveOnlyChangedFiles"),
                     "localDeleted":status["localDeleted"],"peerConnections":0,
