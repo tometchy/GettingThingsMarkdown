@@ -62,6 +62,7 @@ def status(hold):
 def record_anchor(s,manifest,generation,now):
     """Called inside the existing dual-attested anchor transaction."""
     holds=s.get("retentionHolds",{})
+    require(type(now) is int and now>0,"invalid_retention_clock")
     # Reserved namespace cannot be introduced through an arbitrary push
     # and then mistakenly interpreted as a witness-authorized hold.
     expected={h["ref"]:h for h in holds.values()}
@@ -73,6 +74,7 @@ def record_anchor(s,manifest,generation,now):
         ref=hold["ref"]
         if hold["protectedSinceUnix"] is not None:
             require(manifest.get(ref)==hold["oid"],"confirmed_retention_root_missing")
+            require(now>=hold["protectedSinceUnix"],"retention_clock_rollback")
         elif ref in manifest:
             require(manifest[ref]==hold["oid"],"retention_root_mismatch")
             hold["protectedSinceUnix"]=now
