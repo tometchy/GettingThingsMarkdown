@@ -362,13 +362,32 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(crypto.RecoveryError,"challenge_stale"):
             final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
 
-    def test_frozen_final_anchor_requires_stop_proofs_and_protects_refs(self):
+    def test_frozen_final_anchor_requires_stop_proofs(self):
         self.prepare_migration()
         with self.assertRaisesRegex(crypto.RecoveryError,"frozen_anchor"):
             final_anchor.challenge(self.w,TENANT)
         fence.freeze(self.w,TENANT,"migration-test")
         with self.assertRaisesRegex(crypto.RecoveryError,"frozen_anchor"):
             final_anchor.challenge(self.w,TENANT)
+
+    def test_frozen_final_anchor_rejects_deleted_protected_ref(self):
+        self.frozen_handoff_fixture()
+        before=self.w.status(TENANT)
+        ch=final_anchor.challenge(self.w,TENANT)
+        a,b=self.final_anchor_scans(ch)
+        self.git("update-ref","-d","refs/gtmd/protected/hold")
+        with self.assertRaisesRegex(crypto.RecoveryError,"previous_ref_missing"):
+            self.attest(ch,"sync")
+        # Witness independently rejects even two signed manifests that
+        # omit a protected ref, regardless of the agent's claim.
+        proofs=[]
+        for role,proof in (("sync",a),("history",b)):
+            payload={**proof["payload"],"refs":dict(proof["payload"]["refs"])}
+            del payload["refs"]["refs/gtmd/protected/hold"]
+            proofs.append(crypto.sign(payload,self.keys[role]))
+        with self.assertRaisesRegex(crypto.RecoveryError,"protected_ref_changed"):
+            final_anchor.finalize(self.w,TENANT,ch,*proofs,apply=True)
+        self.assertEqual(self.w.status(TENANT),before)
 
     def test_monotonic_anchor_restart_and_replay(self):
         ch=self.w.challenge(TENANT,"anchor")
