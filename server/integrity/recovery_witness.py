@@ -383,6 +383,11 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("initialize")
+    sub.add_parser("frozen-anchor-challenge")
+    c = sub.add_parser("finalize-frozen-anchor")
+    for name in ("challenge","sync","history"):
+        c.add_argument(name)
+    c.add_argument("--apply-development",action="store_true")
     c = sub.add_parser("plan-provider-migration")
     c.add_argument("role", choices=ROLES)
     c.add_argument("target_inventory")
@@ -439,6 +444,13 @@ def main():
         tenant = args.tenant
         if args.cmd == "initialize":
             result = w.initialize(tenant)
+        elif args.cmd == "frozen-anchor-challenge":
+            from frozen_anchor import challenge
+            result = challenge(w,tenant)
+        elif args.cmd == "finalize-frozen-anchor":
+            from frozen_anchor import finalize
+            result = finalize(w,tenant,decode(read(args.challenge)),decode(read(args.sync)),
+                              decode(read(args.history)),apply=args.apply_development)
         elif args.cmd == "plan-provider-migration":
             from provider_migration import plan
             result = plan(w, tenant, args.role, decode(read(args.target_inventory)), args.generation, frozen=args.frozen)
