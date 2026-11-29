@@ -164,13 +164,19 @@ def main():
     backend = p.add_mutually_exclusive_group(required=True)
     backend.add_argument("--state-dir")
     backend.add_argument("--etcd-config")
-    p.add_argument("--watermark-dir", help="Independent durable directory; required for rollback-guarded etcd mode")
+    p.add_argument("--watermark-dir", help="Independent durable directory for etcd rollback protection")
+    p.add_argument("--allow-unwatermarked-development", action="store_true",
+                   help="Explicitly unsafe etcd development mode only")
     p.add_argument("--coordinator-fingerprint", action="append", required=True)
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8443)
     args = p.parse_args()
     from witness_etcd import EtcdStore
     store = EtcdStore.from_config(args.etcd_config) if args.etcd_config else None
+    require(not args.etcd_config or bool(args.watermark_dir) != args.allow_unwatermarked_development,
+            "etcd_requires_watermark_or_explicit_development_override")
+    require(not args.allow_unwatermarked_development or bool(args.etcd_config),
+            "development_override_requires_etcd")
     if args.watermark_dir:
         require(store is not None, "watermark_requires_etcd")
         from witness_watermark import WatermarkedStore
