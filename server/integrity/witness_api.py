@@ -18,6 +18,9 @@ from recovery_crypto import RecoveryError, canonical, decode, MAX
 from recovery_witness import Witness, config, require, TENANT
 
 
+RETENTION_ACTIONS={"retention-intent-open","retention-intent-cancel","retention-intent-status","retention-incident-extend"}
+
+
 def dispatch(witness, data):
     require(isinstance(data, dict) and isinstance(data.get("tenant"), str)
             and TENANT.fullmatch(data["tenant"]), "invalid_request")
@@ -32,9 +35,26 @@ def dispatch(witness, data):
               "freeze-writers": {"incident"}, "confirm-writer-stop": {"role","evidence"},
               "cutover-status": set(), "plan-repair": {"incident","targetRole","targetPvcUid"},
               "resume-challenge": set(), "resume-freeze": set(),
-              "reserve-retention": {"holdId","generation"}, "retention-status": {"holdId"}}
+              "reserve-retention": {"holdId","generation"}, "retention-status": {"holdId"},
+              "retention-intent-open": {"holdId","pathDigest"}, "retention-intent-cancel": {"holdId","pathDigest"},
+              "retention-intent-status": {"holdId","pathDigest"}, "retention-incident-extend": {"untilUnix"}}
     require(isinstance(operation, str) and operation in fields and set(data) == base | fields[operation],
             "invalid_request_fields")
+    if operation in RETENTION_ACTIONS:
+        from retention_protection import open_intent,cancel_intent,intent_status,extend_incident,HOLD_ID,PATH_DIGEST
+        if operation=="retention-incident-extend":
+            return extend_incident(witness,tenant,data["untilUnix"])
+        hold_id,path_digest=data["holdId"],data["pathDigest"]
+        require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
+                and isinstance(path_digest,str) and PATH_DIGEST.fullmatch(path_digest),"invalid_retention_intent")
+        if operation=="retention-intent-open":
+            return open_intent(witness,tenant,hold_id,path_digest)
+        if operation=="retention-intent-cancel":
+            return cancel_intent(witness,tenant,hold_id,path_digest)
+        s=witness.status(tenant)
+        h=s.get("retentionHolds",{}).get(hold_id)
+        require(h is not None and h.get("intent",{}).get("pathDigest")==path_digest,"retention_intent_missing")
+        return intent_status(s,h)
     if operation == "reserve-retention":
         from retention_protection import reserve
         return reserve(witness,tenant,data["holdId"],data["generation"])
@@ -119,7 +139,9 @@ class BoundedServer(ThreadingHTTPServer):
             self.slots.release()
 
 
-def make_server(address, tls, witness, fingerprints):
+def make_server(address, tls, witness, fingerprints, retention_fingerprints=None):
+    retention_fingerprints=set(retention_fingerprints or ())
+    require(not set(fingerprints)&retention_fingerprints and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in retention_fingerprints),"invalid_retention_certificate_fingerprint")
     require(bool(fingerprints) and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in fingerprints),
             "invalid_coordinator_certificate_fingerprint")
     class Handler(BaseHTTPRequestHandler):
@@ -145,13 +167,18 @@ def make_server(address, tls, witness, fingerprints):
                 # Drain only a bounded valid request before rejecting a
                 # CA-valid but unapproved cert, avoiding TCP reset on unread
                 # payload. Never parse or dispatch unauthorized requests.
-                if not cert or hashlib.sha256(cert).hexdigest() not in fingerprints:
+                fp=hashlib.sha256(cert).hexdigest() if cert else None
+                if fp not in fingerprints and fp not in retention_fingerprints:
                     self.send_json(403, {"error": "coordinator_not_authorized"})
                     return
                 if self.path != "/v1/recovery":
                     self.send_json(404, {"error": "not_found"})
                     return
-                self.send_json(200, dispatch(witness, decode(raw)))
+                data=decode(raw)
+                if fp in retention_fingerprints and (not isinstance(data,dict) or data.get("action") not in RETENTION_ACTIONS):
+                    self.send_json(403,{"error":"retention_client_scope_denied"})
+                    return
+                self.send_json(200, dispatch(witness, data))
             except (RecoveryError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 self.send_json(409, {"error": str(exc) if isinstance(exc, RecoveryError) else "invalid_request"})
             except OSError:
@@ -179,6 +206,7 @@ def main():
     p.add_argument("--allow-unwatermarked-development", action="store_true",
                    help="Explicitly unsafe etcd development mode only")
     p.add_argument("--coordinator-fingerprint", action="append", required=True)
+    p.add_argument("--retention-client-fingerprint",action="append",default=[])
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8443)
     args = p.parse_args()
@@ -194,7 +222,7 @@ def main():
         store = WatermarkedStore(store, args.watermark_dir)
     w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
     tls = tls_context(args.cert, args.tls_key, args.client_ca)
-    with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint)) as server:
+    with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint)) as server:
         server.serve_forever()
 
 
