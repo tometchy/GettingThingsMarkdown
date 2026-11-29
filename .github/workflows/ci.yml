@@ -114,7 +114,7 @@ jobs:
         run: |
           root=$(mktemp -d)
           chmod 0777 "$root"
-          if docker run --rm --network none -v "$root:/data" -e GTM_WRITER_FENCE_MODE=required -e GTM_RECOVERY_LAYOUT=git-only -e GTM_SYNCTHING_API_KEY=test -e GTM_GIT_URL=https://invalid.example/git -e GTM_GIT_PASSWORD=test --entrypoint sh gtm/sync:ci /usr/local/bin/entrypoint.sh; then
+          if docker run --rm --network none --workdir / -v "$root:/data" -e GTM_WRITER_FENCE_MODE=required -e GTM_RECOVERY_LAYOUT=git-only -e GTM_SYNCTHING_API_KEY=test -e GTM_GIT_URL=https://invalid.example/git -e GTM_GIT_PASSWORD=test --entrypoint sh gtm/sync:ci /usr/local/bin/entrypoint.sh; then
             echo "Strict startup unexpectedly succeeded" >&2; exit 1
           fi
           test -z "$(ls -A "$root")"
