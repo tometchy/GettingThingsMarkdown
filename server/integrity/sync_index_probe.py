@@ -25,6 +25,7 @@ from recovery_crypto import RecoveryError
 from sync_identity import DEVICE_ID, require, validate_config, verify_device
 
 LIMIT=4*1024*1024
+MAX_PROBE_FILES=10000
 IDENTITY=("config.xml","cert.pem","key.pem")
 
 
@@ -42,8 +43,11 @@ def tree(root):
     require(marker.is_dir() and not marker.is_symlink()
             and not any(marker.iterdir()),"index_probe_requires_empty_marker")
     names=[]
-    for current,dirs,files in os.walk(root,followlinks=False):
+    for current,dirs,files in os.walk(root,followlinks=False,
+            onerror=lambda exc: (_ for _ in ()).throw(exc)):
         current=Path(current)
+        readonly(current)
+        require(current.stat().st_dev==root.stat().st_dev,"unexpected_index_tree_mount")
         if current==root:
             dirs.remove(".stfolder")
         for name in dirs:
@@ -52,6 +56,7 @@ def tree(root):
             path=current/name
             require(stat.S_ISREG(path.lstat().st_mode),"unsafe_index_tree_file")
             names.append(path.relative_to(root).as_posix())
+            require(len(names)<=MAX_PROBE_FILES,"index_probe_file_limit")
     return sorted(names)
 
 
@@ -116,7 +121,10 @@ def probe(root,identity,device,folder,timeout=120):
             require(status["myID"]==device,"index_probe_device_changed")
             # Explicit scan waits for the native initial scan and then runs
             # a full scan. No calls to revert, reset or override.
-            api("db/scan",{"folder":folder},post=True)
+            try:
+                api("db/scan",{"folder":folder},post=True)
+            except urllib.error.HTTPError as exc:
+                raise RecoveryError("index_probe_scan_http_"+str(exc.code)) from None
             status=api("db/status",{"folder":folder})
             require(status["state"]=="idle" and not status.get("error")
                     and status["localDeleted"]==0 and status["localSymlinks"]==0
