@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Logical retention roots in the existing two Git replicas.
+
+No third object copy, destructive action, automatic release or WORM
+claim. Witness reservation plus dual anchor evidence is only a logical
+protection layer; independent provider enforcement is still required.
+"""
+import argparse
+import json
+from pathlib import Path
+import re
+import time
+
+from recovery_crypto import RecoveryError, decode, read, sign, verify
+from recovery_witness import require, TENANT, OID
+from git_integrity import IntegrityError, complete_repo, git, refs
+
+MIN_SECONDS=7*24*3600
+TICKET_SECONDS=900
+MAX_HOLDS=64
+HOLD_ID=re.compile(r"[a-f0-9]{32}\Z")
+PREFIX="refs/gtmd/protected/retention-"
+MAIN="refs/heads/main"
+
+
+def reserve(w,tenant,hold_id,expected_generation):
+    """Coordinator request, never user purge authorization."""
+    require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
+            and type(expected_generation) is int and expected_generation>0,
+            "invalid_retention_request")
+    with w.transaction(tenant) as s:
+        require(s["generation"]==expected_generation and s["repair"] is None
+                and s["challenge"] is None and s.get("writerFence",{}).get("phase")=="open",
+                "retention_requires_current_open_anchor")
+        holds=s.setdefault("retentionHolds",{})
+        existing=holds.get(hold_id)
+        if existing is None:
+            require(len(holds)<MAX_HOLDS,"retention_hold_limit")
+            ref=PREFIX+hold_id
+            require(ref not in s["refs"],"retention_ref_already_exists")
+            existing={"holdId":hold_id,"ref":ref,"oid":s["refs"][MAIN],
+                      "sourceGeneration":s["generation"],"sourceAnchorDigest":s["anchorDigest"],
+                      "protectedSinceUnix":None,"notBeforeUnix":None,"confirmedGeneration":None}
+            holds[hold_id]=existing
+        if existing["protectedSinceUnix"] is not None:
+            return status(existing)
+        now=w.now()
+        return {"state":"retention_reserved","ticket":sign({
+            "schema":1,"kind":"retention_root","tenant":tenant,"holdId":hold_id,
+            "ref":existing["ref"],"oid":existing["oid"],
+            "sourceGeneration":existing["sourceGeneration"],
+            "sourceAnchorDigest":existing["sourceAnchorDigest"],
+            "issuedUnix":now,"expiresUnix":now+TICKET_SECONDS},w.key),
+            "notBeforeUnix":None,"purgeAllowed":False,"independentRetentionVerified":False}
+
+
+def status(hold):
+    return {"state":"logical_retention_confirmed" if hold["protectedSinceUnix"] is not None else "retention_reserved",
+            **hold,"purgeAllowed":False,"independentRetentionVerified":False}
+
+
+def record_anchor(s,manifest,generation,now):
+    """Called inside the existing dual-attested anchor transaction."""
+    holds=s.get("retentionHolds",{})
+    require(type(now) is int and now>0,"invalid_retention_clock")
+    # Reserved namespace cannot be introduced through an arbitrary push
+    # and then mistakenly interpreted as a witness-authorized hold.
+    expected={h["ref"]:h for h in holds.values()}
+    for ref,oid in manifest.items():
+        if ref.startswith(PREFIX):
+            require(ref in expected and expected[ref]["oid"]==oid,
+                    "unreserved_or_substituted_retention_ref")
+    for hold in holds.values():
+        ref=hold["ref"]
+        if hold["protectedSinceUnix"] is not None:
+            require(manifest.get(ref)==hold["oid"],"confirmed_retention_root_missing")
+            require(now>=hold["protectedSinceUnix"],"retention_clock_rollback")
+        elif ref in manifest:
+            require(manifest[ref]==hold["oid"],"retention_root_mismatch")
+            hold["protectedSinceUnix"]=now
+            hold["notBeforeUnix"]=now+MIN_SECONDS
+            hold["confirmedGeneration"]=generation
+
+
+def inspect_ticket(envelope,key,tenant,now):
+    data=verify(envelope,key)
+    require(isinstance(data,dict) and set(data)=={"schema","kind","tenant","holdId","ref","oid",
+             "sourceGeneration","sourceAnchorDigest","issuedUnix","expiresUnix"}
+            and data["schema"]==1 and data["kind"]=="retention_root"
+            and isinstance(tenant,str) and TENANT.fullmatch(tenant) and data["tenant"]==tenant
+            and isinstance(data["holdId"],str) and HOLD_ID.fullmatch(data["holdId"])
+            and data["ref"]==PREFIX+data["holdId"] and isinstance(data["oid"],str)
+            and OID.fullmatch(data["oid"]) and type(data["sourceGeneration"]) is int
+            and data["sourceGeneration"]>0 and isinstance(data["sourceAnchorDigest"],str)
+            and re.fullmatch(r"[a-f0-9]{64}",data["sourceAnchorDigest"])
+            and type(data["issuedUnix"]) is int and type(data["expiresUnix"]) is int
+            and data["issuedUnix"]<=now<data["expiresUnix"]
+            and data["expiresUnix"]-data["issuedUnix"]==TICKET_SECONDS,
+            "invalid_or_expired_retention_ticket")
+    return data
+
+
+def install(repo,envelope,key,tenant,*,apply=False,now=None):
+    """Development-only local root creation, never release or rewrite.
+
+    Trusted host must independently establish the tenant/repository mapping
+    and writer exclusion for live use. This tool alone cannot do so.
+    """
+    data=inspect_ticket(envelope,key,tenant,int(time.time()) if now is None else now)
+    repo=Path(repo).resolve(strict=True)
+    complete_repo(repo)
+    before=refs(repo)
+    oid,ref=data["oid"],data["ref"]
+    require(MAIN in before and len(before[MAIN])==len(oid),"retention_main_missing_or_format")
+    require(git(repo,"cat-file","-t",oid,capture=True,timeout=60).strip()=="commit",
+            "retention_root_not_commit")
+    git(repo,"merge-base","--is-ancestor",oid,before[MAIN],timeout=60)
+    # Reject symbolic refs, including an existing alias to the same OID.
+    symbolic=git(repo,"for-each-ref","--format=%(refname) %(symref)",ref,capture=True,timeout=60)
+    require(all(not line.partition(" ")[2] for line in symbolic.splitlines()),
+            "symbolic_retention_ref")
+    if ref in before:
+        require(before[ref]==oid,"retention_ref_conflict")
+    elif apply:
+        # Native Git CAS, zero old OID means create only. No push and no
+        # changes to main, other refs, reflogs or object storage.
+        git(repo,"-c","core.hooksPath=/dev/null","update-ref","--no-deref",
+            ref,oid,"0"*len(oid),timeout=60)
+    if apply:
+        require(refs(repo).get(ref)==oid,"retention_root_not_installed")
+    return {"state":"logical_root_installed" if apply else "logical_root_verified",
+            "alreadyPresent":ref in before,"purgeAllowed":False,
+            "independentRetentionVerified":False}
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo",required=True)
+    p.add_argument("--ticket",required=True)
+    p.add_argument("--witness-public",required=True)
+    p.add_argument("--tenant",required=True)
+    p.add_argument("--apply-development",action="store_true")
+    a=p.parse_args()
+    try:
+        print(json.dumps(install(a.repo,decode(read(a.ticket)),a.witness_public,a.tenant,
+                                 apply=a.apply_development)))
+    except (RecoveryError,IntegrityError,OSError,ValueError,TypeError,KeyError) as exc:
+        print(json.dumps({"state":"blocked","reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError))
+                          else type(exc).__name__,"purgeAllowed":False}))
+        return 1
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

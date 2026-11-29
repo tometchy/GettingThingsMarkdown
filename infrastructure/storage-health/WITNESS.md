@@ -598,3 +598,51 @@ Unexpected invalid flags or missing entries fail the test. Do not
 revert, reset or override the engine or modify the export. Discard
 temporary DB and terminate the duplicate device. Real stale-peer and
 deletion reconnect, durable index placement and cutover remain gated.
+
+
+## Logical retention roots (development reference; independent WORM absent)
+
+The existing two Git object stores are sufficient for logical reachability:
+a protected ref adds only metadata, not a full copy or duplicate charge.
+The trusted coordinator reserves a random 32-hex holdId against the
+current open enrolled witness generation using reserve-retention
+(mTLS API {holdId,generation}; offline CLI reserve-retention ID GENERATION).
+This is NOT user password reauthorization or a purge intent.
+
+Witness returns a signed 15-minute retention_root ticket binding tenant,
+hold ID, exact anchored main commit, source generation and anchor digest.
+The trusted host may run retention_protection.py --repo ... --ticket ...
+--witness-public ... --tenant ... on each disposable test replica.
+Default verifies only; --apply-development creates the exact immutable
+ref via Git update-ref create-only CAS. It checks signature, tenant,
+expiry, local commit/ancestry, rejects symbolic or conflicting refs.
+No push, deletion, rewrite, extra clone or destructive command. The
+operator must independently establish tenant/repo mapping and isolation;
+there is no production host enrollment/admission adapter for this tool.
+
+The subsequent ordinary dual-attested anchor must include the exact
+reserved ref on both replicas. The same witness transaction records
+protectedSinceUnix, notBeforeUnix >= protectedSince + 7 days, and
+confirmedGeneration. Partial or disagreeing replicas cannot confirm.
+Unreserved or substituted retention refs are rejected; once confirmed
+the anchor cannot omit or alter the root even after the deadline.
+Clock regression relative to confirmed protection fails closed.
+The existing stage_rebuild and logical_history include these refs.
+Read-only retention-status {holdId} reports state, deadline and
+purgeAllowed=false, independentRetentionVerified=false. No release
+endpoint exists. A maximum of 64 holds per tenant bounds signed metadata.
+The prototype roots all history reachable from the selected main commit,
+not just selected user versions. It is deliberately not integrated into
+user purge, cancellation, holds, account deletion or production rollout.
+Before enabling, implement scoped candidate selection, actual independent
+retention, authenticated intent/hold/cancel and safe release/dual purge.
+
+Git refs are NOT independently immutable to a host root, service owner
+or provider with reinstall/cancel access. No claim that expiry permits
+destruction; cutover blockers are unchanged. Scaleway Dedibox and
+Worldstream bare-metal lifecycle documentation does not demonstrate
+provider-enforced immutable retention on their ordinary local disks.
+Independent IAM and break-glass separation can reduce risk but not
+defeat a compromised authority controlling both copies. Confirm storage
+guarantees and cost before selecting architecture; do not silently add
+S3 or a third full copy. See specification §15.
