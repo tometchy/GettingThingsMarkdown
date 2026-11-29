@@ -107,8 +107,8 @@ def plan(w,tenant,role,target,expected_generation):
         return sign(payload,w.key)
 
 
-def inspect(envelope,key,now):
-    p=verify(envelope,key)
+def inspect(envelope,key,now,*,private=False):
+    p=verify(envelope,key,private=private)
     require(isinstance(p,dict) and set(p)=={"schema","kind","tenant","role","oldCloud",
             "survivingCloud","target","generation","anchorDigest","trustDigest","epoch","refs",
             "retentionDigest","issuedUnix","expiresUnix","activationAllowed"}
@@ -158,7 +158,7 @@ def candidate(repo,envelope,witness_public,new_key,*,tenant,role,target,clock=ti
 def review(w,tenant,envelope,evidence,new_public):
     # Verify against the latest protected state, not just the historical
     # signature. A concurrent change makes the transaction fail closed.
-    p=verify(envelope,w.key,private=True)
+    p=inspect(envelope,w.key,w.now(),private=True)
     with w.transaction(tenant) as s:
         current=snapshot(s)
         require(p.get("tenant")==tenant and p.get("kind")=="provider_migration_preflight"
