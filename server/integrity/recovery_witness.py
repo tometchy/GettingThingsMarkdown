@@ -355,6 +355,7 @@ def main():
     backend = p.add_mutually_exclusive_group(required=True)
     backend.add_argument("--state-dir")
     backend.add_argument("--etcd-config")
+    p.add_argument("--watermark-dir", help="Independent durable directory; required for rollback-guarded etcd mode")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("initialize")
@@ -384,6 +385,10 @@ def main():
     try:
         from witness_etcd import EtcdStore
         store = EtcdStore.from_config(args.etcd_config) if args.etcd_config else None
+        if args.watermark_dir:
+            require(store is not None, "watermark_requires_etcd")
+            from witness_watermark import WatermarkedStore
+            store = WatermarkedStore(store, args.watermark_dir)
         w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
         tenant = args.tenant
         if args.cmd == "initialize":
