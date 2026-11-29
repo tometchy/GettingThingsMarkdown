@@ -118,7 +118,7 @@ etcd cluster, one voting member in A, B and the independent witness failure
 domain. Store only signed recovery metadata under /gtmd/recovery/v1/;
 no Git objects, data files, keys or third data copy. Configure mutual TLS
 for peers and clients, encryption/permissions and a prefix-scoped read/write
-identity for witness API; deny all other access. Use --etcd-config instead
+identity for witness API; deny all other access. Use --etcd-config together with --watermark-dir (see below) instead
 of --state-dir with JSON:
 
     {"endpoints":["https://etcd-a.internal:2379","https://etcd-b.internal:2379","https://etcd-w.internal:2379"],"ca":"/tls/ca.crt","cert":"/tls/client.crt","key":"/tls/client.key"}
@@ -514,3 +514,57 @@ after a rollback. Production provisioning must enforce the trusted
 mounts, entrypoint and host record lifecycle; History startup and
 replacement enrollment/cutover remain gated. The current implementation
 does not launch a new writer from a frozen incident.
+
+
+## External witness rollback watermark (development reference)
+
+A valid Ed25519 signature and a newer etcd mod_revision alone do not
+prove that a signed state is the latest. A restored snapshot could reopen
+a previously frozen writer. The etcd-backed witness CLI and API now
+require --watermark-dir, or the explicit unsafe development override
+--allow-unwatermarked-development (mutually exclusive). The local
+single-host state-dir backend remains a development reference.
+
+Provision an existing absolute private directory (0700, owned by the
+witness service UID) on independently durable storage OUTSIDE the etcd
+cluster snapshot/restore domain. Never mount it from an etcd data volume
+or include it in the same rollback procedure. The code checks ownership,
+permissions and paths, but cannot prove physical independence or
+provider IAM. All guarded writers must use the same authoritative
+directory/locks. This is a single trusted host/authority design; do not
+deploy separate API instances with divergent local watermark directories.
+Use the existing independent witness host; no additional resident
+service, customer data or second metadata database is introduced.
+
+WatermarkedStore wraps linearizable reads and CAS for every tenant
+transition, not just Git generation (also enrollment, lease issuance,
+freeze, repair and receipts). Each tenant has a private file with
+the exact SHA-256 of the current signed state and, during a transaction,
+the exact successor digest. The sequence is:
+1. Lock, check actual etcd state against the committed digest.
+2. Durably record the successor intent (file and directory fsync).
+3. CAS the signed state in etcd; read it back linearly.
+4. Durably commit the successor digest before returning success.
+
+On retry, only the exact prepared successor may complete a pending
+intent. Seeing the predecessor, missing or substituted state, even
+with valid signature and higher mod_revision, blocks reads and all
+mutations including permit issuance. A lost response before CAS or
+ambiguous conflict intentionally blocks; no automatic abort or
+reinitialization. If an operator has the exact latest signed value,
+restoring that exact value can recover the committed state (no
+automatic repair or rollback). A missing watermark with existing etcd
+state is rejected; missing both is distinguishable only by independent
+enrollment/provisioning records (remote initialize is prohibited).
+Fresh opt-in only; no migration/adoption of existing unguarded state.
+
+This does not protect against loss, tampering or rollback of the
+watermark itself, a compromised authority, bypass by unguarded writers,
+or simultaneous rollback of both stores. Do not claim production HA
+or independently immutable metadata yet. Availability is deliberately
+sacrificed on ambiguous transitions or unavailable watermark; existing
+permits expire under the PID1 guard. The future deployment must enforce
+single authority/shared durable lock semantics, independent IAM and
+restore policy, safe incident recovery and measured latency/IOPS
+(two small fsync-backed writes per successful mutation, including
+permit renewals). No paid storage is provisioned here.
