@@ -83,6 +83,7 @@ def freeze(w, tenant, incident, target_role=None, target_pvc=None):
     require((target_role is None and target_pvc is None) or
             (target_role in ROLES and identifier(target_pvc)), "invalid_repair_plan")
     with w.transaction(tenant) as s:
+        require(s.get("providerHandoff") is None,"provider_handoff_pending_activation")
         f = state(s)
         plan = None if target_role is None else {"targetRole": target_role, "targetPvcUid": target_pvc,
                    "generation": s["generation"], "anchorDigest": s["anchorDigest"]}
@@ -125,6 +126,7 @@ def confirm_stop(w, tenant, role, envelope):
     require(role in ROLES, "invalid_role")
     data = verify(envelope, w.cfg[tenant][role]["publicKey"])
     with w.transaction(tenant) as s:
+        require(s.get("providerHandoff") is None,"provider_handoff_pending_activation")
         f = state(s)
         require(f["phase"] in ("freezing", "frozen"), "freeze_not_active")
         ch = f["freeze"]["challenge"]
@@ -152,6 +154,7 @@ def confirm_stop(w, tenant, role, envelope):
 
 
 def require_repair_frozen(s, target_role=None, target_pvc=None):
+    require(s.get("providerHandoff") is None,"provider_handoff_pending_activation")
     # Legacy reference staging can remain non-activating. Once enrolled,
     # no new repair challenge or ticket may bypass the writer freeze.
     if s.get("writerFence") is not None:
@@ -169,6 +172,8 @@ def cutover_status(s):
     f = s.get("writerFence")
     repair = s.get("repair")
     blockers = []
+    if s.get("providerHandoff") is not None:
+        blockers.append("provider_handoff_pending_activation")
     if not f or f["phase"] != "frozen":
         blockers.append("writer_stop_evidence")
     if not repair or repair["state"] != "staged_verified":
