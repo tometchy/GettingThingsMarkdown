@@ -568,3 +568,35 @@ single authority/shared durable lock semantics, independent IAM and
 restore policy, safe incident recovery and measured latency/IOPS
 (two small fsync-backed writes per successful mutation, including
 permit renewals). No paid storage is provisioned here.
+
+
+## Native encrypted index feasibility probe (not a recovery activation)
+
+Syncthing encrypted file trailers contain metadata useful for recovering
+a lost database, but an offline scan is not proof that reconnecting to
+peers cannot resurrect or propagate stale data/deletions.
+See https://docs.syncthing.net/specs/untrusted and
+https://docs.syncthing.net/rest/db-file-get.html .
+
+The existing real E2E exports ciphertext from Gitea (no source DB),
+then copies the disposable test device's config/cert/key and creates
+an empty technical .stfolder marker only in the test export.
+sync_index_probe.py runs in the existing Sync image with --network none,
+--read-only, no capabilities, no-new-privileges, temporary /tmp and
+read-only /identity and /data/files mounts. It verifies loopback-only
+network, original device ID and encrypted folder, regular files and
+read-only tree. Native Syncthing starts with a completely fresh temporary
+home; the REST scan and local file entries are checked for all exported
+files, zero local deletions, no invalid/ignored entries, no connected
+peers. Local receive-only flags are reported rather than hidden. The
+probe stops the process, discards the temporary DB and never modifies or
+promotes source data. File count capped at 10000 for this feasibility
+probe; not a production large-tenant algorithm. Failure blocks this
+acceptance test, never invokes revert/reset/override or starts live sync.
+
+Do not reuse this as a live recovery command. The result still needs
+real tests comparing version vectors and old tombstones, reconnect
+to original and stale peers with deletions and edits, no data
+resurrection/propagation, durable fenced index placement, separate
+sync-live capacity, and safe cutover. No new service or persistent
+replica is introduced.
