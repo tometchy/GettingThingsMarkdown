@@ -28,6 +28,7 @@ builder.Services.AddHostedService<ProvisioningWorker>();
 // Mail is user history. Never auto-expire acknowledged ciphertext.
 builder.Services.AddHttpClient<StripeGateway>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddSingleton<EmailVerificationService>();
+builder.Services.AddSingleton<RetentionWitnessClient>();
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(o => o.TokenValidationParameters = tokenService.Validation);
 builder.Services.AddAuthorization();
@@ -54,6 +55,8 @@ if (!builder.Environment.IsDevelopment() &&
         "Production registration requires GTM_SMTP_HOST, GTM_SMTP_FROM, " +
         "GTM_SMTP_USERNAME, GTM_SMTP_PASSWORD and an HTTPS GTM_PUBLIC_URL.");
 var app = builder.Build();
+// Validate explicitly enabled retention credentials on startup.
+_ = app.Services.GetRequiredService<RetentionWitnessClient>();
 if (!app.Environment.IsDevelopment()) app.UseHsts();
 app.UseHttpsRedirection();
 app.UseCors("browser");
@@ -483,7 +486,7 @@ authenticated.MapGet("/history/deletion-requests", async (
     return Results.Ok(new {
         tenantHoldUntilUtc = account.HistoryHoldUntilUtc,
         physicalPurgeAvailable = false,
-        notice = "Removal from Git history is NOT yet implemented. No automatic purge occurs.",
+        notice = "Removal from Git history is NOT yet implemented. Dates are minimum local intent deadlines, not proof of dual witness confirmation. No automatic purge occurs.",
         requests = intents.OrderByDescending(x => x.RequestedUtc).Take(100).Select(x =>
             new HistoryDeletionView(x.Id, x.OpaquePath, x.State, x.RequestedUtc,
                 x.PurgeNotBeforeUtc,
@@ -493,7 +496,7 @@ authenticated.MapGet("/history/deletion-requests", async (
 
 authenticated.MapPost("/history/deletion-requests", async (
     RequestHistoryDeletion request, ClaimsPrincipal user, AppDb db,
-    IPasswordHasher<Account> hasher, CancellationToken ct) =>
+    IPasswordHasher<Account> hasher, RetentionWitnessClient retention, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
@@ -523,10 +526,14 @@ authenticated.MapPost("/history/deletion-requests", async (
     else if (existing.State != "Pending")
         return Results.Conflict(new { error = "Path already processed." });
     else
+    {
+        if (!await retention.OpenAsync(existing, ct))
+            return Results.Problem("Intent saved; witness protection not confirmed. Retry the same request.", statusCode: 503);
         return Results.Accepted($"/api/history/deletion-requests/{existing.Id}",
             new HistoryDeletionView(existing.Id, existing.OpaquePath, existing.State,
                 existing.RequestedUtc, existing.PurgeNotBeforeUtc,
                 HistoryProtectionPolicy.EffectiveNotBefore(existing, account), false));
+    }
 
     db.Audit.Add(new AuditEntry { AccountId = account.Id,
         Action = "history-deletion-intent", Actor = "account-password",
@@ -537,6 +544,10 @@ authenticated.MapPost("/history/deletion-requests", async (
     {
         return Results.Conflict(new { error = "Concurrent request; reload history protection status." });
     }
+    // Only publish the exact persisted, freshly password-authorized attempt.
+    // Failure is retryable; no physical purge or confirmation is implied.
+    if (!await retention.OpenAsync(existing, ct))
+        return Results.Problem("Intent saved; witness protection not confirmed. Retry the same request.", statusCode: 503);
     return Results.Accepted($"/api/history/deletion-requests/{existing.Id}",
         new HistoryDeletionView(existing.Id, existing.OpaquePath, existing.State,
             existing.RequestedUtc, existing.PurgeNotBeforeUtc,
@@ -544,7 +555,7 @@ authenticated.MapPost("/history/deletion-requests", async (
 }).RequireRateLimiting("auth");
 
 authenticated.MapDelete("/history/deletion-requests/{requestId:guid}", async (
-    Guid requestId, ClaimsPrincipal user, AppDb db, CancellationToken ct) =>
+    Guid requestId, ClaimsPrincipal user, AppDb db, RetentionWitnessClient retention, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
@@ -554,6 +565,8 @@ authenticated.MapDelete("/history/deletion-requests/{requestId:guid}", async (
     if (intent.State != "Pending")
         return Results.Conflict(new { error = "Request is not pending." });
     var now = clock.GetUtcNow();
+    if (!await retention.CancelAsync(intent, ct))
+        return Results.Problem("Witness unavailable; cancellation not confirmed. Retry.", statusCode: 503);
     HistoryProtectionPolicy.Cancel(intent, now);
     db.Audit.Add(new AuditEntry { AccountId = id.Value,
         Action = "history-deletion-undone", Actor = "account",
@@ -1072,7 +1085,7 @@ app.MapGet("/api/admin/accounts/{id:guid}/history-protection", async (
 
 app.MapPost("/api/admin/accounts/{id:guid}/history-hold", async (
     Guid id, HistoryProtectionHoldRequest request, HttpContext context,
-    AppDb db, CancellationToken ct) =>
+    AppDb db, RetentionWitnessClient retention, CancellationToken ct) =>
 {
     if (!AdminSecurity.IsAuthorized(context, builder.Configuration)) return Results.Unauthorized();
     if (request.Days is < 1 or > HistoryProtectionPolicy.MaxIncidentHoldDays ||
@@ -1083,6 +1096,8 @@ app.MapPost("/api/admin/accounts/{id:guid}/history-hold", async (
     var now = clock.GetUtcNow();
     var previous = account.HistoryHoldUntilUtc;
     var until = HistoryProtectionPolicy.ExtendTenantHold(account, now, request.Days);
+    if (!await retention.ExtendAsync(id, until, ct))
+        return Results.Problem("Witness unavailable; hold extension not confirmed. Retry.", statusCode: 503);
     db.Audit.Add(new AuditEntry {
         AccountId = id, Action = "history-incident-hold-extended", Actor = "admin-token",
         OccurredUtc = now,
