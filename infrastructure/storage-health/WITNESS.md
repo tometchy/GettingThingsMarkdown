@@ -712,3 +712,42 @@ unchanged after scanning. Final frozen anchor, delta transfer,
 independently verified mount and role state, atomic trust handoff,
 writer fencing, routing and safe retirement remain production gates.
 No paid resource, migration or cutover is performed.
+
+
+## Frozen provider trust handoff (development only)
+
+After independent actual writer isolation and both accepted stop proofs,
+create a NEW plan-provider-migration ROLE INVENTORY GENERATION --frozen.
+It binds the frozen epoch, freeze digest and all existing anchored refs.
+Use migration-scan-challenge PLAN to obtain a separate signed challenge
+for the existing replica_evidence.py attest command on both old stores.
+It cannot be submitted as an ordinary anchor. Scan the isolated
+candidate with provider_migration.py using the frozen plan. All three
+proofs must be fresh and match the exact existing committed anchor.
+Any unanchored advance or disagreement blocks; no final post-stop
+anchor or dirty working-tree reconciliation exists yet.
+
+Prepare a separate new witness config with ONLY the migrating role
+changed to the exact planned cloud, endpoint and public key. Keep the
+survivor and all other tenants unchanged. Keep the old and new config
+and public-key files available until durable completion is known.
+With the OLD witness config, run commit-provider-handoff PLAN
+OLD_SYNC_EVIDENCE OLD_HISTORY_EVIDENCE CANDIDATE_EVIDENCE NEW_CONFIG.
+Default validates without mutation. Explicit --apply-development
+changes the signed trustDigest and stores a signed providerHandoff
+record in one existing transaction, protected by the existing
+watermark for the guarded etcd backend. This is deliberately not a
+production operation. Both writers remain frozen, old enrollments and
+stop proofs retained, old config fails closed, new config can read
+status. No writer permit, repair or freeze modification allowed;
+incident retention extensions are still permitted.
+
+After ambiguous commit, do not reset or roll back anything. Reopen
+using the new config to inspect the signed providerHandoff record.
+The watermark can finish the exact prepared successor; if the old
+config still reads the unchanged frozen state, review the evidence
+again. If neither config works, block and investigate. Do not
+reinitialize or overwrite the watermark. No activation, rollback,
+config deployment, final anchor, host mount attestation, role restore,
+new writer enrollment, routing or retirement implemented. A dry-run
+or committed record does not authorize these operations.
