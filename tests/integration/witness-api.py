@@ -17,7 +17,9 @@ TENANT="gtm-"+"a"*32
 
 class Fake:
     def status(self, tenant):
-        return {"generation":7,"revision":9,"anchorDigest":"x","repair":None,"challenge":None}
+        return {"generation":7,"revision":9,"anchorDigest":"x","repair":None,"challenge":None,
+                "retentionHolds":{"b"*32:{"intent":{"pathDigest":"a"*64,"state":"pending"},
+                    "protectedSinceUnix":None,"notBeforeUnix":None}}}
 
     def challenge(self,*args):
         return {"challenge":list(args)}
@@ -33,7 +35,7 @@ class Tests(unittest.TestCase):
                          "-addext","basicConstraints=critical,CA:TRUE",
                          "-addext","keyUsage=critical,keyCertSign,cRLSign",
                          "-addext","subjectKeyIdentifier=hash")
-        for name in ("server","coordinator","other"):
+        for name in ("server","coordinator","retention","other"):
             self.run_openssl("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN="+name,
                              "-keyout",name+".key","-out",name+".csr")
             ext=self.root/(name+".ext")
@@ -43,7 +45,8 @@ class Tests(unittest.TestCase):
         der=ssl.PEM_cert_to_DER_cert((self.root/"coordinator.crt").read_text())
         fingerprint=hashlib.sha256(der).hexdigest()
         tls=api.tls_context(self.root/"server.crt",self.root/"server.key",self.root/"ca.crt")
-        self.server=api.make_server(("127.0.0.1",0),tls,Fake(),{fingerprint})
+        retention_fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.root/"retention.crt").read_text())).hexdigest()
+        self.server=api.make_server(("127.0.0.1",0),tls,Fake(),{fingerprint},{retention_fp})
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -65,6 +68,15 @@ class Tests(unittest.TestCase):
     def test_other_valid_certificate_denied(self):
         with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
             self.connect("other").call({"tenant":TENANT,"action":"status"})
+
+    def test_retention_certificate_has_only_retention_scope(self):
+        c=self.connect("retention")
+        result=c.call({"tenant":TENANT,"action":"retention-intent-status",
+                       "holdId":"b"*32,"pathDigest":"a"*64})
+        self.assertFalse(result["purgeAllowed"])
+        for action in ("status","writer-permit","freeze-writers","anchor","ticket","reserve-retention"):
+            with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
+                c.call({"tenant":TENANT,"action":action})
 
     def test_no_remote_genesis_or_activation(self):
         c=self.connect("coordinator")
