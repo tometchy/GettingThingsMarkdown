@@ -90,7 +90,8 @@ def dispatch(witness, data):
         s = witness.status(tenant)
         return {"tenant": tenant, "generation": s["generation"], "revision": s["revision"],
                 "anchorDigest": s["anchorDigest"], "anchor": s.get("anchor"), "repair": s["repair"],
-                "challenge": s["challenge"], "writerFence": s.get("writerFence"), "activationAllowed": False}
+                "challenge": s["challenge"], "writerFence": s.get("writerFence"),
+                "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}
     if operation == "challenge":
         return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"])
     if operation == "anchor":

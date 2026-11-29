@@ -13,6 +13,8 @@ import recovery_witness as w
 import replica_evidence as e
 import git_integrity as g
 import provider_migration as migration
+import provider_handoff as handoff
+from witness_watermark import WatermarkedStore
 import writer_fence as fence
 from retention_protection import extend_incident
 
@@ -157,6 +159,137 @@ class Tests(unittest.TestCase):
         fence.freeze(self.w,TENANT,"incident")
         with self.assertRaisesRegex(crypto.RecoveryError,"current_open_anchor"):
             migration.plan(self.w,TENANT,"history",target,2)
+
+    def frozen_handoff_fixture(self,role="history"):
+        key,pub,target=self.prepare_migration(role)
+        # Separate local Git object stores simulate three failure domains.
+        history=self.root/"old-history.git"
+        g.stage_rebuild(str(self.repo/".git"),history,self.w.status(TENANT)["refs"],60)
+        extend_incident(self.w,TENANT,self.now+86400)
+        with self.assertRaisesRegex(crypto.RecoveryError,"frozen_anchor"):
+            migration.plan(self.w,TENANT,role,target,1,frozen=True)
+        freeze=crypto.verify(fence.freeze(self.w,TENANT,"migration-test"),self.public["witness"])
+        self.now=freeze["notBeforeUnix"]
+        for r in ("sync","history"):
+            proof={"schema":1,"kind":"writer_stopped","tenant":TENANT,"role":r,
+                   "challengeDigest":crypto.digest(freeze),"identity":freeze["writers"][r],
+                   "epoch":freeze["epoch"],"processesStopped":True,"writeAccessRevoked":True,
+                   "oldVolumesIsolated":True,"method":"trusted_host_runtime",
+                   "evidenceDigest":"a"*64,"verifiedUnix":self.now}
+            fence.confirm_stop(self.w,TENANT,r,crypto.sign(proof,self.keys[r]))
+        plan=migration.plan(self.w,TENANT,role,target,1,frozen=True)
+        challenge=handoff.scan_challenge(self.w,TENANT,plan)
+        old_sync=self.attest(challenge,"sync")
+        old_history=e.attest(history,challenge,self.public["witness"],self.keys["history"],
+                     TENANT,"history","history-cloud",lambda:self.now,60)
+        candidate=self.candidate(role,key,target,plan)
+        cfg=json.loads(self.config.read_text())
+        cfg["tenants"][TENANT][role]={"cloud":target["cloud"],"sourceUrl":target["sourceUrl"],"publicKey":str(pub)}
+        path=self.root/"new-config.json"
+        path.write_text(json.dumps(cfg))
+        new_cfg=w.config(path,self.keys["witness"])
+        return (plan,old_sync,old_history,candidate,new_cfg),key,target
+
+    def test_frozen_handoff_atomic_preserves_state_and_blocks_all_writers(self):
+        args,key,target=self.frozen_handoff_fixture()
+        before=self.w.status(TENANT)
+        self.assertEqual(handoff.commit(self.w,TENANT,*args)["state"],"trust_handoff_validated")
+        self.assertEqual(self.w.status(TENANT),before)
+        result=handoff.commit(self.w,TENANT,*args,apply=True)
+        self.assertEqual(result["state"],"trust_handoff_committed_frozen")
+        with self.assertRaisesRegex(crypto.RecoveryError,"trust_change"):
+            self.w.status(TENANT)
+        new=w.Witness(self.state,args[-1],self.keys["witness"],lambda:self.now)
+        after=new.status(TENANT)
+        self.assertEqual(after["revision"],before["revision"]+1)
+        for field in ("refs","generation","anchor","anchorDigest","writerFence",
+                      "retentionIncidentUntilUnix","repair","challenge"):
+            self.assertEqual(after[field],before[field])
+        self.assertEqual(crypto.verify(after["providerHandoff"],self.public["witness"]),result["record"])
+        self.assertNotEqual(after["trustDigest"],before["trustDigest"])
+        self.assertFalse(fence.cutover_status(after)["activationAllowed"])
+        for signing_key in (self.keys["history"],key):
+            request=crypto.sign({"schema":1,"kind":"writer_permit_request","tenant":TENANT,
+                "role":"history","epoch":after["writerFence"]["epoch"],
+                "identity":after["writerFence"]["writers"]["history"],
+                "requestId":"after-handoff","issuedUnix":self.now},signing_key)
+            with self.assertRaises(crypto.RecoveryError):
+                fence.permit(new,TENANT,"history",request)
+        with self.assertRaisesRegex(crypto.RecoveryError,"handoff_pending"):
+            fence.freeze(new,TENANT,"migration-test","history","different-pvc")
+        with self.assertRaisesRegex(crypto.RecoveryError,"handoff_pending"):
+            new.challenge(TENANT,"repair","history","different-pvc")
+        with self.assertRaisesRegex(crypto.RecoveryError,"handoff_pending"):
+            fence.confirm_stop(new,TENANT,"sync",before["writerFence"]["freeze"]["proofs"]["sync"])
+        self.assertEqual(new.status(TENANT),after)
+        # Emergency extensions remain possible, even while both writers
+        # stay frozen. They do not change the recorded handoff evidence.
+        extend_incident(new,TENANT,self.now+172800)
+        self.assertEqual(new.status(TENANT)["providerHandoff"],after["providerHandoff"])
+
+    def test_handoff_requires_exact_three_proofs_and_matching_config(self):
+        args,key,target=self.frozen_handoff_fixture("sync")
+        plan,a,b,candidate,new_cfg=args
+        before=self.w.status(TENANT)
+        # A signed newer commit is not a valid final anchored state.
+        wrong=crypto.sign({**a["payload"],"refs":{**a["payload"]["refs"],
+                         "refs/heads/main":"f"*40}},self.keys["sync"])
+        with self.assertRaisesRegex(crypto.RecoveryError,"final_anchor_mismatch"):
+            handoff.commit(self.w,TENANT,plan,wrong,b,candidate,new_cfg,apply=True)
+        with self.assertRaises(crypto.RecoveryError):
+            handoff.commit(self.w,TENANT,plan,b,b,candidate,new_cfg,apply=True)
+        with self.assertRaisesRegex(crypto.RecoveryError,"new_config_mismatch"):
+            handoff.commit(self.w,TENANT,plan,a,b,candidate,self.cfg,apply=True)
+        with self.assertRaisesRegex(crypto.RecoveryError,"candidate_evidence_mismatch"):
+            handoff.commit(self.w,TENANT,plan,a,b,
+                 crypto.sign({**candidate["payload"],"activationAllowed":True},key),new_cfg,apply=True)
+        self.assertEqual(self.w.status(TENANT),before)
+        extend_incident(self.w,TENANT,self.now+172800)
+        with self.assertRaisesRegex(crypto.RecoveryError,"plan_stale"):
+            handoff.commit(self.w,TENANT,*args,apply=True)
+
+    def test_watermarked_handoff_lost_response_and_old_signed_rollback(self):
+        # Exact successor replay is exercised with the actual watermark
+        # implementation; the in-memory CAS fixture simulates transport
+        # failure before the commit. The real etcd tests run separately.
+        class Backend:
+            raw=None
+            rev=0
+            fail=False
+            def read(self,tenant):
+                return self.raw,self.rev
+            def cas(self,tenant,rev,raw):
+                if self.fail:
+                    raise crypto.RecoveryError("lost_transport")
+                if rev!=self.rev:
+                    return False
+                self.raw,self.rev=raw,rev+1
+                return True
+        backend=Backend()
+        journal=self.root/"journal"
+        journal.mkdir(mode=0o700)
+        self.w=w.Witness(None,self.cfg,self.keys["witness"],lambda:self.now,
+                         store=WatermarkedStore(backend,journal))
+        self.w.initialize(TENANT)
+        args,key,target=self.frozen_handoff_fixture()
+        old=backend.raw
+        backend.fail=True
+        with self.assertRaisesRegex(crypto.RecoveryError,"lost_transport"):
+            handoff.commit(self.w,TENANT,*args,apply=True)
+        self.assertEqual(backend.raw,old)
+        backend.fail=False
+        new=w.Witness(None,args[-1],self.keys["witness"],lambda:self.now,
+                      store=WatermarkedStore(backend,journal))
+        self.assertEqual(new.status(TENANT)["writerFence"]["phase"],"frozen")
+        self.assertIsNotNone(new.status(TENANT)["providerHandoff"])
+        latest=backend.raw
+        with self.assertRaisesRegex(crypto.RecoveryError,"trust_change"):
+            self.w.status(TENANT)
+        backend.raw,backend.rev=old,backend.rev+1
+        with self.assertRaisesRegex(crypto.RecoveryError,"rollback_or_substitution"):
+            new.status(TENANT)
+        backend.raw,backend.rev=latest,backend.rev+1
+        self.assertIsNotNone(new.status(TENANT)["providerHandoff"])
 
     def test_monotonic_anchor_restart_and_replay(self):
         ch=self.w.challenge(TENANT,"anchor")
