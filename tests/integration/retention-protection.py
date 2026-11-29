@@ -14,7 +14,7 @@ from recovery_witness import Witness, config
 from writer_fence import enroll, freeze
 from retention_protection import reserve, install, status, PREFIX, MIN_SECONDS
 from replica_evidence import attest
-from git_integrity import refs, IntegrityError
+from git_integrity import refs, stage_rebuild, IntegrityError
 from logical_history import measure
 
 TENANT="gtm-"+"a"*32
@@ -97,6 +97,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(h["notBeforeUnix"],self.now+MIN_SECONDS)
         self.assertFalse(status(h)["purgeAllowed"])
         self.assertFalse(status(h)["independentRetentionVerified"])
+        staged=self.root/"recovered.git"
+        stage_rebuild(str(self.history),staged,self.w.status(TENANT)["refs"],timeout=60)
+        self.assertEqual(refs(staged)[PREFIX+HOLD],self.original)
+        self.assertEqual(measure(staged)["logicalHistoryBytes"],initial_bytes)
         self.now+=MIN_SECONDS+1
         self.assertFalse(reserve(self.w,TENANT,HOLD,2)["purgeAllowed"])
         self.assertEqual(self.w.status(TENANT)["retentionHolds"][HOLD],h)
