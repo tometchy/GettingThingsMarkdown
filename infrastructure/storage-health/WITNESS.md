@@ -540,31 +540,61 @@ WatermarkedStore wraps linearizable reads and CAS for every tenant
 transition, not just Git generation (also enrollment, lease issuance,
 freeze, repair and receipts). Each tenant has a private file with
 the exact SHA-256 of the current signed state and, during a transaction,
-the exact successor digest. The sequence is:
+the exact successor digest and its bounded signed bytes (at most 512 KiB, encoded in the temporary intent record; cleared after completion). The sequence is:
 1. Lock, check actual etcd state against the committed digest.
-2. Durably record the successor intent (file and directory fsync).
+2. Durably record the exact successor intent and signed bytes (file and directory fsync).
 3. CAS the signed state in etcd; read it back linearly.
 4. Durably commit the successor digest before returning success.
 
 On retry, only the exact prepared successor may complete a pending
-intent. Seeing the predecessor, missing or substituted state, even
-with valid signature and higher mod_revision, blocks reads and all
-mutations including permit issuance. A lost response before CAS or
-ambiguous conflict intentionally blocks; no automatic abort or
-reinitialization. If an operator has the exact latest signed value,
-restoring that exact value can recover the committed state (no
-automatic repair or rollback). A missing watermark with existing etcd
-state is rejected; missing both is distinguishable only by independent
-enrollment/provisioning records (remote initialize is prohibited).
-Fresh opt-in only; no migration/adoption of existing unguarded state.
+intent. If etcd already contains it, finish the journal. If the exact
+predecessor remains or was restored, CAS the previously prepared signed
+bytes using the current linearizable revision, then verify the result.
+For pending genesis, absent state is the expected predecessor. Never
+return the old state, regenerate a successor, extend a permit or clear
+an unresolved intent. Any other value, including missing committed
+state, blocks. Legacy digest-only pending records can only resolve when
+etcd contains the exact successor. Completed journal records keep
+only digests; signed state bytes are removed, not an additional full
+metadata store. Exact no-op witness retries recheck the current state
+without a new revision, CAS or fsync. Restoring the exact latest signed
+value can recover a committed state; no automatic rollback or adoption
+of an unguarded store. A missing watermark with existing etcd state
+is rejected; loss of both requires independent provisioning evidence.
+Remote initialize remains prohibited.
 
 This does not protect against loss, tampering or rollback of the
 watermark itself, a compromised authority, bypass by unguarded writers,
 or simultaneous rollback of both stores. Do not claim production HA
 or independently immutable metadata yet. Availability is deliberately
-sacrificed on ambiguous transitions or unavailable watermark; existing
+sacrificed on unrelated state, unresolved transitions or unavailable watermark; existing
 permits expire under the PID1 guard. The future deployment must enforce
 single authority/shared durable lock semantics, independent IAM and
 restore policy, safe incident recovery and measured latency/IOPS
 (two small fsync-backed writes per successful mutation, including
 permit renewals). No paid storage is provisioned here.
+
+
+## Native encrypted index feasibility (not activation)
+
+See https://docs.syncthing.net/specs/untrusted.html and
+https://docs.syncthing.net/rest/db-file-get.html. The encrypted trailer
+supports offline decryption and potentially a cold database scan.
+PR #29's real experiment failed with missing_or_invalid_entry. Native
+Syncthing FlagLocalReceiveOnly (8) contributes to IsInvalid and must
+not be mistaken for either a missing entry or a transferable entry.
+See upstream protocol/bep_fileinfo.go and model/folder_recvenc.go.
+
+The test is now carried onto a main-based branch. In a disposable
+container (--network none, --read-only, no capabilities, no-new-privileges,
+temporary /tmp), mount only original test identity, encrypted Git export
+and pre-failure REST metadata read-only. Require no connected peers,
+no local deletions, no ignored or unknown invalid flags; classify
+valid entries separately from exact receive-only pending entries.
+Compare version vectors, sizes and block counts against the original
+index for the exact exported Git commit. Report only aggregate counts.
+Neither classification authorizes activation, even if all entries match.
+Unexpected invalid flags or missing entries fail the test. Do not
+revert, reset or override the engine or modify the export. Discard
+temporary DB and terminate the duplicate device. Real stale-peer and
+deletion reconnect, durable index placement and cutover remain gated.

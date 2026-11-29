@@ -127,7 +127,14 @@ class Witness:
             raw, revision = self.store.read(tenant)
             require((raw is None) == initialize, "witness_state_missing_or_already_initialized")
             state = self.genesis(tenant) if initialize else self.parse_state(raw, tenant)
+            before = canonical(state)
             yield state
+            # Idempotent retries do not need a new revision, fsync or CAS.
+            # Still revalidate the exact linearizable state: a concurrent
+            # freeze or other mutation must not yield a stale success.
+            if not initialize and canonical(state)==before:
+                require(self.store.read(tenant)==(raw,revision),"witness_cas_conflict")
+                return
             state["revision"] += 1
             require(self.store.cas(tenant, revision, canonical(sign(state, self.key))), "witness_cas_conflict")
             return
@@ -146,7 +153,10 @@ class Witness:
                 state = self.genesis(tenant)
             if initialize:
                 require(not path.exists(), "tenant_already_initialized")
+            before = canonical(state)
             yield state
+            if not initialize and canonical(state)==before:
+                return
             state["revision"] += 1
             self.write(path, canonical(sign(state, self.key)))
         finally:

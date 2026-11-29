@@ -4,6 +4,7 @@ A single trusted witness authority uses an independently durable directory
 outside the etcd snapshot/restore domain. No additional service, customer
 data, or full state copy. All transitions (including permits) are covered.
 """
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -16,6 +17,8 @@ import tempfile
 from recovery_crypto import RecoveryError, canonical, decode
 
 TENANT = re.compile(r"gtm-[0-9a-f]{32}\Z")
+MAX_STATE = 512 * 1024
+MAX_RECORD = 2 * MAX_STATE
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -64,21 +67,37 @@ class WatermarkedStore:
         with os.fdopen(fd, "rb") as f:
             s = os.fstat(f.fileno())
             require(stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
-                    and s.st_nlink == 1 and not s.st_mode & 0o077 and s.st_size <= 2048,
+                    and s.st_nlink == 1 and not s.st_mode & 0o077 and s.st_size <= MAX_RECORD,
                     "insecure_watermark_record")
-            raw = f.read(2049)
+            raw = f.read(MAX_RECORD+1)
         record = decode(raw)
-        require(isinstance(record, dict) and set(record) == {"schema","tenant","committed","pending"}
-                and type(record["schema"]) is int and record["schema"] == 1
+        require(isinstance(record, dict) and type(record.get("schema")) is int
+                and ((record["schema"]==1 and set(record)=={"schema","tenant","committed","pending"})
+                     or (record["schema"]==2 and set(record)=={"schema","tenant","committed","pending","successor"}))
                 and record["tenant"] == tenant
                 and all(v is None or isinstance(v,str) and HASH.fullmatch(v)
                         for v in (record["committed"],record["pending"]))
                 and (record["pending"] is not None or record["committed"] is not None)
                 and record["pending"] != record["committed"], "invalid_watermark_record")
+        if record["schema"]==2:
+            if record["pending"] is None:
+                require(record["successor"] is None,"unexpected_watermark_successor")
+            else:
+                require(isinstance(record["successor"],str),"invalid_watermark_successor")
+                try:
+                    successor=base64.b64decode(record["successor"],validate=True)
+                except ValueError as exc:
+                    raise RecoveryError("invalid_watermark_successor") from exc
+                require(0<len(successor)<=MAX_STATE and fingerprint(successor)==record["pending"],
+                        "watermark_successor_digest_mismatch")
         return record
 
-    def save(self, path, tenant, committed, pending=None):
-        record = {"schema":1,"tenant":tenant,"committed":committed,"pending":pending}
+    def save(self, path, tenant, committed, pending=None, successor=None):
+        require((pending is None and successor is None) or
+                (isinstance(successor,bytes) and 0<len(successor)<=MAX_STATE
+                 and fingerprint(successor)==pending),"invalid_watermark_successor")
+        record = {"schema":2,"tenant":tenant,"committed":committed,"pending":pending,
+                  "successor":base64.b64encode(successor).decode("ascii") if successor is not None else None}
         with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as f:
             tmp = Path(f.name)
             try:
@@ -105,10 +124,18 @@ class WatermarkedStore:
         if record is None:
             require(raw is None and revision == 0,"watermark_missing_for_existing_state")
         elif record["pending"] is not None:
-            # Only the exact prepared successor can complete an ambiguous
-            # commit. The predecessor may be a rollback AFTER successful CAS.
-            # Never clear intent on seeing old/missing state.
-            require(actual == record["pending"],"watermark_transition_uncertain_or_rollback")
+            # The exact prepared signed value is durable before any CAS.
+            # If the predecessor remains (or was restored), safely finish
+            # precisely that transition. Never return the predecessor,
+            # invent a replacement, extend a lease or reset the intent.
+            if actual != record["pending"]:
+                require(record["schema"]==2 and actual==record["committed"],
+                        "watermark_transition_uncertain_or_rollback")
+                successor=base64.b64decode(record["successor"],validate=True)
+                require(self.store.cas(tenant,revision,successor),"watermark_resume_cas_conflict")
+                raw,revision=self.store.read(tenant)
+                actual=fingerprint(raw)
+                require(actual==record["pending"],"watermark_successor_not_confirmed")
             self.save(path,tenant,actual)
         else:
             require(actual == record["committed"],"witness_state_rollback_or_substitution")
@@ -119,16 +146,16 @@ class WatermarkedStore:
             return self.checked(path,tenant)
 
     def cas(self, tenant, revision, raw):
-        require(isinstance(raw,bytes) and bool(raw),"invalid_watermark_state")
+        require(isinstance(raw,bytes) and 0<len(raw)<=MAX_STATE,"invalid_watermark_state")
         with self.locked(tenant) as path:
             previous, current_revision = self.checked(path,tenant)
             if current_revision != revision:
                 return False
             before, after = fingerprint(previous), fingerprint(raw)
             require(before != after,"watermark_successor_unchanged")
-            self.save(path,tenant,before,after)
+            self.save(path,tenant,before,after,raw)
             # On ANY failure or lost response keep the prepared successor.
-            # No automatic retry/abort from predecessor, including genesis.
+            # Later reads can complete only this exact prepared value.
             require(self.store.cas(tenant,revision,raw),"watermark_cas_outcome_blocked")
             confirmed, _ = self.store.read(tenant)
             require(fingerprint(confirmed) == after,"watermark_successor_not_confirmed")

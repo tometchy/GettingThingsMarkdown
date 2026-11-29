@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
+import json
 import sys
 import tempfile
 import unittest
@@ -62,16 +63,62 @@ class Tests(unittest.TestCase):
         journal=reopened.load(self.root/(TENANT+".json"),TENANT)
         self.assertEqual(journal["committed"],fingerprint(b"frozen"))
         self.assertIsNone(journal["pending"])
-    def test_lost_response_before_commit_never_accepts_predecessor(self):
+    def test_lost_response_before_commit_resumes_exact_successor(self):
         self.init()
         self.backend.failure="before"
         with self.assertRaises(RecoveryError):
             self.store.cas(TENANT,1,b"frozen")
         self.backend.failure=None
-        for _ in range(2):
-            with self.assertRaisesRegex(RecoveryError,"transition_uncertain"):
-                WatermarkedStore(self.backend,self.root).read(TENANT)
+        reopened=WatermarkedStore(self.backend,self.root)
+        self.assertEqual(reopened.read(TENANT),(b"frozen",2))
+        self.assertEqual(reopened.read(TENANT),(b"frozen",2))
+        record=reopened.load(self.root/(TENANT+".json"),TENANT)
+        self.assertIsNone(record["successor"])
+        self.assertEqual(record["committed"],fingerprint(b"frozen"))
+
+    def test_predecessor_rollback_after_lost_response_reapplies_only_intent(self):
+        self.init()
+        self.backend.failure="after"
+        with self.assertRaises(RecoveryError):
+            self.store.cas(TENANT,1,b"frozen")
+        self.backend.failure=None
+        self.backend.raw,self.backend.rev=b"initial",100
+        self.assertEqual(self.store.read(TENANT),(b"frozen",101))
+
+    def test_unrelated_state_and_corrupt_intent_block(self):
+        self.init()
+        self.backend.failure="before"
+        with self.assertRaises(RecoveryError):
+            self.store.cas(TENANT,1,b"frozen")
+        self.backend.failure=None
+        self.backend.raw=b"unrelated"
+        with self.assertRaisesRegex(RecoveryError,"transition_uncertain"):
+            self.store.read(TENANT)
+        self.backend.raw=b"initial"
+        path=self.root/(TENANT+".json")
+        record=json.loads(path.read_text())
+        record["successor"]="d3Jvbmc="
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(RecoveryError,"successor_digest_mismatch"):
+            self.store.read(TENANT)
         self.assertEqual(self.backend.raw,b"initial")
+
+    def test_genesis_can_resume_exact_intent(self):
+        self.backend.failure="before"
+        with self.assertRaises(RecoveryError):
+            self.store.cas(TENANT,0,b"initial")
+        self.backend.failure=None
+        self.assertEqual(self.store.read(TENANT),(b"initial",1))
+
+    def test_old_digest_only_pending_never_replays_predecessor(self):
+        self.init()
+        path=self.root/(TENANT+".json")
+        path.write_text(json.dumps({"schema":1,"tenant":TENANT,
+                          "committed":fingerprint(b"initial"),"pending":fingerprint(b"frozen")}))
+        with self.assertRaisesRegex(RecoveryError,"transition_uncertain"):
+            self.store.read(TENANT)
+        self.backend.raw,self.backend.rev=b"frozen",2
+        self.assertEqual(self.store.read(TENANT),(b"frozen",2))
     def test_conflict_after_preparation_stays_blocked(self):
         self.init()
         self.backend.failure="conflict"
@@ -79,6 +126,8 @@ class Tests(unittest.TestCase):
             self.store.cas(TENANT,1,b"next")
         with self.assertRaises(RecoveryError):
             self.store.read(TENANT)
+        self.backend.failure=None
+        self.assertEqual(self.store.read(TENANT),(b"next",2))
     def test_missing_watermark_or_state_fails_closed(self):
         self.init()
         journal=self.root/(TENANT+".json")

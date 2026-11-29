@@ -130,6 +130,34 @@ def main():
         assert store.cas(GUARDED,store.read(GUARDED)[1],frozen)
         assert restarted.status(GUARDED)["writerFence"]["phase"]=="freezing"
         print("PASS: external digest watermark blocks valid older signed state and old writer permit on real etcd, even with higher mod_revision")
+        # Exact duplicate freeze is a read-only retry, not a new revision.
+        before=store.read(GUARDED)
+        writer_fence.freeze(restarted,GUARDED,"ci-incident")
+        assert store.read(GUARDED)==before
+        # Simulate losing the connection before the CAS, with a real etcd
+        # backend underneath. The successor must survive process restart.
+        extra="gtm-"+"c"*32
+        class LostBefore:
+            def read(self,tenant):
+                return store.read(tenant)
+            def cas(self,tenant,revision,raw):
+                raise RecoveryError("simulated_transport_unknown")
+        w3=Witness(None,{extra:cfg[OTHER]},keys["witness"][0],store=guarded)
+        w3.initialize(extra)
+        writer_fence.enroll(w3,extra,identities)
+        prior=store.read(extra)
+        lost=Witness(None,{extra:cfg[OTHER]},keys["witness"][0],store=WatermarkedStore(LostBefore(),journal))
+        try:
+            writer_fence.freeze(lost,extra,"lost-response")
+        except RecoveryError:
+            pass
+        else:
+            raise AssertionError("unexpected successful freeze")
+        assert store.read(extra)==prior
+        resumed=Witness(None,{extra:cfg[OTHER]},keys["witness"][0],store=WatermarkedStore(store,journal))
+        assert resumed.status(extra)["writerFence"]["phase"]=="freezing"
+        assert store.read(extra)[1]>prior[1]
+        print("PASS: exact prepared freeze resumes on real etcd after lost transport; idempotent retry does not write")
 
 
 if __name__=="__main__":
