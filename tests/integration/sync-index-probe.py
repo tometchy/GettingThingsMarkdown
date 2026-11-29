@@ -11,6 +11,21 @@ from recovery_crypto import RecoveryError
 
 
 class Tests(unittest.TestCase):
+    def test_exact_receive_only_flag_is_observation_not_activation(self):
+        entry={"name":"opaque","type":"FILE_INFO_TYPE_FILE","deleted":False,
+               "ignored":False,"mustRescan":False,"localFlags":0,"invalid":False}
+        self.assertEqual(probe.classify(entry,"opaque"),"valid")
+        self.assertEqual(probe.classify({**entry,"localFlags":8,"invalid":True},"opaque"),
+                         "receive_only_pending")
+        for change in ({"localFlags":8,"invalid":False},{"localFlags":12,"invalid":True},
+                       {"localFlags":64,"invalid":True},{"invalid":True},
+                       {"ignored":True},{"deleted":True},{"mustRescan":True},
+                       {"name":"wrong"}):
+            with self.assertRaises(RecoveryError):
+                probe.classify({**entry,**change},"opaque")
+        with self.assertRaises(RecoveryError):
+            probe.classify(None,"opaque")
+
     def test_only_loopback(self):
         with patch.object(probe.socket,"if_nameindex",return_value=[(1,"lo")]):
             probe.isolated()
