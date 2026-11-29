@@ -31,9 +31,20 @@ def dispatch(witness, data):
               "abort": {"operation"}, "writer-permit": {"role","evidence"},
               "freeze-writers": {"incident"}, "confirm-writer-stop": {"role","evidence"},
               "cutover-status": set(), "plan-repair": {"incident","targetRole","targetPvcUid"},
-              "resume-challenge": set(), "resume-freeze": set()}
+              "resume-challenge": set(), "resume-freeze": set(),
+              "reserve-retention": {"holdId","generation"}, "retention-status": {"holdId"}}
     require(isinstance(operation, str) and operation in fields and set(data) == base | fields[operation],
             "invalid_request_fields")
+    if operation == "reserve-retention":
+        from retention_protection import reserve
+        return reserve(witness,tenant,data["holdId"],data["generation"])
+    if operation == "retention-status":
+        from retention_protection import status, HOLD_ID
+        hold_id=data["holdId"]
+        require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id),"invalid_hold_id")
+        hold=witness.status(tenant).get("retentionHolds",{}).get(hold_id)
+        require(hold is not None,"retention_hold_missing")
+        return status(hold)
     if operation == "resume-freeze":
         from recovery_crypto import sign
         f = witness.status(tenant).get("writerFence")
