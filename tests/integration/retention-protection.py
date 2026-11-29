@@ -12,7 +12,7 @@ sys.path[:0]=[str(ROOT/"server/integrity"),str(ROOT/"server/sync")]
 from recovery_crypto import RecoveryError, sign
 from recovery_witness import Witness, config
 from writer_fence import enroll, freeze
-from retention_protection import reserve, install, status, PREFIX, MIN_SECONDS
+from retention_protection import reserve, install, status, PREFIX, MIN_SECONDS, open_intent, cancel_intent, extend_incident, intent_status
 from replica_evidence import attest
 from git_integrity import refs, stage_rebuild, IntegrityError
 from logical_history import measure
@@ -160,6 +160,40 @@ class Tests(unittest.TestCase):
         with self.assertRaises(RecoveryError):
             self.anchor()
         self.assertFalse(status(self.w.status(TENANT)["retentionHolds"][HOLD])["purgeAllowed"])
+
+    def test_authenticated_intent_lifecycle_and_incident_hold(self):
+        digest="a"*64
+        t=open_intent(self.w,TENANT,HOLD,digest)["ticket"]
+        self.assertEqual(open_intent(self.w,TENANT,HOLD,digest)["ticket"],t)
+        with self.assertRaises(RecoveryError):
+            open_intent(self.w,TENANT,HOLD,"b"*64)
+        self.apply(self.sync,t)
+        self.apply(self.history,t)
+        self.now+=30
+        self.anchor()
+        deadline=self.now+30*86400
+        self.assertEqual(extend_incident(self.w,TENANT,deadline)["holdUntilUnix"],deadline)
+        self.assertEqual(extend_incident(self.w,TENANT,self.now+86400)["holdUntilUnix"],deadline)
+        s=self.w.status(TENANT)
+        self.assertEqual(intent_status(s,s["retentionHolds"][HOLD])["effectiveNotBeforeUnix"],deadline)
+        cancel_intent(self.w,TENANT,HOLD,digest)
+        cancel_intent(self.w,TENANT,HOLD,digest)
+        with self.assertRaises(RecoveryError):
+            open_intent(self.w,TENANT,HOLD,digest)
+        self.assertEqual(refs(self.sync)[PREFIX+HOLD],self.original)
+        self.assertFalse(intent_status(self.w.status(TENANT),self.w.status(TENANT)["retentionHolds"][HOLD])["purgeAllowed"])
+        # A fresh attempt must have a distinct hold id and full protection.
+        self.assertFalse(open_intent(self.w,TENANT,"d"*32,digest)["retentionConfirmed"])
+
+    def test_cancel_before_open_prevents_delayed_retry(self):
+        digest="a"*64
+        self.assertEqual(cancel_intent(self.w,TENANT,HOLD,digest)["state"],"canceled")
+        with self.assertRaises(RecoveryError):
+            open_intent(self.w,TENANT,HOLD,digest)
+        with self.assertRaises(RecoveryError):
+            cancel_intent(self.w,TENANT,HOLD,"b"*64)
+        self.assertNotIn(PREFIX+HOLD,refs(self.sync))
+        self.assertEqual(self.w.status(TENANT)["retentionCanceledIntents"][HOLD],digest)
 
     def test_reservation_blocked_on_stale_generation_or_freeze(self):
         with self.assertRaisesRegex(RecoveryError,"current_open_anchor"):
