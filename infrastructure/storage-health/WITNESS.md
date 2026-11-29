@@ -600,7 +600,7 @@ temporary DB and terminate the duplicate device. Real stale-peer and
 deletion reconnect, durable index placement and cutover remain gated.
 
 
-## Logical retention roots (development reference; independent WORM absent)
+## Logical retention roots (development reference; MVP scope approved 2026-11-29)
 
 The existing two Git object stores are sufficient for logical reachability:
 a protected ref adds only metadata, not a full copy or duplicate charge.
@@ -634,8 +634,8 @@ endpoint exists. A maximum of 64 holds per tenant bounds signed metadata.
 The prototype roots all history reachable from the selected main commit,
 not just selected user versions. It is deliberately not integrated into
 user purge, cancellation, holds, account deletion or production rollout.
-Before enabling, implement scoped candidate selection, actual independent
-retention, authenticated intent/hold/cancel and safe release/dual purge.
+Before enabling, implement scoped candidate selection, authenticated
+dual-Git intent/hold/cancel, verified root installation and safe release/dual purge.
 
 Git refs are NOT independently immutable to a host root, service owner
 or provider with reinstall/cancel access. No claim that expiry permits
@@ -643,6 +643,22 @@ destruction; cutover blockers are unchanged. Scaleway Dedibox and
 Worldstream bare-metal lifecycle documentation does not demonstrate
 provider-enforced immutable retention on their ordinary local disks.
 Independent IAM and break-glass separation can reduce risk but not
-defeat a compromised authority controlling both copies. Confirm storage
-guarantees and cost before selecting architecture; do not silently add
-S3 or a third full copy. See specification §15.
+defeat a compromised authority controlling both copies. Owner accepts
+logical retention for MVP, not physical WORM against full infrastructure
+root/provider. No extra data store or cost. See specification §15.
+
+Opt-in Control Plane bridge: GTM_RETENTION_WITNESS_URL=https://HOST:PORT/v1/recovery,
+GTM_RETENTION_CLIENT_CERT, GTM_RETENTION_CLIENT_KEY, GTM_RETENTION_WITNESS_CA
+are file paths (except URL). Use a separate client cert pinned with
+--retention-client-fingerprint on witness; never reuse coordinator cert.
+This cert may only open/cancel/status opaque retention intents and extend
+incident holds. After password verification and local intent persistence,
+open sends stable hold ID derived from request ID/time and full SHA-256
+of the opaque encrypted path. No password or plaintext filename leaves
+Control Plane. A canceled attempt cannot reopen; cancellation before
+registration writes a tombstone. New attempts after undo have new IDs.
+Incident hold only increases. Errors return 503 (retry same request),
+no physical purge. The local SQLite prototype can diverge after partial
+failure; before activation require durable Git-only intent reconciliation,
+automatic verified dual root installation, UI status and bounded lifecycle.
+No release endpoint, and cutover remains blocked by logical_retention_enforcement.
