@@ -143,11 +143,31 @@ chmod 0600 "$root/identity/"*.pem "$root/identity/config.xml"
 # The marker is a technical folder excluded from Git; the fresh empty
 # marker is created only on this disposable archive export.
 mkdir "$root/cipher/.stfolder"
+# Capture only the test server's original metadata for the exact exported
+# commit; no DB or user keys are used by the recovered index process.
+kubectl -n "$ns" exec sync-0 -- python3 -c '
+import json, os, subprocess, urllib.parse, urllib.request
+repo="/data/git"
+head=subprocess.check_output(["git","--git-dir="+repo,"rev-parse","main"]).decode().strip()
+assert head==__import__("sys").argv[1]
+names=subprocess.check_output(["git","--git-dir="+repo,"ls-tree","-r","--name-only","-z",head]).split(b"\x00")
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+result={}
+for raw in filter(None,names):
+    name=raw.decode("utf-8")
+    url="http://127.0.0.1:8384/rest/db/file?"+urllib.parse.urlencode({"folder":"notes","file":name})
+    with opener.open(urllib.request.Request(url,headers={"X-API-Key":os.environ["GTM_SYNCTHING_API_KEY"]}),timeout=15) as response:
+        entry=json.load(response)["local"]
+    result[name]={k:entry[k] for k in ("name","version","size","numBlocks","type","localFlags","invalid","deleted","ignored","mustRescan")}
+assert subprocess.check_output(["git","--git-dir="+repo,"rev-parse","main"]).decode().strip()==head
+print(json.dumps(result))
+' "$local_head" >"$root/baseline.json"
+chmod 0600 "$root/baseline.json"
 docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --workdir / \
   --user "$(id -u):$(id -g)" \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
-  -v "$PWD:/src:ro" -v "$root/identity:/identity:ro" \
+  -v "$PWD:/src:ro" -v "$root/identity:/identity:ro" -v "$root/baseline.json:/baseline.json:ro" \
   -v "$root/cipher:/data/files:ro" \
   --entrypoint python3 gtm/sync:ci -B /src/server/integrity/sync_index_probe.py \
   --device-id "$remote_id" --folder-id notes >"$root/index-probe.json" || {
@@ -155,7 +175,7 @@ docker run --rm --network none --read-only --cap-drop ALL \
     echo 'Offline index feasibility not verified; do not enable recovered writer.' >&2
     exit 1
   }
-jq -e '.state=="offline_index_observed" and .filesIndexed>0 and .localDeleted==0 and .peerConnections==0 and .activationAllowed==false' \
+jq -e '.state=="offline_index_observed" and .filesIndexed>0 and (.validEntries+.receiveOnlyPendingEntries==.filesIndexed) and .localDeleted==0 and .peerConnections==0 and .activationAllowed==false and .indexReadyForActivation==false' \
   "$root/index-probe.json" >/dev/null
 cat "$root/index-probe.json"
-echo 'PASS: native cold index observed for real encrypted Git export with no peer connectivity; reconnect safety is NOT established.'
+echo 'PASS: cold-index behavior classified on actual encrypted export; pending receive-only entries and vector mismatch are not ready for activation.'
