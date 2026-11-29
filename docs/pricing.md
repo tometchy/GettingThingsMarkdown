@@ -31,9 +31,9 @@ Zaktualizuj i zweryfikuj model kosztów w skryptach, realne cenniki obu dostawc�
 `python3 scripts/full_git_cost_model.py` modeluje cztery plany, 25/50/75/100% wykorzystania, miesięczne i roczne rozliczenie, jawne narzuty na retencję i odbudowę, VAT, płatności, support, transfer/compute i wspólne usługi. `--payment-fraction 0.30` pozwala zbadać scenariusz sklepu, `--max-year-usd` podać hipotetyczną roczną cenę. Bez tej ceny roczny gate zwraca false. Parametry są scenariuszowe, nie stanowią oferty ani zweryfikowanego kosztu; wymagany margines przewagi max domyślnie 5 pp jest ilustracyjny. Model proporcjonalny nie uwzględnia zaokrąglenia liczby węzłów, minimalnej floty, realnego rozkładu klientów, całkowitej odbudowy w ocalałej chmurze ani pomiarów IOPS. Nie jest dowodem rentowności. Następnie należy uzupełnić model floty oraz zweryfikować koszty retencji i failover.
 
 
-## Wariant optymalizacji kosztów — propozycja do weryfikacji (2026-11-26)
+## Historyczny wariant RAID6 — scenariusz porównawczy (2026-11-26; nie bazowy MVP)
 
-Nie zmienia zatwierdzonych wymagań, planów ani cen. Zachowujemy dwa pełne Git, working tree A, limit historyczny, E2EE, dwie niezależne chmury, dwa kontenery danych na tenant, obowiązkową retencję logiczną MVP (§15), quorum i automatyczny failover. Zamiast kosztownego lokalnego mirroringu rozważamy wielodyskowe RAID6 z osobnym systemowym SSD, monitoringiem SMART, scrub, testami awarii i odbudowy. RAID6 nie jest ochroną przed administratorem.
+Nie zmienia zatwierdzonych wymagań, planów ani cen. Zachowujemy dwa pełne Git, working tree A, limit historyczny, E2EE, dwie niezależne chmury, dwa kontenery danych na tenant, obowiązkową retencję logiczną MVP (§15), quorum i automatyczny failover. W historycznym scenariuszu zamiast kosztownego lokalnego mirroringu rozważaliśmy wielodyskowe RAID6 z osobnym systemowym SSD, monitoringiem SMART, scrub, testami awarii i odbudowy. RAID6 nie jest ochroną przed administratorem.
 
 Oferty publiczne, nie zamówienia:
 - A Worldstream Dell T640: 18×12 TB HDD, 2×960 GB NVMe, 128 GB RAM, 499 EUR/mies. od, 1 Gb/s i 100 TB transferu. https://www.worldstream.com/en/dedicated-servers/storage . RAID6: 192 TB dziesiętne = 174.62 TiB teoretycznie użyteczne, 2.86 EUR/TiB/mies.
@@ -55,7 +55,62 @@ Awaria całej chmury: wariant 25% rezerwy nie gwarantuje pełnej odbudowy natych
 
 Sklepy: scenariusz 15% od kwoty netto zamiast Stripe (bez opłaty stałej) daje max 35.6% przy 99 USD miesięcznie, mniej niż basic 36.9%; nie spełnia kryterium przewagi max. Należy wycenić osobno każdy kanał zgodnie z regulaminem, przetestować 15% i 30%, rzeczywisty Stripe Billing, podatki, chargebacks i FX. Źródła: https://stripe.com/en-pl/pricing oraz https://stripe.com/en-pl/billing/pricing . Nie tworzyć live Price IDs.
 
-Retencja MVP (decyzja właściciela 2026-11-29, specyfikacja §15): obowiązkowa logiczna ochrona w dwóch istniejących Git, brak standing access do destrukcji dla zwykłego admina aplikacji, niezależne domeny uprawnień i kontrolowany break-glass. Fizyczny WORM wobec pełnego root/provider nie jest wymagany na MVP. Nie zakładaj dodatkowej stałej kopii ani opłat WORM w scenariuszu bazowym; licz koszt metadanych, rezerwacji, pełnych skanów, dłuższego przechowania blobów i tymczasowego rewrite/staging, a także narzuty dostępu i audytu. Chronione refy same nie duplikują blobów. OVH Backup Agent: 14 dni immutable backup, orientacyjnie 0.0081 USD/GB/mies. (https://www.ovhcloud.com/en/storage-solutions/backup-agent/) = ok. 8.10 USD/TB/mies. przed dodatkowymi danymi/zmianami; dodatkowa kopia Object Storage nie spełnia aktualnego ograniczenia dwóch pełnych kopii. Hetzner Storage Box ma kasowalne snapshoty (https://docs.hetzner.com/storage/storage-box/snapshots/). FSx ONTAP SnapLock Compliance pozostaje potencjalnym późniejszym wariantem, niezatwierdzonym cenowo. Nie zmieniamy providerów ani cen, nie kupujemy zasobów. W poprzednich scenariuszach „przed niezależną retencją” oznacza przed dodatkowymi kosztami ochrony/retencji i awarii; nie jest dowodem pełnej rentowności. Live purge nadal wyłączony.
+Retencja MVP (decyzja właściciela 2026-11-29, specyfikacja §15): obowiązkowa logiczna ochrona w dwóch istniejących Git, brak standing access do destrukcji dla zwykłego admina aplikacji, niezależne domeny uprawnień i kontrolowany break-glass. Fizyczny WORM wobec pełnego root/provider nie jest wymagany na MVP. Nie zakładaj dodatkowej stałej kopii ani opłat WORM w scenariuszu bazowym; licz koszt metadanych, rezerwacji, pełnych skanów, dłuższego przechowania blobów i tymczasowego rewrite/staging, a także narzuty dostępu i audytu. Chronione refy same nie duplikują blobów. OVH Backup Agent: 14 dni immutable backup, orientacyjnie 0.0081 USD/GB/mies. (https://www.ovhcloud.com/en/storage-solutions/backup-agent/) = ok. 8.10 USD/TB/mies. przed dodatkowymi danymi/zmianami; dodatkowa kopia Object Storage nie spełnia aktualnego ograniczenia dwóch pełnych kopii. Hetzner Storage Box ma kasowalne snapshoty (https://docs.hetzner.com/storage/storage-box/snapshots/). FSx ONTAP SnapLock Compliance pozostaje potencjalnym późniejszym wariantem, niezatwierdzonym cenowo. Dostawcy nie są ustaleni na stałe; wybór według polityki kosztowej poniżej. Nie zmieniamy cen planów, nie kupujemy zasobów. W poprzednich scenariuszach „przed niezależną retencją” oznacza przed dodatkowymi kosztami ochrony/retencji i awarii; nie jest dowodem pełnej rentowności. Live purge nadal wyłączony.
 
 ## Continuous integrity and failed-disk recovery cost gate
-See MVP-SPECIFICATION.md §17.1–17.2. Price models must include continuous full-disk/Git scrubs (target 24h, critical 48h), CPU/RAM/IOPS, incremental and full-rebuild bandwidth, a healthy capacity reserve for at least the largest single disk failure per cloud, and measured degraded operation. Example 9 TB of occupied disk needs ~104 MB/s of sustained reads per 24h pass before extra Git/FS passes; a 9 TB cross-cloud rebuild at 1 Gbit/s takes at least 20h in theory. Model local separate HDD without RAID vs RAID6/mirror with actual throughput, fault rates, supplier replacement costs and recovery reserve, independently protected retention and 100% tenant usage. Provider hardware intervention is distinct from application RTO. No price or architecture approval implied.
+See MVP-SPECIFICATION.md §17.1–17.2. Price models must include continuous full-disk/Git scrubs (target 24h, critical 48h), CPU/RAM/IOPS, incremental and full-rebuild bandwidth, a healthy capacity reserve for at least the largest single disk failure per cloud, and measured degraded operation. Example 9 TB of occupied disk needs ~104 MB/s of sustained reads per 24h pass before extra Git/FS passes; a 9 TB cross-cloud rebuild at 1 Gbit/s takes at least 20h in theory. Model local separate HDD without RAID vs RAID6/mirror with actual throughput, fault rates, supplier replacement costs and recovery reserve, mandatory logical retention and 100% tenant usage. Provider hardware intervention is distinct from application RTO. No price or architecture approval implied.
+
+
+## Aktualna polityka price-first (decyzja właściciela 2026-11-29)
+
+Porównujemy rzeczywistą cenę za użyteczny TiB po uwzględnieniu systemu,
+formatowania, ewentualnego RAID, kosztu rezerwy i odtworzenia, opłat
+instalacyjnych, publicznych IP, transferu, CPU/RAM i minimalnej floty.
+Nie zakładamy obowiązkowego RAID, dodatkowego backupu, snapshotów ani WORM.
+Dwie niezależne pełne kopie Git i E2EE są nadal obowiązkowe. Dodatkowe
+zabezpieczenia (również root-resistant WORM) preferujemy przy równym lub
+niższym koszcie całkowitym. Brak WORM nie eliminuje tańszego dostawcy.
+Cena publiczna nie gwarantuje stock, dostępności API, warunków umowy ani
+spełnienia testów wydajności i odzyskiwania.
+
+Publiczne oferty odczytane 29.11.2026 (EUR netto; tylko HDD, TB dziesiętne;
+systemowe SSD nie są liczone jako pojemność danych). Ceny są snapshotem
+porównawczym, nie zamówieniem. IPv4 i inne dodatki osobno.
+
+| Dostawca / model | HDD TB | RAM GB | EUR/mies. | Setup EUR | EUR/TB raw/mies. |
+|---|---:|---:|---:|---:|---:|
+| Hetzner SX65-2 | 64 (4×16) | 64 | 82.30 bez IPv4 | 39 | 1.286 |
+| Scaleway Store-2-L-144TB | 144 (12×12) | 64 | 299.99 | 299.99 | 2.083 |
+| Worldstream Dell T640 | 216 (18×12) | 128 | 499 | 0 | 2.310 |
+| Worldstream RX1330 M3 | 40 (4×10) | 32 | 115 | 0 | 2.875 |
+| Entronyx VAULT-176 | 176 (8×22) | 128 | 449 | 449 | 2.551 |
+
+Źródła: Hetzner cennik 15.06.2026 (aktualizacja 08.07):
+https://docs.hetzner.com/general/infrastructure-and-availability/price-adjustment/
+oraz konfiguracja https://docs.hetzner.com/robot/dedicated-server/server-lines/sx-server/ .
+Scaleway aktualna oferta: https://www.scaleway.com/en/dedibox/store/ .
+Worldstream aktualna oferta (100 TB transferu/mies. dla obu wskazanych
+konfiguracji): https://www.worldstream.com/en/dedicated-servers/storage/ .
+Entronyx: https://entronyx.cloud/en/bare-metal . Opis WORM jako use case
+nie dowodzi nieodwoływalnej retencji dla lokalnych dysków; osobna opcja
+backup ma własny koszt. Brak zweryfikowanej bezpośredniej tańszej
+WORM-alternatywy w tym porównaniu.
+
+Shortlist startowy: Hetzner A (64 TB) + Worldstream B (40 TB) =
+197.30 EUR/mies. przed IP/innymi usługami i 39 EUR jednorazowego setup.
+Przy 75% wykorzystaniu i W=Q, bez RAID, teoretyczna wspólna pojemność
+logiczna min(64*0.75/2,40*0.75)=24 TB (21.83 TiB), przed formatowaniem,
+dodatkowym zapasem odbudowy, narzutami i limitami CPU/RAM/IOPS. To tylko
+próg zakupu dwóch storage node, nie kompletna działająca flota. Nie
+obiecuj pełnej pojemności ani HA na dwóch pojedynczych węzłach bez
+zweryfikowanego modelu rezerwy i przywrócenia. Przy większej flocie
+porównaj Hetzner A + Scaleway B (niższy koszt B/TB w tej tabeli),
+Worldstream i rzeczywiste oferty auction/limited. Wybieraj według
+całkowitego kosztu dla konkretnego popytu, a nie samej ceny jednostkowej.
+Wariant historyczny 798.99 EUR/mies. nie jest domyślną flotą startową.
+
+Porównaj przed zakupem rzeczywistą dostępność SKU, niezależność
+właścicieli/operatorów i centrów danych, hardware replacement,
+automatyzację provisioningu i fencing, wydajność oraz liczbę węzłów
+potrzebną przy pełnym obciążeniu. Nie zmieniono cen planów ani nie
+uruchomiono płatnych zasobów.
