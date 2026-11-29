@@ -246,6 +246,8 @@ class Witness:
             for ref, oid in s["refs"].items():
                 require(ref in a and (ref.startswith("refs/heads/") or a[ref] == oid), "protected_ref_changed")
             generation = s["generation"] + 1
+            from retention_protection import record_anchor
+            record_anchor(s, a, generation, self.now())
             record = {"schema": 1, "kind": "generation", "tenant": tenant, "generation": generation,
                       "previousDigest": s["anchorDigest"], "refsDigest": digest(a), "committedUnix": self.now()}
             s.update(generation=generation, refs=a, anchorDigest=digest(record), challenge=None)
@@ -371,6 +373,9 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("initialize")
+    c = sub.add_parser("reserve-retention")
+    c.add_argument("hold_id")
+    c.add_argument("generation",type=int)
     c = sub.add_parser("enroll-writers")
     c.add_argument("identities")
     c = sub.add_parser("challenge")
@@ -409,6 +414,9 @@ def main():
         tenant = args.tenant
         if args.cmd == "initialize":
             result = w.initialize(tenant)
+        elif args.cmd == "reserve-retention":
+            from retention_protection import reserve
+            result = reserve(w,tenant,args.hold_id,args.generation)
         elif args.cmd == "enroll-writers":
             from writer_fence import enroll
             result = enroll(w, tenant, decode(read(args.identities)))
