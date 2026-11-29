@@ -174,7 +174,7 @@ def cutover_status(s):
     if not repair or repair["state"] != "staged_verified":
         blockers.append("verified_staging")
     # These are deliberately unconditional until actually implemented.
-    blockers += ["independent_retention", "external_rollback_watermark",
+    blockers += ["logical_retention_enforcement", "external_rollback_watermark",
                  "verified_target_mount_and_worktree", "replacement_writer_enrollment",
                  "provider_fence_and_cutover_adapter"]
     return {"tenant": s["tenant"], "generation": s["generation"],
