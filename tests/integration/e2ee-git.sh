@@ -131,3 +131,31 @@ if [ ! -f "$root/restored/ToDo/test.md" ] || \
   exit 1
 fi
 echo "PASS: Syncthing E2EE, encrypted Git commit, HTTPS push, Git history export and native offline decrypt"
+
+
+# Probe the cold index from the actual Git-exported encrypted tree, never
+# from the original Syncthing DB. The old device stays running, so enforce
+# a separate network namespace with no interfaces except loopback.
+mkdir -m 0700 "$root/identity"
+kubectl -n "$ns" exec sync-0 -- tar -C /data/syncthing -cf - config.xml cert.pem key.pem | \
+  tar -C "$root/identity" -xf -
+chmod 0600 "$root/identity/"*.pem "$root/identity/config.xml"
+# The marker is a technical folder excluded from Git; the fresh empty
+# marker is created only on this disposable archive export.
+mkdir "$root/cipher/.stfolder"
+docker run --rm --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --workdir / \
+  --user "$(id -u):$(id -g)" \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
+  -v "$PWD:/src:ro" -v "$root/identity:/identity:ro" \
+  -v "$root/cipher:/data/files:ro" \
+  --entrypoint python3 gtm/sync:ci -B /src/server/integrity/sync_index_probe.py \
+  --device-id "$remote_id" --folder-id notes >"$root/index-probe.json" || {
+    cat "$root/index-probe.json"
+    echo 'Offline index feasibility not verified; do not enable recovered writer.' >&2
+    exit 1
+  }
+jq -e '.state=="offline_index_observed" and .filesIndexed>0 and .localDeleted==0 and .peerConnections==0 and .activationAllowed==false' \
+  "$root/index-probe.json" >/dev/null
+cat "$root/index-probe.json"
+echo 'PASS: native cold index observed for real encrypted Git export with no peer connectivity; reconnect safety is NOT established.'
