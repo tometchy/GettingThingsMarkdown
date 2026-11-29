@@ -37,6 +37,7 @@ def reserve(w,tenant,hold_id,expected_generation,*,path_digest=None):
                 and s["challenge"] is None and s.get("writerFence",{}).get("phase")=="open",
                 "retention_requires_current_open_anchor")
         holds=s.setdefault("retentionHolds",{})
+        require(hold_id not in s.get("retentionCanceledIntents",{}),"retention_intent_conflict_or_canceled")
         existing=holds.get(hold_id)
         if existing is None:
             require(len(holds)<MAX_HOLDS,"retention_hold_limit")
@@ -45,15 +46,13 @@ def reserve(w,tenant,hold_id,expected_generation,*,path_digest=None):
             existing={"holdId":hold_id,"ref":ref,"oid":s["refs"][MAIN],
                       "sourceGeneration":s["generation"],"sourceAnchorDigest":s["anchorDigest"],
                       "protectedSinceUnix":None,"notBeforeUnix":None,"confirmedGeneration":None}
+            if path_digest is not None:
+                existing["intent"]={"pathDigest":path_digest,"state":"pending","requestedUnix":w.now()}
             holds[hold_id]=existing
         if path_digest is not None:
             intent=existing.get("intent")
-            if intent is None:
-                require(existing["protectedSinceUnix"] is None,"cannot_adopt_confirmed_hold")
-                existing["intent"]={"pathDigest":path_digest,"state":"pending","requestedUnix":w.now()}
-            else:
-                require(intent["pathDigest"]==path_digest and intent["state"]=="pending",
-                        "retention_intent_conflict_or_canceled")
+            require(intent is not None and intent["pathDigest"]==path_digest and intent["state"]=="pending",
+                    "retention_intent_conflict_or_canceled")
         if existing["protectedSinceUnix"] is not None:
             return intent_status(s,existing)
         now=w.now()
@@ -86,8 +85,15 @@ def cancel_intent(w,tenant,hold_id,path_digest):
             and isinstance(path_digest,str) and PATH_DIGEST.fullmatch(path_digest),"invalid_retention_intent")
     with w.transaction(tenant) as s:
         h=s.get("retentionHolds",{}).get(hold_id)
-        require(h is not None and h.get("intent",{}).get("pathDigest")==path_digest,
-                "retention_intent_missing")
+        if h is None:
+            # A lost open response or failed local publish must not prevent
+            # undo. Record a bounded tombstone before acknowledging cancel.
+            canceled=s.setdefault("retentionCanceledIntents",{})
+            require(hold_id in canceled or len(canceled)<128,"retention_cancel_limit")
+            require(hold_id not in canceled or canceled[hold_id]==path_digest,"retention_intent_conflict")
+            canceled[hold_id]=path_digest
+            return {"state":"canceled","retentionConfirmed":False,"purgeAllowed":False}
+        require(h.get("intent",{}).get("pathDigest")==path_digest,"retention_intent_missing")
         intent=h["intent"]
         if intent["state"]!="canceled":
             intent["state"]="canceled"
