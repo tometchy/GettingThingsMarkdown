@@ -355,6 +355,9 @@ def main():
     backend = p.add_mutually_exclusive_group(required=True)
     backend.add_argument("--state-dir")
     backend.add_argument("--etcd-config")
+    p.add_argument("--watermark-dir", help="Independent durable directory for etcd rollback protection")
+    p.add_argument("--allow-unwatermarked-development", action="store_true",
+                   help="Explicitly unsafe etcd development mode only")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("initialize")
@@ -384,6 +387,14 @@ def main():
     try:
         from witness_etcd import EtcdStore
         store = EtcdStore.from_config(args.etcd_config) if args.etcd_config else None
+        require(not args.etcd_config or bool(args.watermark_dir) != args.allow_unwatermarked_development,
+                "etcd_requires_watermark_or_explicit_development_override")
+        require(not args.allow_unwatermarked_development or bool(args.etcd_config),
+                "development_override_requires_etcd")
+        if args.watermark_dir:
+            require(store is not None, "watermark_requires_etcd")
+            from witness_watermark import WatermarkedStore
+            store = WatermarkedStore(store, args.watermark_dir)
         w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
         tenant = args.tenant
         if args.cmd == "initialize":

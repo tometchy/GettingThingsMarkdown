@@ -64,6 +64,8 @@ jobs:
           python3 tests/integration/recovery-source.py
           python3 tests/integration/recovery-binding.py
           python3 tests/integration/history-purge-candidate.py
+      - name: Verify independent witness watermark fault handling
+        run: python3 tests/integration/witness-watermark.py
       - name: Verify real three-member etcd witness quorum
         run: bash tests/integration/witness-etcd.sh
       - name: Test storage-health Prometheus alert rules
@@ -114,7 +116,7 @@ jobs:
         run: |
           root=$(mktemp -d)
           chmod 0777 "$root"
-          if docker run --rm --network none -v "$root:/data" -e GTM_WRITER_FENCE_MODE=required -e GTM_RECOVERY_LAYOUT=git-only -e GTM_SYNCTHING_API_KEY=test -e GTM_GIT_URL=https://invalid.example/git -e GTM_GIT_PASSWORD=test --entrypoint sh gtm/sync:ci /usr/local/bin/entrypoint.sh; then
+          if docker run --rm --network none --workdir / -v "$root:/data" -e GTM_WRITER_FENCE_MODE=required -e GTM_RECOVERY_LAYOUT=git-only -e GTM_SYNCTHING_API_KEY=test -e GTM_GIT_URL=https://invalid.example/git -e GTM_GIT_PASSWORD=test --entrypoint sh gtm/sync:ci /usr/local/bin/entrypoint.sh; then
             echo "Strict startup unexpectedly succeeded" >&2; exit 1
           fi
           test -z "$(ls -A "$root")"
