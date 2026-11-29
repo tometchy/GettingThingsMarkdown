@@ -53,6 +53,22 @@ public sealed class HistoryProtectionPolicyTests
     }
 
     [Fact]
+    public void WitnessIdentityIsStableForRetryAndDistinctAfterRestart()
+    {
+        var account = new Account();
+        var intent = HistoryProtectionPolicy.New(account.Id, "opaque/path", Now);
+        var hold = RetentionWitnessClient.HoldId(intent);
+        Assert.Matches("^[a-f0-9]{32}$", hold);
+        Assert.Equal(hold, RetentionWitnessClient.HoldId(intent));
+        Assert.Equal("gtm-" + account.Id.ToString("N"), RetentionWitnessClient.Tenant(account.Id));
+        Assert.Matches("^[a-f0-9]{64}$", RetentionWitnessClient.PathDigest(intent.OpaquePath));
+        HistoryProtectionPolicy.Cancel(intent, Now.AddDays(1));
+        Assert.Equal(hold, RetentionWitnessClient.HoldId(intent));
+        HistoryProtectionPolicy.RestartCanceled(intent, Now.AddDays(2));
+        Assert.NotEqual(hold, RetentionWitnessClient.HoldId(intent));
+    }
+
+    [Fact]
     public void NoPurgingIsImpliedByAnExpiredDeadline()
     {
         var account = new Account();

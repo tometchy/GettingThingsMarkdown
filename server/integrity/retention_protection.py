@@ -16,6 +16,8 @@ from recovery_witness import require, TENANT, OID
 from git_integrity import IntegrityError, complete_repo, git, refs
 
 MIN_SECONDS=7*24*3600
+MAX_INCIDENT_DAYS=365
+PATH_DIGEST=re.compile(r"[a-f0-9]{64}\Z")
 TICKET_SECONDS=900
 MAX_HOLDS=64
 HOLD_ID=re.compile(r"[a-f0-9]{32}\Z")
@@ -23,16 +25,19 @@ PREFIX="refs/gtmd/protected/retention-"
 MAIN="refs/heads/main"
 
 
-def reserve(w,tenant,hold_id,expected_generation):
+def reserve(w,tenant,hold_id,expected_generation,*,path_digest=None):
     """Coordinator request, never user purge authorization."""
     require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
             and type(expected_generation) is int and expected_generation>0,
             "invalid_retention_request")
+    require(path_digest is None or isinstance(path_digest,str) and PATH_DIGEST.fullmatch(path_digest),
+            "invalid_intent_path_digest")
     with w.transaction(tenant) as s:
         require(s["generation"]==expected_generation and s["repair"] is None
                 and s["challenge"] is None and s.get("writerFence",{}).get("phase")=="open",
                 "retention_requires_current_open_anchor")
         holds=s.setdefault("retentionHolds",{})
+        require(hold_id not in s.get("retentionCanceledIntents",{}),"retention_intent_conflict_or_canceled")
         existing=holds.get(hold_id)
         if existing is None:
             require(len(holds)<MAX_HOLDS,"retention_hold_limit")
@@ -41,9 +46,15 @@ def reserve(w,tenant,hold_id,expected_generation):
             existing={"holdId":hold_id,"ref":ref,"oid":s["refs"][MAIN],
                       "sourceGeneration":s["generation"],"sourceAnchorDigest":s["anchorDigest"],
                       "protectedSinceUnix":None,"notBeforeUnix":None,"confirmedGeneration":None}
+            if path_digest is not None:
+                existing["intent"]={"pathDigest":path_digest,"state":"pending","requestedUnix":w.now()}
             holds[hold_id]=existing
+        if path_digest is not None:
+            intent=existing.get("intent")
+            require(intent is not None and intent["pathDigest"]==path_digest and intent["state"]=="pending",
+                    "retention_intent_conflict_or_canceled")
         if existing["protectedSinceUnix"] is not None:
-            return status(existing)
+            return intent_status(s,existing)
         now=w.now()
         return {"state":"retention_reserved","ticket":sign({
             "schema":1,"kind":"retention_root","tenant":tenant,"holdId":hold_id,
@@ -51,12 +62,61 @@ def reserve(w,tenant,hold_id,expected_generation):
             "sourceGeneration":existing["sourceGeneration"],
             "sourceAnchorDigest":existing["sourceAnchorDigest"],
             "issuedUnix":now,"expiresUnix":now+TICKET_SECONDS},w.key),
-            "notBeforeUnix":None,"purgeAllowed":False,"independentRetentionVerified":False}
+            "notBeforeUnix":None,"effectiveNotBeforeUnix":s.get("retentionIncidentUntilUnix"),
+            "retentionConfirmed":False,"purgeAllowed":False,"independentRetentionVerified":False}
 
 
 def status(hold):
     return {"state":"logical_retention_confirmed" if hold["protectedSinceUnix"] is not None else "retention_reserved",
             **hold,"purgeAllowed":False,"independentRetentionVerified":False}
+
+
+def open_intent(w,tenant,hold_id,path_digest):
+    # Fetch current generation, then reserve with CAS; a concurrent anchor
+    # or freeze is a retry, never permission to bind to a stale generation.
+    require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
+            and isinstance(path_digest,str) and PATH_DIGEST.fullmatch(path_digest),"invalid_retention_intent")
+    s=w.status(tenant)
+    return reserve(w,tenant,hold_id,s["generation"],path_digest=path_digest)
+
+
+def cancel_intent(w,tenant,hold_id,path_digest):
+    require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
+            and isinstance(path_digest,str) and PATH_DIGEST.fullmatch(path_digest),"invalid_retention_intent")
+    with w.transaction(tenant) as s:
+        h=s.get("retentionHolds",{}).get(hold_id)
+        if h is None:
+            # A lost open response or failed local publish must not prevent
+            # undo. Record a bounded tombstone before acknowledging cancel.
+            canceled=s.setdefault("retentionCanceledIntents",{})
+            require(hold_id in canceled or len(canceled)<128,"retention_cancel_limit")
+            require(hold_id not in canceled or canceled[hold_id]==path_digest,"retention_intent_conflict")
+            canceled[hold_id]=path_digest
+            return {"state":"canceled","retentionConfirmed":False,"purgeAllowed":False}
+        require(h.get("intent",{}).get("pathDigest")==path_digest,"retention_intent_missing")
+        intent=h["intent"]
+        if intent["state"]!="canceled":
+            intent["state"]="canceled"
+            intent["canceledUnix"]=w.now()
+        # The protected root remains. A cancellation never releases data,
+        # and a retry of the old request cannot reopen this intent.
+        return intent_status(s,h)
+
+
+def extend_incident(w,tenant,until):
+    require(type(until) is int and 0<until<=w.now()+MAX_INCIDENT_DAYS*86400+300,
+            "invalid_retention_incident_deadline")
+    with w.transaction(tenant) as s:
+        s["retentionIncidentUntilUnix"]=max(s.get("retentionIncidentUntilUnix",0),until)
+        return {"holdUntilUnix":s["retentionIncidentUntilUnix"],"purgeAllowed":False}
+
+
+def intent_status(s,h):
+    result=status(h)
+    result["effectiveNotBeforeUnix"]=max(h["notBeforeUnix"] or 0,
+                                         s.get("retentionIncidentUntilUnix",0)) or None
+    result["retentionConfirmed"]=h["protectedSinceUnix"] is not None
+    return result
 
 
 def record_anchor(s,manifest,generation,now):

@@ -36,8 +36,13 @@ platform mechanisms. Maintain two permanent data containers per tenant,
 one complete Git repository per replica, no LFS/S3 dependency in the
 target MVP and no unnecessary resident services, databases, queues or
 third permanent full data copy. Use shared capacity and one-shot repair
-where possible. Never trade away data integrity, independent retention,
+where possible. Never trade away data integrity, mandatory seven-day logical retention,
 E2EE, failure-domain independence or safe recovery for lower costs.
+Per owner decision in MVP-SPECIFICATION.md §15, provider-enforced WORM
+against full infrastructure root/provider control is a post-MVP option,
+not a release gate. Do not misrepresent logical retention as physical
+immutability. Ordinary application administrators must still have no
+standing destructive infrastructure access.
 
 No paid resource provisioning, production migration, destructive repair
 or unsafe cutover without explicit owner authorization. Keep development
