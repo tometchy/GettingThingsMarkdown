@@ -5,7 +5,7 @@ namespace GettingThingsMarkdown.ControlPlane;
 
 /// <summary>
 /// A durable, account-owned request to remove an opaque encrypted path from Git
-/// history. An intent NEVER erases Git objects. A separately verified immutable
+/// history. An intent NEVER erases Git objects. A separately verified mandatory logical
 /// retention and dual-replica purge process is required before completing it.
 /// </summary>
 public sealed class HistoryDeletionIntent
