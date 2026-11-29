@@ -53,6 +53,24 @@ and no access to user plaintext/keys remain mandatory; strong prevention of
 full infrastructure root/provider access to ciphertext is optional for MVP.
 Never substitute a local RAID or provider backup for cross-provider copies.
 
+**Provider-agnostic is a product requirement. We do not build the product
+around a particular provider; providers compete for us on price.** Keep
+application data and protocols portable (Linux, standard Kubernetes,
+Git, Syncthing, HTTPS/mTLS and portable encrypted configuration). Limit
+vendor-specific code to provisioning, networking, physical storage and
+provider fencing/support adapters. Prefer native standard capabilities
+and simple configuration over an unnecessary abstraction framework.
+A planned provider replacement must reuse the same verified staging,
+recovery and fencing mechanisms as disk/node recovery. Move one role
+at a time, preserve tenant UUID, device identity, client-facing endpoints,
+keys, all refs, retention and billing state. Allow a temporary isolated
+staging copy during migration, never a third permanent active replica.
+Do not require customer-side reconfiguration or access to plaintext.
+Include setup, transfer/egress, temporary overlap, retirement, hardware
+availability and actual migration downtime in total cost. Do not tie
+trust keys, routing or portable backups to a single provider's services.
+Never switch or destroy the old replica merely because a copy succeeded.
+
 No paid resource provisioning, production migration, destructive repair
 or unsafe cutover without explicit owner authorization. Keep development
 fixtures clearly distinct from production guarantees. Use real tests

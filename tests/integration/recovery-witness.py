@@ -12,6 +12,9 @@ import recovery_crypto as crypto
 import recovery_witness as w
 import replica_evidence as e
 import git_integrity as g
+import provider_migration as migration
+import writer_fence as fence
+from retention_protection import extend_incident
 
 TENANT = "gtm-" + "a"*32
 
@@ -66,6 +69,94 @@ class Tests(unittest.TestCase):
         ch=self.w.challenge(TENANT,"repair","sync","new-pvc")
         repair=self.w.start_repair(TENANT,self.attest(ch,"history"))
         return repair["operation"]
+
+    def prepare_migration(self,role="history"):
+        self.anchor()
+        fence.enroll(self.w,TENANT,{
+            "sync":{"podUid":"sync-pod","nodeUid":"sync-node","pvcUids":["sync-data","sync-live"]},
+            "history":{"podUid":"history-pod","nodeUid":"history-node","pvcUids":["history-data"]}})
+        key,pub=self.root/"new.key",self.root/"new.pub"
+        subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],check=True)
+        subprocess.run(["openssl","pkey","-in",str(key),"-pubout","-out",str(pub)],check=True)
+        target={"cloud":"new-provider","sourceUrl":"https://new.example.invalid/repo.git",
+                "publicKeyFingerprint":crypto.fingerprint(pub),
+                "pvcUids":["new-data","new-live"] if role=="sync" else ["new-data"]}
+        return key,pub,target
+
+    def candidate(self,role,key,target,plan):
+        repo=self.root/"candidate.git"
+        g.stage_rebuild(str(self.repo/".git"),repo,plan["payload"]["refs"],60)
+        return migration.candidate(repo,plan,self.public["witness"],key,tenant=TENANT,
+            role=role,target=target,clock=lambda:self.now,timeout=60)
+
+    def test_provider_migration_real_git_preflight_no_trust_or_state_change(self):
+        key,pub,target=self.prepare_migration()
+        old=self.w.status(TENANT)
+        p=migration.plan(self.w,TENANT,"history",target,1)
+        proof=self.candidate("history",key,target,p)
+        result=migration.review(self.w,TENANT,p,proof,pub)
+        self.assertEqual(result["state"],"candidate_git_verified")
+        self.assertFalse(result["activationAllowed"])
+        self.assertFalse(result["trustChangeAllowed"])
+        self.assertFalse(result["sourceDeletionAllowed"])
+        self.assertEqual(self.w.status(TENANT),old)
+        self.assertEqual(g.refs(self.root/"candidate.git"),old["refs"])
+        self.assertEqual(g.refs(self.repo/".git"),old["refs"])
+        self.assertEqual(self.w.cfg[TENANT]["history"]["cloud"],"history-cloud")
+
+    def test_provider_migration_rejects_existing_cloud_key_volume_and_endpoint(self):
+        key,pub,target=self.prepare_migration()
+        cases=[{"cloud":"sync-cloud"},{"cloud":"history-cloud"},
+               {"sourceUrl":"https://sync.example.invalid/another.git"},
+               {"sourceUrl":"https://user:secret@new.example.invalid/repo.git"},
+               {"sourceUrl":"http://new.example.invalid/repo.git"},
+               {"publicKeyFingerprint":crypto.fingerprint(self.public["sync"])},
+               {"publicKeyFingerprint":crypto.fingerprint(self.public["witness"])},
+               {"pvcUids":["history-data"]},{"pvcUids":["new-data","new-live"]}]
+        for change in cases:
+            with self.subTest(change=change),self.assertRaises(crypto.RecoveryError):
+                migration.plan(self.w,TENANT,"history",{**target,**change},1)
+        with self.assertRaisesRegex(crypto.RecoveryError,"generation_changed"):
+            migration.plan(self.w,TENANT,"history",target,2)
+
+    def test_provider_migration_rejects_wrong_key_wrong_refs_and_expiry(self):
+        key,pub,target=self.prepare_migration("sync")
+        p=migration.plan(self.w,TENANT,"sync",target,1)
+        repo=self.root/"candidate.git"
+        g.stage_rebuild(str(self.repo/".git"),repo,p["payload"]["refs"],60)
+        kwargs={"tenant":TENANT,"role":"sync","target":target,"clock":lambda:self.now,"timeout":60}
+        with self.assertRaisesRegex(crypto.RecoveryError,"candidate_key_mismatch"):
+            migration.candidate(repo,p,self.public["witness"],self.keys["history"],**kwargs)
+        with self.assertRaisesRegex(crypto.RecoveryError,"candidate_identity_mismatch"):
+            migration.candidate(repo,p,self.public["witness"],key,**{**kwargs,"target":{**target,"cloud":"wrong"}})
+        g.git(repo,"update-ref","-d","refs/gtmd/protected/hold")
+        with self.assertRaises(g.IntegrityError):
+            migration.candidate(repo,p,self.public["witness"],key,**kwargs)
+        self.now+=migration.TTL
+        with self.assertRaisesRegex(crypto.RecoveryError,"expired_migration_plan"):
+            migration.candidate(repo,p,self.public["witness"],key,**kwargs)
+
+    def test_provider_migration_rejects_changed_retention_generation_and_freeze(self):
+        key,pub,target=self.prepare_migration()
+        p=migration.plan(self.w,TENANT,"history",target,1)
+        proof=self.candidate("history",key,target,p)
+        with self.assertRaisesRegex(crypto.RecoveryError,"candidate_key_mismatch"):
+            migration.review(self.w,TENANT,p,proof,self.public["sync"])
+        bad=crypto.sign({**proof["payload"],"activationAllowed":True},key)
+        with self.assertRaisesRegex(crypto.RecoveryError,"evidence_mismatch"):
+            migration.review(self.w,TENANT,p,bad,pub)
+        extend_incident(self.w,TENANT,self.now+86400)
+        with self.assertRaisesRegex(crypto.RecoveryError,"plan_stale"):
+            migration.review(self.w,TENANT,p,proof,pub)
+        p2=migration.plan(self.w,TENANT,"history",target,1)
+        proof2=migration.candidate(self.root/"candidate.git",p2,self.public["witness"],key,
+            tenant=TENANT,role="history",target=target,clock=lambda:self.now,timeout=60)
+        self.anchor()
+        with self.assertRaisesRegex(crypto.RecoveryError,"plan_stale"):
+            migration.review(self.w,TENANT,p2,proof2,pub)
+        fence.freeze(self.w,TENANT,"incident")
+        with self.assertRaisesRegex(crypto.RecoveryError,"current_open_anchor"):
+            migration.plan(self.w,TENANT,"history",target,2)
 
     def test_monotonic_anchor_restart_and_replay(self):
         ch=self.w.challenge(TENANT,"anchor")

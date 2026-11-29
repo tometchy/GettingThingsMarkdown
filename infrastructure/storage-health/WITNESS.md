@@ -662,3 +662,53 @@ no physical purge. The local SQLite prototype can diverge after partial
 failure; before activation require durable Git-only intent reconciliation,
 automatic verified dual root installation, UI status and bounded lifecycle.
 No release endpoint, and cutover remains blocked by logical_retention_enforcement.
+
+
+## Provider-neutral migration preflight
+
+A provider replacement is planned replica recovery, not a new resident
+service. Keep both current replicas and all signed metadata. The target
+is a temporary isolated staging copy with no tenant traffic. Do not
+change the pinned witness config, initialize a replacement witness,
+reuse the old replica key, or delete the old volume based on a copy.
+
+Trusted offline operator creates a target inventory JSON with exactly:
+cloud (new independent provider label), sourceUrl (distinct HTTPS
+endpoint without credentials/query/fragment), publicKeyFingerprint
+(SHA-256 of the new Ed25519 public DER), pvcUids (sorted unique IDs,
+two for Sync, one for History). Generate the new key on its trusted
+host, outside tenant containers. Independently verify actual provider
+independence, endpoint ownership, storage bindings and key custody;
+the JSON alone is not proof.
+
+Use recovery_witness.py with its existing --config --key --tenant
+and --state-dir or guarded --etcd-config/--watermark-dir options,
+then plan-provider-migration ROLE INVENTORY GENERATION. Save the
+signed JSON output privately. This reads a current open enrolled
+anchor under the same witness transaction/CAS, does not change state
+or authorize a new writer. The plan expires after 48h. It binds the
+exact refs, anchor, trust digest, epoch, retention digest and proposed
+identity. Do not use it as a transfer credential.
+
+Using an independently authorized isolated Git export and the existing
+verified rebuild primitive, prepare a candidate repository. On the
+candidate trusted host, run provider_migration.py with --repo,
+--plan, --witness-public, --new-key, --tenant, --role and
+--target-inventory. It requires an independently supplied matching
+inventory, original signed plan, matching new key, full direct-I/O
+comparison and Git integrity scan of all exact refs. No repo mutation.
+Save its signed evidence privately. On the witness use
+review-provider-migration PLAN EVIDENCE NEW_PUBLIC_KEY. It checks
+the new signature, freshness and the current guarded witness state,
+including generation, epoch and retention. A stale plan, changed
+retention, freeze, wrong candidate key/volume/endpoint or wrong refs
+must not be accepted.
+
+The review is only candidate_git_verified; activationAllowed,
+trustChangeAllowed and sourceDeletionAllowed are always false.
+It does not bind a physical mount, restore full Sync/History state,
+move the witness trust, switch DNS or prove the candidate remained
+unchanged after scanning. Final frozen anchor, delta transfer,
+independently verified mount and role state, atomic trust handoff,
+writer fencing, routing and safe retirement remain production gates.
+No paid resource, migration or cutover is performed.

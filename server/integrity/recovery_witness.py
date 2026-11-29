@@ -373,6 +373,14 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("initialize")
+    c = sub.add_parser("plan-provider-migration")
+    c.add_argument("role", choices=ROLES)
+    c.add_argument("target_inventory")
+    c.add_argument("generation", type=int)
+    c = sub.add_parser("review-provider-migration")
+    c.add_argument("plan")
+    c.add_argument("evidence")
+    c.add_argument("new_public")
     c = sub.add_parser("reserve-retention")
     c.add_argument("hold_id")
     c.add_argument("generation",type=int)
@@ -414,6 +422,12 @@ def main():
         tenant = args.tenant
         if args.cmd == "initialize":
             result = w.initialize(tenant)
+        elif args.cmd == "plan-provider-migration":
+            from provider_migration import plan
+            result = plan(w, tenant, args.role, decode(read(args.target_inventory)), args.generation)
+        elif args.cmd == "review-provider-migration":
+            from provider_migration import review
+            result = review(w, tenant, decode(read(args.plan)), decode(read(args.evidence)), args.new_public)
         elif args.cmd == "reserve-retention":
             from retention_protection import reserve
             result = reserve(w,tenant,args.hold_id,args.generation)
