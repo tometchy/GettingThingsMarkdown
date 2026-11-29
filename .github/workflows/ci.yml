@@ -53,6 +53,7 @@ jobs:
           python3 tests/integration/witness-api.py
           python3 tests/integration/stage-runner.py
           python3 tests/integration/stage-mount-guard.py
+          python3 tests/integration/sync-index-probe.py
           python3 tests/integration/sync-startup-record.py
           sudo python3 tests/integration/sync-startup-record.py
           python3 tests/integration/writer-fencing.py
