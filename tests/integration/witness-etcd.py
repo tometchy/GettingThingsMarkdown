@@ -10,11 +10,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 from witness_etcd import EtcdStore
-from recovery_crypto import RecoveryError
+from recovery_crypto import RecoveryError, sign
+from witness_watermark import WatermarkedStore
+import writer_fence
 from recovery_witness import Witness, config
 
 TENANT="gtm-"+"e"*32
 OTHER="gtm-"+"f"*32
+GUARDED="gtm-"+"d"*32
 
 
 def main():
@@ -93,6 +96,40 @@ def main():
             raise AssertionError("quorum did not return")
         assert after==before
         print("PASS: real three-member etcd CAS, concurrent witnesses, minority refuses reads/writes, recovery preserves signed state")
+        # Independent directory is outside the disposable etcd cluster.
+        # Replace its current signed value with an older VALID signed state
+        # at a higher etcd revision: mod_revision alone cannot detect this.
+        journal=root/"watermark"
+        journal.mkdir(mode=0o700)
+        guarded=WatermarkedStore(store,journal)
+        guarded_cfg={GUARDED:cfg[OTHER]}
+        w=Witness(None,guarded_cfg,keys["witness"][0],store=guarded)
+        w.initialize(GUARDED)
+        identities={role:{"podUid":role+"-pod","nodeUid":role+"-node","pvcUids":[role+"-pvc"]}
+                    for role in ("sync","history")}
+        writer_fence.enroll(w,GUARDED,identities)
+        old,rev=store.read(GUARDED)
+        writer_fence.freeze(w,GUARDED,"ci-incident")
+        frozen,new_rev=store.read(GUARDED)
+        assert new_rev>rev and w.status(GUARDED)["writerFence"]["phase"]=="freezing"
+        assert store.cas(GUARDED,new_rev,old)
+        assert store.read(GUARDED)[1]>new_rev
+        restarted=Witness(None,guarded_cfg,keys["witness"][0],store=WatermarkedStore(store,journal))
+        request=sign({"schema":1,"kind":"writer_permit_request","tenant":GUARDED,
+                      "role":"sync","epoch":1,"identity":identities["sync"],
+                      "requestId":"ci-old-writer","issuedUnix":restarted.now()},keys["sync"][0])
+        for action in (lambda:restarted.status(GUARDED),
+                       lambda:writer_fence.permit(restarted,GUARDED,"sync",request)):
+            try:
+                action()
+            except RecoveryError as exc:
+                assert str(exc)=="witness_state_rollback_or_substitution",str(exc)
+            else:
+                raise AssertionError("rolled-back witness allowed action")
+        # Recovery may use the exact known latest state, never an older one.
+        assert store.cas(GUARDED,store.read(GUARDED)[1],frozen)
+        assert restarted.status(GUARDED)["writerFence"]["phase"]=="freezing"
+        print("PASS: external digest watermark blocks valid older signed state and old writer permit on real etcd, even with higher mod_revision")
 
 
 if __name__=="__main__":
