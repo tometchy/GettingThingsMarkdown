@@ -85,7 +85,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def probe(root,identity,device,folder,timeout=120):
+def probe(root,identity,device,folder,timeout=120,baseline_path=Path('/baseline.json')):
     root,identity=Path(root),Path(identity)
     require(root==Path("/data/files") and identity==Path("/identity")
             and DEVICE_ID.fullmatch(device) and isinstance(folder,str) and 0<len(folder)<=128
@@ -94,6 +94,16 @@ def probe(root,identity,device,folder,timeout=120):
     readonly(root)
     readonly(identity)
     names=tree(root)
+    baseline_path=Path(baseline_path)
+    base_stat=baseline_path.lstat()
+    require(baseline_path==Path("/baseline.json") and stat.S_ISREG(base_stat.st_mode)
+            and 0<base_stat.st_size<=LIMIT and os.statvfs(baseline_path).f_flag&os.ST_RDONLY,
+            "index_probe_requires_read_only_baseline")
+    baseline=json.loads(baseline_path.read_bytes())
+    require(isinstance(baseline,dict) and set(baseline)==set(names),
+            "index_probe_baseline_path_mismatch")
+    for name in names:
+        require(classify(baseline[name],name)=="valid","index_probe_original_index_not_valid")
     cfg={"deviceId":device,"folderId":folder}
     with tempfile.TemporaryDirectory(prefix="gtmd-index-probe-") as temp:
         home=Path(temp)
@@ -152,12 +162,21 @@ def probe(root,identity,device,folder,timeout=120):
             indexed=0
             locally_changed=0
             valid=0
+            version_matches=0
+            size_matches=0
+            block_count_matches=0
             for name in names:
                 local=api("db/file",{"folder":folder,"file":name}).get("local")
                 classification=classify(local,name)
                 indexed+=1
                 locally_changed+=classification=="receive_only_pending"
                 valid+=classification=="valid"
+                original=baseline[name]
+                for field in ("version","size","numBlocks"):
+                    require(field in local and field in original,"index_probe_metadata_missing")
+                version_matches+=local["version"]==original["version"]
+                size_matches+=local["size"]==original["size"]
+                block_count_matches+=local["numBlocks"]==original["numBlocks"]
             connections=api("system/connections")["connections"]
             require(not any(v.get("connected") for v in connections.values()),
                     "index_probe_unexpected_peer")
@@ -167,6 +186,8 @@ def probe(root,identity,device,folder,timeout=120):
             return {"state":"offline_index_observed","filesIndexed":indexed,
                     "validEntries":valid,"receiveOnlyPendingEntries":locally_changed,
                     "indexReadyForActivation":False,
+                    "versionMatches":version_matches,"sizeMatches":size_matches,
+                    "blockCountMatches":block_count_matches,
                     "entriesWithLocalFlags":locally_changed,
                     "receiveOnlyChangedFiles":status.get("receiveOnlyChangedFiles"),
                     "localDeleted":status["localDeleted"],"peerConnections":0,
