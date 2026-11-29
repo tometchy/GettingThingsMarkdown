@@ -104,6 +104,16 @@ class Witness:
         state = verify(decode(raw), self.key, private=True)
         require(isinstance(state, dict) and state.get('schema') == 1 and state.get('tenant') == tenant
                 and state.get('trustDigest') == self.trust_digest(tenant), 'invalid_witness_state_or_trust_change')
+        if state.get("providerHandoff") is not None:
+            h=verify(state["providerHandoff"],self.key,private=True)
+            require(h["kind"]=="provider_trust_handoff" and h["tenant"]==tenant
+                    and h["generation"]==state["generation"] and h["anchorDigest"]==state["anchorDigest"]
+                    and h["newTrustDigest"]==state["trustDigest"]
+                    and state["writerFence"]["phase"]=="frozen"
+                    and h["epoch"]==state["writerFence"]["epoch"]
+                    and h["freezeDigest"]==digest(state["writerFence"]["freeze"])
+                    and h["activationAllowed"] is False and h["sourceDeletionAllowed"] is False,
+                    "invalid_frozen_provider_handoff")
         if state['generation']:
             anchor = verify(state['anchor'], self.key, private=True)
             require(anchor['generation'] == state['generation'] and anchor['tenant'] == tenant
@@ -377,6 +387,13 @@ def main():
     c.add_argument("role", choices=ROLES)
     c.add_argument("target_inventory")
     c.add_argument("generation", type=int)
+    c.add_argument("--frozen",action="store_true")
+    c = sub.add_parser("migration-scan-challenge")
+    c.add_argument("plan")
+    c = sub.add_parser("commit-provider-handoff")
+    for name in ("plan","old_sync","old_history","candidate","new_config"):
+        c.add_argument(name)
+    c.add_argument("--apply-development",action="store_true")
     c = sub.add_parser("review-provider-migration")
     c.add_argument("plan")
     c.add_argument("evidence")
@@ -424,7 +441,15 @@ def main():
             result = w.initialize(tenant)
         elif args.cmd == "plan-provider-migration":
             from provider_migration import plan
-            result = plan(w, tenant, args.role, decode(read(args.target_inventory)), args.generation)
+            result = plan(w, tenant, args.role, decode(read(args.target_inventory)), args.generation, frozen=args.frozen)
+        elif args.cmd == "migration-scan-challenge":
+            from provider_handoff import scan_challenge
+            result = scan_challenge(w,tenant,decode(read(args.plan)))
+        elif args.cmd == "commit-provider-handoff":
+            from provider_handoff import commit
+            result = commit(w,tenant,decode(read(args.plan)),decode(read(args.old_sync)),
+                            decode(read(args.old_history)),decode(read(args.candidate)),
+                            config(args.new_config,args.key),apply=args.apply_development)
         elif args.cmd == "review-provider-migration":
             from provider_migration import review
             result = review(w, tenant, decode(read(args.plan)), decode(read(args.evidence)), args.new_public)
@@ -438,6 +463,7 @@ def main():
             s = w.status(tenant)
             result = {"tenant": tenant, "generation": s["generation"], "revision": s.get("revision", 0),
                       "repairState": (s.get("repair") or {}).get("state"),
+                      "providerHandoff": s.get("providerHandoff"),
                       "activationAllowed": False}
         elif args.cmd == "challenge":
             result = w.challenge(tenant, args.kind, args.target_role, args.target_pvc)
