@@ -39,10 +39,19 @@ third permanent full data copy. Use shared capacity and one-shot repair
 where possible. Never trade away data integrity, mandatory seven-day logical retention,
 E2EE, failure-domain independence or safe recovery for lower costs.
 Per owner decision in MVP-SPECIFICATION.md §15, provider-enforced WORM
-against full infrastructure root/provider control is a post-MVP option,
-not a release gate. Do not misrepresent logical retention as physical
+against full infrastructure root/provider control is optional, not a
+release gate. Prefer it if equally priced or cheaper overall. Do not misrepresent logical retention as physical
 immutability. Ordinary application administrators must still have no
 standing destructive infrastructure access.
+Select two genuinely independent providers by lowest total cost for usable
+capacity and the required performance/recovery envelope. No fixed vendor,
+local RAID, provider backup, snapshot or privileged-operator-proof storage
+requirement for MVP. Prefer included additional protection only when it
+does not increase effective cost (including lost disk capacity). Default
+comparison is independent per-disk pools, not RAID0 across the node. E2EE
+and no access to user plaintext/keys remain mandatory; strong prevention of
+full infrastructure root/provider access to ciphertext is optional for MVP.
+Never substitute a local RAID or provider backup for cross-provider copies.
 
 No paid resource provisioning, production migration, destructive repair
 or unsafe cutover without explicit owner authorization. Keep development
