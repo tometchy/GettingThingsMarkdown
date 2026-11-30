@@ -856,7 +856,11 @@ technical-credentials-only development schema. Separate Ed25519 signer,
 two age recipients, monotonic local CAS, exact current frozen witness
 manifest and both stop proofs. A record is bound to the single parent
 of the commit changing its blob; a later unchanged configuration remains
-readable, replay at another parent is rejected. No activation or ack.
+readable, replay at another parent is rejected. The immediate previous
+signed record hash/version/generation is verified; recipient rotation is
+rejected pending a defined protocol. Deletion does not permit bootstrap.
+The isolated prepare_from_config orchestration rechecks witness after native
+Gitea reconstruction. No activation or ack.
 Real Git/age with synthetic witness and native Gitea recovery fixture from
 replica B are pending CI; full account schema, independent config version
 coordination, dual replication/ack, fencing and production credential

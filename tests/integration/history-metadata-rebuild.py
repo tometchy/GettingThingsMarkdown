@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 from git_integrity import git, refs
-from history_metadata_rebuild import prepare, REPO
+from history_metadata_rebuild import prepare, prepare_from_config, REPO
 from recovery_crypto import RecoveryError
 from tenant_config_fixture import Fixture
 
@@ -43,7 +43,8 @@ class Tests(unittest.TestCase):
             passwords=recovered
             dest=root/"stage"
             try:
-                result=prepare(source,dest,manifest,passwords)
+                result=prepare_from_config(source,dest,fixture,fixture.witness_pub,
+                                           fixture.tenant,fixture.config_pub,fixture.age[1])
             except Exception:
                 # Synthetic-only diagnostics; never print production logs
                 # or generated credentials.
@@ -56,6 +57,8 @@ class Tests(unittest.TestCase):
                         print(line,file=sys.stderr)
                 raise
             self.assertFalse(result["activationAllowed"])
+            self.assertEqual(result["configVersion"],1)
+            self.assertEqual(result["generation"],2)
             self.assertEqual(refs(dest/REPO),manifest)
             self.assertEqual(refs(source),manifest)
             self.assertTrue((dest/"data/gitea.db").is_file())

@@ -63,7 +63,7 @@ def blob(repo, commit):
     return oid
 
 
-def read_record(repo, head, anchor, tenant, config_public, age_key):
+def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_previous=True):
     oid = blob(repo, head)
     changed = git(repo, "log", "--first-parent", "--full-history", "--no-show-signature",
                   "--format=%H", "-n", "1", head, "--", BLOB).decode().strip()
@@ -85,7 +85,7 @@ def read_record(repo, head, anchor, tenant, config_public, age_key):
     record = verify(envelope, config_public)
     require(isinstance(record, dict) and set(record) == {
         "schema", "kind", "tenant", "version", "generation", "previousAnchor",
-        "previousTenant", "previousConfig", "technical"
+        "previousTenant", "previousConfig", "recipients", "technical"
     } and type(record["schema"]) is int and record["schema"] == 1
         and record["kind"] == "development_technical_config"
         and record["tenant"] == tenant
@@ -100,6 +100,20 @@ def read_record(repo, head, anchor, tenant, config_public, age_key):
             or (record["version"] > 1 and previous is not None
                 and isinstance(record["previousConfig"], str)
                 and HASH.fullmatch(record["previousConfig"])), "config_invalid_version_link")
+    recipients = record["recipients"]
+    require(isinstance(recipients, list) and len(recipients) == 2
+            and all(isinstance(x, str) and re.fullmatch(r"age1[0-9a-z]{58}", x) for x in recipients)
+            and recipients == sorted(set(recipients)), "config_invalid_recipients")
+    if check_previous and previous is not None:
+        # Validate the immediately preceding signed record, not just the
+        # syntactic shape of its digest. Rotation is intentionally unsupported
+        # until historical recipient/key handling is defined.
+        prior = read_record(repo, parent[0], anchor, tenant, config_public, age_key,
+                            check_previous=False)
+        require(prior is not None and prior["version"] + 1 == record["version"]
+                and digest(prior) == record["previousConfig"]
+                and prior["recipients"] == recipients
+                and prior["generation"] < record["generation"], "config_invalid_previous_record")
     validate_technical(record["technical"])
     return record
 
@@ -132,10 +146,12 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
     old = manifest[TENANT]
     prior = read_record(repo, old, anchor, tenant, config_public, age_key)
     require(expected_version == (prior["version"] if prior else 0), "config_version_conflict")
+    require(prior is None or prior["recipients"] == sorted(recipients), "config_recipient_rotation_unsupported")
     record = {"schema": 1, "kind": "development_technical_config", "tenant": tenant,
               "version": expected_version + 1, "generation": anchor["generation"] + 1,
               "previousAnchor": digest(anchor), "previousTenant": old,
-              "previousConfig": digest(prior) if prior else None, "technical": technical}
+              "previousConfig": digest(prior) if prior else None,
+              "recipients": sorted(recipients), "technical": technical}
     envelope = sign(record, config_signing)
     require(verify(envelope, config_public) == record, "config_signer_mismatch")
     args = ["age"]

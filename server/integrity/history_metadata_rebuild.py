@@ -234,3 +234,22 @@ LEVEL = Error
             stop()
         finally:
             askpass.unlink(missing_ok=True)
+
+
+
+def prepare_from_config(source, dest, api, witness_public, tenant, config_public, age_key):
+    """Isolated development orchestration with a current witness.
+
+    Only recovered technical credentials are passed to native Gitea. A
+    changed witness after reconstruction invalidates the candidate; the
+    stage stays isolated for investigation, not published or deleted.
+    """
+    import tenant_config
+    anchor, snap = tenant_config.current(api, witness_public, tenant)
+    record = tenant_config.load(source, api, witness_public, tenant, config_public, age_key)
+    require(tenant_config.current(api, witness_public, tenant) == (anchor, snap),
+            "history_rebuild_config_state_changed")
+    result = prepare(source, dest, snap["refs"], record["technical"]["historyPasswords"])
+    require(tenant_config.current(api, witness_public, tenant) == (anchor, snap)
+            and refs(source) == snap["refs"], "history_rebuild_config_state_changed")
+    return {**result, "configVersion": record["version"], "generation": anchor["generation"]}
