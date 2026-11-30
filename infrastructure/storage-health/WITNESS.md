@@ -511,7 +511,7 @@ Syncthing index reconstruction still need a coordinated protocol.
 The host record is current at publication; it is not a durable
 external rollback watermark and cannot prove the latest generation
 after a rollback. Production provisioning must enforce the trusted
-mounts, entrypoint and host record lifecycle; History startup and
+mounts, entrypoint and host record lifecycle; History metadata recovery and
 replacement enrollment/cutover remain gated. The current implementation
 does not launch a new writer from a frozen incident.
 
@@ -772,3 +772,32 @@ Neither writer is re-enrolled or unfrozen. The ordinary anchor API
 cannot consume the final challenge, which is not placed in s.challenge.
 No writes to repositories, no reconciliation of lagging Git or dirty
 Sync state, no actual host stop proof collection, no production cutover.
+
+## Strict History startup (development reference)
+
+The existing sync_startup_record.py host publisher also accepts
+--role history (omit --expected-identity). It verifies the current OPEN
+enrollment, exact named history-data PVC, LVM device, signed anchor
+and repeated observations of the existing bare Git and local Gitea DB
+paths. Same root-owned no-overwrite startup.json publication and
+read-only permit directory; no new host daemon.
+
+GTM_WRITER_FENCE_MODE=required and GTM_RECOVERY_LAYOUT=git-only in
+History run history_startup.py before docker-setup, migrate or web.
+The fixed /var/lib/gitea mount, exact bare git/repositories/archive/history.git,
+data/gitea.db (existing nonempty file), signed anchor and permit, all
+anchored refs, HEAD=main, no symbolic refs or external object stores
+and a full Git integrity scan must pass. Reject nested mounts and
+symlinked repository entries. Recheck record, mount, refs and permit.
+The strict entrypoint pins Gitea repository and SQLite paths and never
+creates missing technical users or a missing/unavailable repo registration.
+Legacy development bootstrap remains unchanged. No new persistent data.
+
+The DB presence test does not prove metadata contents, authorization,
+Gitea hooks or TLS are correctly restored. The API registration check
+runs after local Gitea web starts; routing/network isolation before
+activation is mandatory. Full offline reconstruction of Gitea metadata
+from authenticated tenant configuration and positive fenced image launch
+remain release gates. A missing DB blocks; do not copy unverified DB,
+initialize an empty repo or bypass this check to recover. No production
+admission, enrollment, migration or cutover is authorized.
