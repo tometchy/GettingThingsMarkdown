@@ -116,4 +116,5 @@ potrzebną przy pełnym obciążeniu. Nie zmieniono cen planów ani nie
 uruchomiono płatnych zasobów.
 
 ### Przenośność dostawców
+Obowiązuje zaakceptowana [ADR-0001](adr/0001-provider-agnostic-price-first.md).
 Cena infrastruktury pozostaje podstawą wyboru, a nie przywiązanie do aktualnego vendora. Dla zmiany dostawcy licz jednorazowo setup, transfer/egress obu stron, tymczasowy overlap/staging, pracę operacyjną, czas ograniczonej usługi, zapas odbudowy i wycofanie starej repliki. Porównuj oszczędności w realistycznym okresie użycia; nie uznawaj za oszczędność niższej stawki za TB, jeśli koszt migracji lub ograniczenia API, transferu, sprzętu i niezależności ją pochłoną. Planowa migracja reużywa protokół recovery/fencing i standardowy Git, bez obowiązkowej stałej trzeciej kopii. Patrz specyfikacja §17.0; automatyczna migracja i pomiary pozostają niegotowe. Nie zamawiaj zasobów bez zgody.
