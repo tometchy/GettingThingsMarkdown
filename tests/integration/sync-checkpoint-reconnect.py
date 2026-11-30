@@ -267,8 +267,10 @@ def seal_fixture_checkpoint(root,server,repo,metadata):
                   "generation":generation,"previousDigest":previous,
                   "refsDigest":digest(manifest),"committedUnix":int(time.time())}
             self.state={"generation":generation,"anchor":sign(body,key),
-                        "anchorDigest":digest(body),
-                        "writerFence":{"phase":"frozen","epoch":1}}
+                        "anchorDigest":digest(body),"refs":manifest,"trustDigest":"f"*64,
+                        "repair":None,"challenge":None,
+                        "writerFence":{"phase":"frozen","epoch":1,
+                                       "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}
     api=Witness()
     api.anchor(1,None,refs(repo))
     engine=run("syncthing","--version").decode().split()[1]

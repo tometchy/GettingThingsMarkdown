@@ -1,0 +1,105 @@
+"""One offline transaction for encrypted metadata in the existing tenant Git.
+
+No daemon, new storage, push, activation or repair. The caller must isolate
+the repository from other writers. The witness is the current independent
+authority, not a local backup. Native Git owns the ref transaction.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from git_integrity import OID, refs, scan
+from provider_migration import snapshot
+from recovery_crypto import RecoveryError, digest, verify
+from recovery_witness import TENANT as TENANT_ID, require
+
+MAIN = "refs/heads/main"
+TENANT = "refs/heads/gtm-tenant"
+
+
+def command(args, *, data=None, env=None, operation=None):
+    """Report a safe operation code, never arguments, stdout or secret stderr."""
+    label = operation or ("age_decrypt" if args[0] == "age" and "-d" in args else "age_encrypt")
+    try:
+        return subprocess.run(args, input=data, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True,
+                              timeout=120, env=env).stdout
+    except subprocess.TimeoutExpired:
+        raise RecoveryError(label + "_timeout") from None
+    except FileNotFoundError:
+        raise RecoveryError(label + "_missing_binary") from None
+    except subprocess.CalledProcessError as exc:
+        raise RecoveryError(label + "_exit_" + str(exc.returncode)) from None
+    except OSError:
+        raise RecoveryError(label + "_io_failed") from None
+
+
+def git(repo, *args, data=None, index=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
+               GIT_TERMINAL_PROMPT="0")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    return command(["git", "--git-dir", str(repo), "-c", "protocol.allow=never",
+                    "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
+                    "-c", "maintenance.auto=false", "-c", "core.fsync=all",
+                    "-c", "core.fsyncMethod=fsync",
+                    "-c", "user.name=GTMD recovery", "-c",
+                    "user.email=recovery@localhost.invalid", *args],
+                   data=data, env=env, operation="git_" + args[0].replace("-", "_"))
+
+
+def current(api, public, tenant):
+    require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_recovery_tenant")
+    state = api.call({"action": "status", "tenant": tenant})
+    snap = snapshot(state, frozen=True)
+    anchor = verify(state["anchor"], public)
+    require(anchor.get("schema") == 1 and anchor.get("kind") == "generation"
+            and anchor.get("tenant") == tenant
+            and anchor.get("generation") == snap["generation"]
+            and anchor.get("refsDigest") == digest(snap["refs"])
+            and digest(anchor) == snap["anchorDigest"], "recovery_anchor_mismatch")
+    return anchor, snap
+
+
+def encrypt(data, recipients):
+    require(len(recipients) == 2 and len(set(recipients)) == 2
+            and all(isinstance(r, str) and re.fullmatch(r"age1[0-9a-z]{58}", r)
+                    for r in recipients), "recovery_requires_two_age_recipients")
+    args = ["age"]
+    for recipient in sorted(recipients):
+        args += ["-r", recipient]
+    return command(args, data=data)
+
+
+def anchored_manifest(repo, snapshot):
+    manifest = snapshot["refs"]
+    require(refs(repo) == manifest, "recovery_refs_not_current_anchor")
+    scan(repo, manifest, 120)
+    return manifest
+
+
+def stage_blob(repo, manifest, filename, encrypted, message, check_current):
+    """Preserve the tenant tree and publish one local append-only CAS candidate."""
+    require(filename in {"tenant.json.age", "sync-checkpoint.v1.age"}
+            and encrypted.startswith(b"age-encryption.org/v1"), "invalid_recovery_blob")
+    old = manifest[TENANT]
+    with tempfile.TemporaryDirectory(prefix="gtmd-recovery-index-") as directory:
+        index = Path(directory) / "index"
+        git(repo, "read-tree", old, index=index)
+        oid = git(repo, "hash-object", "-w", "--stdin", data=encrypted).decode().strip()
+        git(repo, "update-index", "--add", "--cacheinfo", "100644," + oid + "," + filename, index=index)
+        tree = git(repo, "write-tree", index=index).decode().strip()
+        candidate = git(repo, "commit-tree", tree, "-p", old, "-m", message).decode().strip()
+    require(OID.fullmatch(candidate) and refs(repo) == manifest and check_current(),
+            "recovery_state_changed")
+    txn = ["start"] + ["verify " + name + " " + value for name, value in sorted(manifest.items())
+                       if name != TENANT]
+    txn += ["update " + TENANT + " " + candidate + " " + old, "prepare", "commit"]
+    git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
+    expected = dict(manifest, **{TENANT: candidate})
+    scan(repo, expected, 120)
+    return candidate, expected

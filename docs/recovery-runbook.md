@@ -1,0 +1,93 @@
+# GTMD — instrukcja diagnozowania i odzyskiwania
+
+**Cel:** operator ma móc samodzielnie ustalić, co jest nie tak, bez czytania
+całego kodu i bez AI. To instrukcja dla aktualnych mechanizmów
+deweloperskich, nie gotowa procedura produkcyjnego cutover.
+
+## 1. Model w pięciu zdaniach
+
+- Sync przyjmuje zaszyfrowane pliki Syncthing i zapisuje je do Git.
+- History ma drugą pełną kopię Git oraz odtwarzalne metadane Gitea.
+- Git jest źródłem danych i historii; witness przechowuje tylko metadane
+  ostatniego zatwierdzonego stanu, retencji oraz prawa do zapisu.
+- Obie kopie muszą się zgadzać przed zatwierdzeniem nowej generacji.
+- Awaria nie uprawnia do nadpisania którejkolwiek kopii ani wznowienia
+  Syncthing z pustym indeksem.
+
+## 2. Najpierw diagnoza, bez zmiany danych
+
+W izolowanym środowisku testowym, ze zweryfikowanymi ścieżkami do kopii
+i aktualnym witness, po potwierdzonym zatrzymaniu obu writerów:
+
+```bash
+python3 server/integrity/diagnose_replicas.py \
+  --sync "$SYNC_REPO" --history "$HISTORY_REPO" \
+  --endpoint "$WITNESS_URL" --ca "$WITNESS_CA" \
+  --cert "$WITNESS_CERT" --key "$WITNESS_KEY" \
+  --public-key "$WITNESS_PUBLIC_KEY" --tenant "$TENANT"
+```
+
+Zmienne oznaczają lokalne ścieżki do obu repozytoriów i plików
+certyfikatów/kluczy, adres HTTPS i techniczne ID tenanta. Nie umieszczaj
+zawartości kluczy w terminalu, zgłoszeniu ani logach. CLI nie przyjmuje
+samego zapisanego anchor jako dowodu aktualności. Nie uruchamiaj go
+na aktywnych writerach. Nie dowodzi fizycznej niezależności dysków;
+mount binding i niezależne scan proofs nadal są obowiązkowe.
+
+| Wynik | Co oznacza | Co robić |
+| --- | --- | --- |
+| anchored_equal | Obie kopie odpowiadają bieżącemu anchor | Sprawdź stan roli, mounty i uprawnienia; nie uruchamiaj writerów na podstawie samego wyniku. |
+| candidate_unreplicated | Jedna kopia ma dodatkowe append-only commity, druga jest zatwierdzona | Zachowaj obie, sprawdź różnice i niecommitowane dane; nie cofaj nowszej kopii. |
+| candidate_replicated_unanchored | Obie kopie mają ten sam nowszy manifest | Rozważ istniejące frozen final anchor po niezależnych scan proofs; to nie jest automatyczne zatwierdzenie. |
+| blocked | Niezgodność, uszkodzenie, zmiana stanu lub nieznany przypadek | Zachowaj obie kopie, wyjaśnij przyczynę, nie wykonuj automatycznej naprawy. |
+
+Kody `ref_set_changed`, `protected_ref_changed`, `history_not_append_only`
+wskazują etap porównania. `git_merge_base_exit_128` oznacza błąd samego Git
+lub brak obiektu, nie zwykłą rozbieżność historii. `recovery_state_changed`
+oznacza, że witness zmienił się w czasie kontroli; nie wykorzystuj wyniku.
+
+## 3. Natywne narzędzia do potwierdzenia
+
+Tylko w izolowanej kopii, ze sprawdzonymi ścieżkami:
+
+```bash
+git --git-dir="$SYNC_REPO" fsck --full --strict --no-dangling
+git --git-dir="$HISTORY_REPO" fsck --full --strict --no-dangling
+git --git-dir="$SYNC_REPO" for-each-ref --format='%(refname) %(objectname)'
+git --git-dir="$HISTORY_REPO" for-each-ref --format='%(refname) %(objectname)'
+```
+
+Pierwsze dwa polecenia sprawdzają obiekty, kolejne pozwalają porównać
+referencje. Nie publikuj surowych danych diagnostycznych klientów.
+Nie stosuj `reset --hard`, `push --force`, `gc --prune=now` ani
+usuwania PVC jako sposobu na usunięcie błędu.
+
+## 4. Gdzie szukać w kodzie
+
+| Obszar | Plik |
+| --- | --- |
+| Skan i kopiowanie Git | server/integrity/git_integrity.py |
+| Bieżący witness, age, lokalny CAS metadanych | server/integrity/anchored_git.py |
+| Techniczna konfiguracja | server/integrity/tenant_config.py |
+| Natywny checkpoint | server/integrity/sync_checkpoint.py |
+| Odtwarzanie Gitea | server/integrity/history_metadata_rebuild.py |
+| Końcowe zatwierdzenie już zreplikowanego stanu | server/integrity/frozen_anchor.py |
+| Stan implementacji/testów | docs/mvp-acceptance.md |
+
+Błąd `age_decrypt_exit_1`: sprawdź niezależny klucz, odbiorcę, rozmiar i
+integralność kopii; nie zapisuj odszyfrowanego dokumentu do logów.
+`git_update_ref_exit_128`: sprawdź, czy refs lub blokady uległy zmianie;
+nie resetuj kandydata. `git_*_timeout`: sprawdź stan dysku i powtórz
+odczyt po izolacji, nie zwiększaj timeout bez końca.
+Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
+(migrate, start, repo, permissions, read, denied write, SQLite).
+
+## 5. Granice obecnej implementacji
+
+Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
+nie widzi niecommitowanego working tree, nie wykonuje transferu, nie
+potwierdza pełnego stanu Syncthing i nie autoryzuje cutover. Nie zastępuje
+niezależnego witness, fizycznego scrubu, stop proofs ani kontroli retencji.
+Nie uruchamia się jako trzeci stały serwis. Produkcyjny runbook musi
+zostać uzupełniony o realne mount binding, enrollment, routing, odtworzenie
+konfiguracji i przetestowaną procedurę przerwanej operacji.

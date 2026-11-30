@@ -7,31 +7,15 @@ production credential export, and no new permanent data store.
 """
 from pathlib import Path
 import re
-import tempfile
 
-from git_integrity import OID, refs, scan
-from provider_migration import snapshot
+from git_integrity import OID, refs
 from recovery_crypto import canonical, decode, digest, sign, verify
 from recovery_witness import require
-from sync_checkpoint import command, git, MAIN, TENANT
+from anchored_git import command, git, MAIN, TENANT, current, anchored_manifest, encrypt, stage_blob
 
 BLOB = "tenant.json.age"
 MAX_CIPHER = 512 * 1024
 HASH = re.compile(r"[0-9a-f]{64}")
-TENANT_ID = re.compile(r"gtm-[0-9a-f]{32}")
-
-
-def current(api, witness_public, tenant):
-    require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_config_tenant")
-    state = api.call({"action": "status", "tenant": tenant})
-    snap = snapshot(state, frozen=True)
-    anchor = verify(state["anchor"], witness_public)
-    require(anchor.get("schema") == 1 and anchor.get("kind") == "generation"
-            and anchor.get("tenant") == tenant
-            and anchor.get("generation") == snap["generation"]
-            and anchor.get("refsDigest") == digest(snap["refs"])
-            and digest(anchor) == snap["anchorDigest"], "config_anchor_mismatch")
-    return anchor, snap
 
 
 def validate_technical(value):
@@ -122,8 +106,7 @@ def load(repo, api, witness_public, tenant, config_public, age_key):
     """Read only from exact current anchored refs. Never print the returned secrets."""
     repo = Path(repo).resolve(strict=True)
     anchor, snap = current(api, witness_public, tenant)
-    manifest = snap["refs"]
-    scan(repo, manifest, 120)
+    manifest = anchored_manifest(repo, snap)
     record = read_record(repo, manifest[TENANT], anchor, tenant, config_public, age_key)
     require(record is not None, "config_missing")
     require(refs(repo) == manifest and current(api, witness_public, tenant) == (anchor, snap),
@@ -136,13 +119,9 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
     """Stage an append-only candidate in one isolated Git. No push or acknowledgment."""
     validate_technical(technical)
     require(type(expected_version) is int and expected_version >= 0, "config_invalid_expected_version")
-    require(len(recipients) == 2 and len(set(recipients)) == 2
-            and all(re.fullmatch(r"age1[0-9a-z]{58}", x) for x in recipients),
-            "config_requires_two_age_recipients")
     repo = Path(repo).resolve(strict=True)
     anchor, snap = current(api, witness_public, tenant)
-    manifest = snap["refs"]
-    scan(repo, manifest, 120)
+    manifest = anchored_manifest(repo, snap)
     old = manifest[TENANT]
     prior = read_record(repo, old, anchor, tenant, config_public, age_key)
     require(expected_version == (prior["version"] if prior else 0), "config_version_conflict")
@@ -154,26 +133,10 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
               "recipients": sorted(recipients), "technical": technical}
     envelope = sign(record, config_signing)
     require(verify(envelope, config_public) == record, "config_signer_mismatch")
-    args = ["age"]
-    for recipient in sorted(recipients):
-        args += ["-r", recipient]
-    encrypted = command(args, data=canonical(envelope))
+    encrypted = encrypt(canonical(envelope), recipients)
     require(0 < len(encrypted) <= MAX_CIPHER, "config_ciphertext_size")
-    with tempfile.TemporaryDirectory(prefix="gtmd-config-index-") as directory:
-        index = Path(directory) / "index"
-        git(repo, "read-tree", old, index=index)
-        oid = git(repo, "hash-object", "-w", "--stdin", data=encrypted).decode().strip()
-        git(repo, "update-index", "--add", "--cacheinfo", "100644," + oid + "," + BLOB, index=index)
-        tree = git(repo, "write-tree", index=index).decode().strip()
-        candidate = git(repo, "commit-tree", tree, "-p", old, "-m",
-                        "Signed encrypted tenant configuration candidate").decode().strip()
-    require(OID.fullmatch(candidate) and refs(repo) == manifest
-            and current(api, witness_public, tenant) == (anchor, snap), "config_state_changed")
-    txn = ["start"] + ["verify " + name + " " + value for name, value in sorted(manifest.items())
-                       if name != TENANT]
-    txn += ["update " + TENANT + " " + candidate + " " + old, "prepare", "commit"]
-    git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
-    expected = dict(manifest, **{TENANT: candidate})
-    scan(repo, expected, 120)
+    candidate, expected = stage_blob(repo, manifest, BLOB, encrypted,
+                                     "Signed encrypted tenant configuration candidate",
+                                     lambda: current(api, witness_public, tenant) == (anchor, snap))
     return {"version": record["version"], "generation": record["generation"], "refs": expected,
             "configCommit": candidate, "acknowledged": False, "activationAllowed": False}

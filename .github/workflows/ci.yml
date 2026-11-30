@@ -67,6 +67,8 @@ jobs:
           python3 tests/integration/recovery-source.py
           python3 tests/integration/recovery-binding.py
           python3 tests/integration/history-purge-candidate.py
+      - name: Diagnose real Git replica divergence without modifying refs
+        run: python3 tests/integration/diagnose-replicas.py
       - name: Verify independent witness watermark fault handling
         run: python3 tests/integration/witness-watermark.py
       - name: Verify real three-member etcd witness quorum
