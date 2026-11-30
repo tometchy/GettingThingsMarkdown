@@ -71,7 +71,11 @@ The owner must be able to understand, operate and debug GTMD without an
 AI assistant. Prefer fewer mechanisms and one documented path, not
 clever code, abstractions for hypothetical needs, or parallel recovery
 protocols. Preserve all agreed safety guarantees; simplify the mechanism,
-not the guarantee.
+not the guarantee. **This is an MVP acceptance gate, not post-MVP cleanup.**
+A PR is incomplete if it makes an essential operation harder to understand,
+diagnose or recover without documenting and justifying that complexity.
+The release is not accepted until an operator can independently run the
+critical procedures and explain failures from safe diagnostics.
 
 - Before adding a component, state what failure it covers and why an
   existing native Git, Syncthing, Gitea, Linux or Kubernetes mechanism
@@ -88,6 +92,10 @@ not the guarantee.
 - Review existing complexity as part of each coherent PR; remove duplicated
   logic or obsolete paths when regression tests preserve guarantees.
   Document deliberate tradeoffs and keep the overview current.
+- In every implementation PR summary explicitly answer: what was simplified
+  or why no simplification was safe; how a human reproduces and diagnoses
+  the failure; what remains unverified. Keep the MVP maintainability gate
+  in docs/mvp-acceptance.md current. Never defer it to post-MVP.
 
 ## Simplicity, cost and safety
 

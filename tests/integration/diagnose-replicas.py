@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/integrity")
 from anchored_git import git, MAIN
 from git_integrity import git as read_git, refs, stage_rebuild
 from recovery_crypto import digest, sign, RecoveryError
-from diagnose_replicas import diagnose
+from diagnose_replicas import diagnose, stage_candidate
 
 
 class Tests(unittest.TestCase):
@@ -17,6 +17,7 @@ class Tests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        self.root = root
         self.a, self.b = root / "a.git", root / "b.git"
         read_git(None, "init", "--bare", str(self.a))
         self.tree = git(self.a, "mktree", data=b"").decode().strip()
@@ -89,6 +90,72 @@ class Tests(unittest.TestCase):
         self.state["writerFence"]["phase"] = "open"
         with self.assertRaisesRegex(RecoveryError, "migration_requires_frozen_anchor"):
             self.inspect()
+
+
+    def stage(self, digest, dest=None):
+        return stage_candidate(self.a, self.b, self, self.public, self.tenant,
+                               dest or self.root / "stage.git", digest)
+
+    def test_stage_new_copy_preserves_both_originals_and_protected_refs(self):
+        new = self.advance(self.a, "unreplicated")
+        # Include another branch and actual ciphertext blob, not only an
+        # empty commit, and keep the protected root unchanged.
+        oid = git(self.a, "hash-object", "-w", "--stdin", data=b"opaque ciphertext").decode().strip()
+        tree = git(self.a, "mktree", data=("100644 blob " + oid + "\tfile\n").encode()).decode().strip()
+        commit = git(self.a, "commit-tree", tree, "-p", new, "-m", "data").decode().strip()
+        git(self.a, "update-ref", MAIN, commit, new)
+        git(self.a, "update-ref", "refs/heads/gtm-mail", new, self.base)
+        before = (refs(self.a), refs(self.b))
+        plan = self.inspect()
+        self.assertEqual(plan["sourceRole"], "sync")
+        result = self.stage(plan["candidateDigest"])
+        dest = self.root / "stage.git"
+        self.assertEqual(result["state"], "candidate_staged")
+        self.assertEqual(refs(dest), before[0])
+        self.assertEqual(refs(dest)[self.protected], self.base)
+        self.assertEqual(git(dest, "cat-file", "blob", commit + ":file"), b"opaque ciphertext")
+        self.assertEqual((refs(self.a), refs(self.b)), before)
+        self.assertFalse(result["activationAllowed"])
+        self.assertFalse(result["sourceDeletionAllowed"])
+        self.assertFalse((dest / "objects/info/alternates").exists())
+        with self.assertRaisesRegex(RecoveryError, "candidate_requires_new_destination"):
+            self.stage(plan["candidateDigest"])
+        with self.assertRaisesRegex(RecoveryError, "candidate_destination_overlaps_replica"):
+            self.stage(plan["candidateDigest"], self.a / "nested.git")
+
+    def test_stage_blocks_stale_review_and_divergence(self):
+        new = self.advance(self.a, "candidate")
+        plan = self.inspect()
+        other = git(self.a, "commit-tree", self.tree, "-p", new, "-m", "later").decode().strip()
+        git(self.a, "update-ref", MAIN, other, new)
+        with self.assertRaisesRegex(RecoveryError, "candidate_review_changed"):
+            self.stage(plan["candidateDigest"])
+        self.assertFalse((self.root / "stage.git").exists())
+        self.advance(self.b, "divergent")
+        with self.assertRaisesRegex(RecoveryError, "candidate_requires_one_anchored_and_one_ahead"):
+            self.stage(plan["candidateDigest"])
+        self.assertFalse((self.root / "stage.git").exists())
+
+    def test_stage_history_ahead_and_witness_change_after_copy(self):
+        self.advance(self.b, "history ahead")
+        plan = self.inspect()
+        self.assertEqual(plan["sourceRole"], "history")
+        from unittest.mock import patch
+        actual = stage_rebuild
+
+        def changed(*args):
+            result = actual(*args)
+            self.state["writerFence"]["epoch"] += 1
+            return result
+
+        before = (refs(self.a), refs(self.b))
+        with patch("diagnose_replicas.stage_rebuild", side_effect=changed):
+            with self.assertRaisesRegex(RecoveryError, "recovery_state_changed"):
+                self.stage(plan["candidateDigest"])
+        self.assertEqual((refs(self.a), refs(self.b)), before)
+        self.assertEqual(refs(self.root / "stage.git"), before[1])
+        with self.assertRaisesRegex(RecoveryError, "candidate_review_changed"):
+            self.stage(plan["candidateDigest"], self.root / "retry.git")
 
 
 if __name__ == "__main__":

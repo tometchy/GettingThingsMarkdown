@@ -16,6 +16,13 @@ małe funkcje i praktyczną instrukcję operatora. Dodanie nowego mechanizmu
 wymaga konkretnego przypadku awarii, którego istniejące narzędzia nie
 obsługują. Uproszczenie nie może osłabić przyjętych gwarancji.
 
+**Prostota architektury, czytelność kodu i możliwość samodzielnego
+ diagnozowania awarii to warunki odbioru MVP, nie zadania po MVP.**
+Każdy istotny PR musi dostarczyć czytelną ścieżkę działania i diagnozy.
+Przed odbiorem właściciel musi móc przeprowadzić krytyczne procedury
+na podstawie repozytorium i narzędzi, bez pomocy AI. Kryteria i dowody
+w [mvp-acceptance.md](../mvp-acceptance.md).
+
 ## Konsekwencje
 
 Przy każdym większym PR przeglądać złożoność, usuwać duplikaty oraz

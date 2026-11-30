@@ -46,7 +46,30 @@ wskazują etap porównania. `git_merge_base_exit_128` oznacza błąd samego Git
 lub brak obiektu, nie zwykłą rozbieżność historii. `recovery_state_changed`
 oznacza, że witness zmienił się w czasie kontroli; nie wykorzystuj wyniku.
 
-## 3. Natywne narzędzia do potwierdzenia
+## 3. Przygotowanie brakującej kopii kandydata (tylko development)
+
+Jeżeli wynik to `candidate_unreplicated`, operator może po sprawdzeniu
+stanu źródeł przygotować **nową izolowaną kopię**. Użyj tego samego
+polecenia z sekcji 2, dodając dwa argumenty:
+
+```bash
+  --stage-candidate "$NEW_STAGE_REPO" \
+  --expected-candidate-digest "$REVIEWED_CANDIDATE_DIGEST"
+```
+
+`REVIEWED_CANDIDATE_DIGEST` to dokładna wartość candidateDigest z poprzedniej
+diagnozy; nie jest to hasło ani uprawnienie do naprawy. NEW_STAGE_REPO musi
+być nieistniejącym katalogiem na zweryfikowanej przestrzeni staging,
+poza oboma repo. Sprawdź wolne miejsce i brak aktywnych writerów.
+`candidate_staged` oznacza zgodność nowej kopii Git; **obie stare kopie
+pozostają nietknięte**. Wymagane osobne potwierdzenie stanu Sync/History,
+mountów, retencji i niezależne scan proofs przed final anchor.
+Nie uruchamiaj usługi na podstawie tego wyniku. Nie używaj opcji przy
+rozbieżnych nowszych historiach. Jeśli witness/refs zmieniły się podczas
+kopiowania, wynik jest zablokowany; nie nadpisuj katalogu po nieudanej
+próbie, zachowaj go w izolacji i powtórz diagnozę.
+
+## 4. Natywne narzędzia do potwierdzenia
 
 Tylko w izolowanej kopii, ze sprawdzonymi ścieżkami:
 
@@ -62,7 +85,7 @@ referencje. Nie publikuj surowych danych diagnostycznych klientów.
 Nie stosuj `reset --hard`, `push --force`, `gc --prune=now` ani
 usuwania PVC jako sposobu na usunięcie błędu.
 
-## 4. Gdzie szukać w kodzie
+## 5. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
@@ -82,10 +105,10 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 5. Granice obecnej implementacji
+## 6. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
-nie widzi niecommitowanego working tree, nie wykonuje transferu, nie
+nie widzi niecommitowanego working tree, nie wykonuje transferu bez jawnej opcji staging, nie
 potwierdza pełnego stanu Syncthing i nie autoryzuje cutover. Nie zastępuje
 niezależnego witness, fizycznego scrubu, stop proofs ani kontroli retencji.
 Nie uruchamia się jako trzeci stały serwis. Produkcyjny runbook musi

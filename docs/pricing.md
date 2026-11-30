@@ -121,3 +121,11 @@ Cena infrastruktury pozostaje podstawą wyboru, a nie przywiązanie do aktualneg
 
 ### Native index checkpoint cost gate
 The experimental age blob is limited to 32 MiB in memory, not a plan quota or production sizing recommendation. Measure native DB, technical metadata, encrypted Git history growth (randomized age ciphertext does not deduplicate identical payloads), replication bandwidth, capture downtime, temporary space and protected retention across both existing Git replicas at full plan utilization. No new permanent store, price change or paid deployment. Production needs bounded streaming/chunking and safe pruning consistent with logical retention.
+
+### Reviewed candidate staging cost
+
+The optional development recovery step reuses native Git rebuild into a new
+isolated temporary destination while preserving both existing replicas. No
+third permanent copy/service; account for temporary usable space and transfer
+in the existing repair/migration budget. Refuse staging without capacity and
+mount verification in production; those admission gates remain unimplemented.
