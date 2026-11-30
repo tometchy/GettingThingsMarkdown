@@ -173,12 +173,27 @@ LEVEL = Error
             profile=api(user,"user")
             require(profile["login"]==user and bool(profile.get("is_admin",False))==admin,
                     "history_rebuild_user_mismatch")
-            registered=api(user,"repos/archive/history")
-            perm=registered["permissions"]
-            require(registered["private"] is True and registered["default_branch"]=="main"
-                    and not registered["empty"] and perm["pull"] is True
-                    and perm["push"] is push and perm["admin"] is admin,
-                    "history_rebuild_permission_mismatch")
+            # Native receive-pack may return before Gitea's post-receive
+            # metadata task marks the repository non-empty. Wait only for
+            # that publication, never for a permission or privacy failure.
+            deadline=time.monotonic()+15
+            while True:
+                registered=api(user,"repos/archive/history")
+                perm=registered["permissions"]
+                require(registered["private"] is True,
+                        "history_rebuild_repo_not_private")
+                require(perm["pull"] is True and perm["push"] is push
+                        and perm["admin"] is admin,
+                        "history_rebuild_permission_mismatch_"+user+
+                        "_pull_"+str(perm["pull"])+"_push_"+str(perm["push"])+
+                        "_admin_"+str(perm["admin"]))
+                if registered["empty"] is False:
+                    require(registered["default_branch"]=="main",
+                            "history_rebuild_default_branch_mismatch")
+                    break
+                require(registered["empty"] is True and time.monotonic()<deadline,
+                        "history_rebuild_repository_metadata_not_published")
+                time.sleep(.25)
     try:
         run(base+["migrate"],env)
         for user,password in passwords.items():

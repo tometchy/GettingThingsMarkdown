@@ -862,6 +862,9 @@ rejected pending a defined protocol. Deletion does not permit bootstrap.
 The isolated prepare_from_config orchestration rechecks witness after native
 Gitea reconstruction. No activation or ack.
 Real Git/age with synthetic witness and native Gitea recovery fixture from
-replica B are pending CI; full account schema, independent config version
+replica B: initial CI 46424653242 passed real Git/age and native reconnect;
+Gitea startup succeeded, combined permissions/metadata check failed after
+push. Bounded non-empty publication wait and precise checks added; extended
+CI pending. Full account schema, independent config version
 coordination, dual replication/ack, fencing and production credential
 management are not implemented. No additional permanent storage.
