@@ -607,7 +607,7 @@ then failed on missing directory scaffolding before reconnect. Require all
 original directories before startup; after scan permit removal only of empty
 scaffolding, never missing ciphertext, changed live index or tombstones.
 The stale peer must accept the deletion without resurrecting ciphertext.
-Re-run pending; no production checkpoint, crash recovery or activation proof.
+Re-run 46411446093 passed all seven jobs: exact live version, deletion tombstone and stale reconnect verified; no production checkpoint, crash recovery or activation proof.
 
 
 ## Logical retention roots (development reference; MVP scope approved 2026-11-29)
@@ -811,3 +811,40 @@ from authenticated tenant configuration and positive fenced image launch
 remain release gates. A missing DB blocks; do not copy unverified DB,
 initialize an empty repo or bypass this check to recover. No production
 admission, enrollment, migration or cutover is authorized.
+
+## Encrypted native checkpoint storage primitive (development)
+
+The offline sync_checkpoint.py primitive stages a bounded opaque archive in
+an age-encrypted blob on gtm-tenant, not a new ref or service. Requires current
+frozen witness, full ref scan, exact main, previous anchor digest, next
+generation, tenant parent and engine version. Local CAS preserves other tree
+entries; no automatic replication or witness mutation. Load checks actual
+current witness status and exact refs twice; unanchored or old generation
+fails closed. A failed operation after CAS leaves a candidate for explicit
+reconciliation, never reset. Tests use actual Git/age and synthetic bytes with
+a simulated witness. No proof of native capture, independent fencing, restart,
+crash recovery or production capacity. A later anchor without a fresh
+checkpoint blocks; no automatic cutover is permitted.
+
+The first real Git/age primitive test passed in run 46411992750. The extended
+three-device fixture now additionally seals the real stopped native home,
+marker and filesystem metadata into Git; reconstructs B from exact refs;
+loads with each independent age identity; restores home and marker only
+from the decrypted checkpoint, and repeats the exact live/tombstone/reconnect
+checks. This is a synthetic bounded test archive with simulated witness, not
+a production extraction/capture format or abrupt-loss guarantee. CI pending.
+
+## Isolated History metadata reconstruction (development)
+
+history_metadata_rebuild.py rebuilds technical Gitea metadata in a new
+loopback-only directory from an already verified full Git manifest. Native
+Gitea creates users and repository metadata/hooks, receives main via HTTP,
+then stops while remaining refs are fetched locally into the registered repo.
+Checks private/default main, archive/sync/reader permissions, reader Git
+read and rejected write, SQLite integrity and exact manifest after shutdown.
+CI 46413696067 failed at web startup because Gitea initializes its global
+Git config and /dev/null cannot be locked for writing. Use a private
+staging Git config instead; combined rerun pending. No existing destination is overwritten and no
+live activation is allowed. Actual witness-authorized staging, production
+configuration and credential recovery, mount binding and route isolation
+remain mandatory. No dependency on repository adoption APIs or a third store.

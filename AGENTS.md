@@ -36,6 +36,35 @@ documentation and small follow-up PRs:
 - Before finishing, review the diff against the big picture and state
   what changed, actual test/CI results, and remaining limitations.
 
+## One active pull request at a time (owner workflow decision, 2026-11-30)
+
+Prefer substantial, coherent increments, even very large PRs, over many
+small or competing PRs. Deliver working code, tests and reconciled docs
+in the same PR; use focused commits within that PR for reviewability.
+
+- Before starting, inspect current main, every open PR and actual CI.
+  Pin the exact base and branch head SHA for each change. Continue the
+  existing active PR rather than opening another competing PR.
+- Keep at most one active implementation PR at a time. Parallel work
+  may produce separate commits on the same integration branch, not
+  independent PRs touching the same files. Assign a single integration
+  writer for shared files (especially this file, specification,
+  acceptance, WITNESS and CI); apply edits to the latest shared version,
+  not independently captured stale copies.
+- If concurrent work exists, consolidate compatible changes into the
+  active branch, preserving all commits and test coverage; explicitly
+  link and close superseded PRs only after verifying their changes are
+  included. Never discard changes to resolve conflicts.
+- Check current main and branch head again before every ref update.
+  Use an expected-head lease; on mismatch re-read and reconcile rather
+  than force-pushing stale files. Integrate main and resolve conflicts
+  yourself before reporting readiness or merging.
+- Verify GitHub mergeability and CI for the exact integrated head,
+  including all new tests; merge only after required checks pass.
+  Confirm the merge and start the next PR from the actual new main.
+  If CI is still running or failing, keep working in the same PR and
+  report the real state. Do not leave conflict resolution to the owner.
+
 ## Simplicity, cost and safety
 
 Prefer the simplest sufficient design, existing components and native

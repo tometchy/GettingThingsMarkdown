@@ -1,0 +1,125 @@
+"""Real Git, age and signatures; simulated independently current witness."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
+import sync_checkpoint as cp
+from git_integrity import refs
+from recovery_crypto import RecoveryError, digest, sign
+
+
+def run(*args,data=None):
+    return subprocess.check_output(args,input=data,stderr=subprocess.DEVNULL)
+
+
+class Witness:
+    def call(self,request):
+        assert request=={"action":"status","tenant":self.tenant}
+        return self.state
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.repo=self.root/"a.git"
+        self.other=self.root/"b.git"
+        run("git","init","--bare",str(self.repo))
+        run("git","init","--bare",str(self.other))
+        self.git=lambda *args,data=None:cp.git(self.repo,*args,data=data)
+        tree=self.git("mktree",data=b"").decode().strip()
+        self.initial=self.git("commit-tree",tree,"-m","base").decode().strip()
+        for name in ("main","gtm-tenant","gtm-mail","gtm-vault"):
+            self.git("update-ref","refs/heads/"+name,self.initial)
+        self.git("symbolic-ref","HEAD",cp.MAIN)
+        self.key=self.root/"witness.key"
+        self.pub=self.root/"witness.pub"
+        run("openssl","genpkey","-algorithm","ED25519","-out",str(self.key))
+        run("openssl","pkey","-in",str(self.key),"-pubout","-out",str(self.pub))
+        self.keys=[self.root/("age-"+str(i)) for i in range(3)]
+        for path in self.keys:
+            run("age-keygen","-o",str(path))
+        self.recipients=[run("age-keygen","-y",str(path)).decode().strip()
+                         for path in self.keys[:2]]
+        self.api=Witness()
+        self.api.tenant="gtm-"+"a"*32
+        self.anchor(1,None,refs(self.repo))
+        self.base=self.api.state
+        self.payload=b"synthetic stopped native index, marker and metadata"
+        self.version="2.1.7"
+
+    def anchor(self,generation,previous,manifest):
+        a={"schema":1,"kind":"generation","tenant":self.api.tenant,
+           "generation":generation,"previousDigest":previous,
+           "refsDigest":digest(manifest),"committedUnix":123456+generation}
+        self.api.state={"generation":generation,"anchor":sign(a,self.key),
+                        "anchorDigest":digest(a),"writerFence":{"phase":"frozen","epoch":1}}
+
+    def stage(self):
+        return cp.stage(self.repo,self.api,self.pub,self.api.tenant,
+                        self.version,self.recipients,self.payload)
+
+    def load(self,repo=None,key=None,version=None):
+        return cp.load(repo or self.repo,self.api,self.pub,self.api.tenant,
+                       version or self.version,key or self.keys[0])
+
+    def publish(self):
+        out=self.stage()
+        # Simulate complete replication with real Git and witness anchoring.
+        run("git","--git-dir",str(self.repo),"push",str(self.other),"refs/heads/*:refs/heads/*")
+        run("git","--git-dir",str(self.other),"symbolic-ref","HEAD",cp.MAIN)
+        self.assertEqual(refs(self.other),out["refs"])
+        self.anchor(2,self.base["anchorDigest"],out["refs"])
+        return out
+
+    def test_dual_replica_roundtrip_and_preserved_tenant_tree(self):
+        out=self.publish()
+        self.assertFalse(out["activationAllowed"])
+        self.assertEqual(self.load(),self.payload)
+        self.assertEqual(self.load(self.other,self.keys[1]),self.payload)
+        blob=self.git("cat-file","blob",out["checkpointCommit"]+":"+cp.BLOB)
+        self.assertNotIn(self.payload,blob)
+        self.assertTrue(blob.startswith(b"age-encryption.org/v1"))
+        self.assertEqual(self.git("rev-parse",out["checkpointCommit"]+"^").decode().strip(),self.initial)
+        self.assertEqual(refs(self.repo)[cp.MAIN],self.initial)
+        with self.assertRaises(RecoveryError):
+            self.load(key=self.keys[2])
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_binding_mismatch"):
+            self.load(version="2.2.0")
+
+    def test_crash_before_anchor_blocks_and_does_not_overwrite_candidate(self):
+        out=self.stage()
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+            self.load()
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+            self.stage()
+        self.assertEqual(refs(self.repo),out["refs"])
+
+    def test_rollback_old_refs_and_later_generation_fail(self):
+        out=self.publish()
+        self.git("update-ref",cp.TENANT,self.initial)
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+            self.load()
+        self.git("update-ref",cp.TENANT,out["checkpointCommit"])
+        self.anchor(3,self.api.state["anchorDigest"],out["refs"])
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_binding_mismatch"):
+            self.load()
+
+    def test_unfrozen_and_divergent_main_rejected(self):
+        self.api.state["writerFence"]["phase"]="open"
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_requires_frozen_witness"):
+            self.stage()
+        self.api.state["writerFence"]["phase"]="frozen"
+        tree=self.git("mktree",data=b"").decode().strip()
+        head=self.git("commit-tree",tree,"-p",self.initial,"-m","new main").decode().strip()
+        self.git("update-ref",cp.MAIN,head)
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+            self.stage()
+
+if __name__=="__main__":
+    unittest.main()

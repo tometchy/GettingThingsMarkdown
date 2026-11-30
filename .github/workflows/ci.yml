@@ -124,6 +124,8 @@ jobs:
           fi
           test -z "$(ls -A "$root")"
           rmdir "$root"
+      - name: Verify encrypted generation-bound checkpoint storage with real Git and age
+        run: docker run --rm --network none -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-storage.py
       - name: Verify strict History entrypoint cannot bootstrap missing state
         run: |
           root=$(mktemp -d)
@@ -137,6 +139,10 @@ jobs:
         run: docker run --rm --network none -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-state-real.py
       - name: Native Syncthing checkpoint and stale-peer reconnect experiment
         run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --workdir / -e HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-reconnect.py
+      - name: Native Syncthing reconnect through encrypted generation-bound Git checkpoint
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --workdir / -e HOME=/tmp -e GTMD_TEST_ENCRYPTED_CHECKPOINT=1 --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-reconnect.py
+      - name: Rebuild technical History metadata with real isolated Gitea
+        run: docker run --rm --network none --workdir / -v "$PWD:/src:ro" --entrypoint python3 gtm/history:ci -B /src/tests/integration/history-metadata-rebuild.py
       - name: Prove full Git restoration in both directions (without LFS)
         run: bash tests/integration/full-git-recovery.sh
       - name: Verify tenant-prefixed Git LFS in local S3 emulator
