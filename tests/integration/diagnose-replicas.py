@@ -37,7 +37,7 @@ class Tests(unittest.TestCase):
                 "generation": 1, "previousDigest": None, "refsDigest": digest(manifest),
                 "committedUnix": 123}
         self.state = {"generation": 1, "refs": manifest, "anchor": sign(body, self.key),
-                      "anchorDigest": digest(body), "trustDigest": "f" * 64,
+                      "anchorDigest": digest(body), "trustDigest": "f" * 64, "retentionDigest": "d" * 64,
                       "repair": None, "challenge": None,
                       "writerFence": {"phase": "frozen", "epoch": 1,
                                       "freeze": {"plan": None, "proofs": {"sync": {}, "history": {}}}}}
@@ -83,6 +83,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.inspect()["replicas"]["sync"], "protected_ref_changed")
         git(self.a, "update-ref", "-d", self.protected, new)
         self.assertEqual(self.inspect()["replicas"]["sync"], "ref_set_changed")
+
+    def test_incomplete_status_fails_closed(self):
+        self.state.pop("retentionDigest")
+        with self.assertRaisesRegex(RecoveryError, "recovery_status_missing_retention_digest"):
+            self.inspect()
+        self.state["retentionDigest"] = "d" * 64
+        self.state.pop("refs")
+        with self.assertRaisesRegex(RecoveryError, "recovery_status_missing_manifest"):
+            self.inspect()
 
     def test_same_repository_and_unfrozen_rejected(self):
         with self.assertRaisesRegex(RecoveryError, "replicas_same_path"):

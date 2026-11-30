@@ -267,7 +267,7 @@ def seal_fixture_checkpoint(root,server,repo,metadata):
                   "generation":generation,"previousDigest":previous,
                   "refsDigest":digest(manifest),"committedUnix":int(time.time())}
             self.state={"generation":generation,"anchor":sign(body,key),
-                        "anchorDigest":digest(body),"refs":manifest,"trustDigest":"f"*64,
+                        "anchorDigest":digest(body),"refs":manifest,"trustDigest":"f"*64,"retentionDigest":"d"*64,
                         "repair":None,"challenge":None,
                         "writerFence":{"phase":"frozen","epoch":1,
                                        "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}

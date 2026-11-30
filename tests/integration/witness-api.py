@@ -11,15 +11,23 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 import witness_api as api
 import witness_client as client
 import recovery_crypto as crypto
+from anchored_git import current, git, MAIN
+from provider_migration import retention_digest
+from git_integrity import refs, stage_rebuild
+from diagnose_replicas import diagnose, stage_candidate
 
 TENANT="gtm-"+"a"*32
 
 
 class Fake:
+    def __init__(self):
+        self.state = {"generation":7,"revision":9,"anchorDigest":"x","repair":None,"challenge":None,
+                      "refs":{},"trustDigest":"f"*64,
+                      "retentionHolds":{"b"*32:{"intent":{"pathDigest":"a"*64,"state":"pending"},
+                          "protectedSinceUnix":None,"notBeforeUnix":None}}}
+
     def status(self, tenant):
-        return {"generation":7,"revision":9,"anchorDigest":"x","repair":None,"challenge":None,
-                "retentionHolds":{"b"*32:{"intent":{"pathDigest":"a"*64,"state":"pending"},
-                    "protectedSinceUnix":None,"notBeforeUnix":None}}}
+        return self.state
 
     def challenge(self,*args):
         return {"challenge":list(args)}
@@ -46,7 +54,8 @@ class Tests(unittest.TestCase):
         fingerprint=hashlib.sha256(der).hexdigest()
         tls=api.tls_context(self.root/"server.crt",self.root/"server.key",self.root/"ca.crt")
         retention_fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.root/"retention.crt").read_text())).hexdigest()
-        self.server=api.make_server(("127.0.0.1",0),tls,Fake(),{fingerprint},{retention_fp})
+        self.fake=Fake()
+        self.server=api.make_server(("127.0.0.1",0),tls,self.fake,{fingerprint},{retention_fp})
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -64,6 +73,51 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.call({"tenant":TENANT,"action":"status"})["generation"],7)
         result=c.call({"tenant":TENANT,"action":"challenge","kind":"anchor","targetRole":None,"targetPvcUid":None})
         self.assertEqual(result["challenge"][0],TENANT)
+
+    def test_real_mtls_status_drives_git_diagnosis_and_staging(self):
+        # Real mTLS API transport, signed synthetic witness state and real Git.
+        # Full retention contents must not be sent over the status API.
+        a, b = self.root/"a.git", self.root/"b.git"
+        subprocess.run(["git","init","--bare",str(a)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        tree=git(a,"mktree",data=b"").decode().strip()
+        base=git(a,"commit-tree",tree,"-m","base").decode().strip()
+        for branch in ("main","gtm-tenant","gtm-vault","gtm-mail"):
+            git(a,"update-ref","refs/heads/"+branch,base)
+        git(a,"symbolic-ref","HEAD",MAIN)
+        manifest=refs(a)
+        stage_rebuild(str(a),b,manifest,30)
+        self.run_openssl("genpkey","-algorithm","ED25519","-out","witness.key")
+        self.run_openssl("pkey","-in","witness.key","-pubout","-out","witness.pub")
+        body={"schema":1,"kind":"generation","tenant":TENANT,"generation":7,
+              "previousDigest":"e"*64,"refsDigest":crypto.digest(manifest),"committedUnix":123}
+        self.fake.state.update(refs=manifest,anchor=crypto.sign(body,self.root/"witness.key"),
+            anchorDigest=crypto.digest(body),
+            writerFence={"phase":"frozen","epoch":1,
+                         "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}})
+        c=self.connect("coordinator")
+        pub=self.root/"witness.pub"
+        payload=c.call({"tenant":TENANT,"action":"status"})
+        self.assertEqual(payload["refs"],manifest)
+        self.assertEqual(payload["retentionDigest"],retention_digest(self.fake.state))
+        self.assertNotIn("retentionHolds",payload)
+        self.assertNotIn("retentionCanceledIntents",payload)
+        self.assertEqual(current(c,pub,TENANT)[0],body)
+        self.assertEqual(diagnose(a,b,c,pub,TENANT)["state"],"anchored_equal")
+        candidate=git(a,"commit-tree",tree,"-p",base,"-m","ahead").decode().strip()
+        git(a,"update-ref",MAIN,candidate,base)
+        plan=diagnose(a,b,c,pub,TENANT)
+        self.assertEqual(plan["state"],"candidate_unreplicated")
+        # A retention-only change must invalidate the reviewed candidate.
+        self.fake.state["retentionIncidentUntilUnix"]=999
+        fresh=diagnose(a,b,c,pub,TENANT)
+        self.assertNotEqual(fresh["candidateDigest"],plan["candidateDigest"])
+        with self.assertRaisesRegex(crypto.RecoveryError,"candidate_review_changed"):
+            stage_candidate(a,b,c,pub,TENANT,self.root/"stage.git",plan["candidateDigest"])
+        result=stage_candidate(a,b,c,pub,TENANT,self.root/"stage.git",fresh["candidateDigest"])
+        self.assertEqual(result["state"],"candidate_staged")
+        self.assertEqual(refs(self.root/"stage.git"),refs(a))
+        self.assertEqual(refs(b),manifest)
+        self.assertFalse(result["activationAllowed"])
 
     def test_other_valid_certificate_denied(self):
         with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):

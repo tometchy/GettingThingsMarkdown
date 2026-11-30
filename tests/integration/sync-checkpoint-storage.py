@@ -58,7 +58,7 @@ class Tests(unittest.TestCase):
            "generation":generation,"previousDigest":previous,
            "refsDigest":digest(manifest),"committedUnix":123456+generation}
         self.api.state={"generation":generation,"anchor":sign(a,self.key),
-                        "anchorDigest":digest(a),"refs":manifest,"trustDigest":"f"*64,
+                        "anchorDigest":digest(a),"refs":manifest,"trustDigest":"f"*64,"retentionDigest":"d"*64,
                         "repair":None,"challenge":None,
                         "writerFence":{"phase":"frozen","epoch":1,
                                        "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}

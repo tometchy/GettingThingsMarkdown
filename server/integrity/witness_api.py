@@ -87,8 +87,11 @@ def dispatch(witness, data):
             return fence.confirm_stop(witness,tenant,data["role"],data["evidence"])
         return fence.cutover_status(witness.status(tenant))
     if operation == "status":
+        from provider_migration import retention_digest
         s = witness.status(tenant)
         return {"tenant": tenant, "generation": s["generation"], "revision": s["revision"],
+                "refs": s["refs"], "trustDigest": s["trustDigest"],
+                "retentionDigest": retention_digest(s),
                 "anchorDigest": s["anchorDigest"], "anchor": s.get("anchor"), "repair": s["repair"],
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}

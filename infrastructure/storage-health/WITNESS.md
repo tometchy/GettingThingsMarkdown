@@ -888,3 +888,9 @@ a divergent history, overwrite either input, authorize a witness commit,
 activate or delete. Failure preserves isolated staging. Real regression tests
 pending; no new permanent service/store. Operator runbook and ADR-0002 are
 MVP acceptance gates, not deferred cleanup.
+
+Existing coordinator-only mTLS status exposes exact refs, trustDigest and
+retentionDigest computed from the actual state, without raw retention
+records. The shared recovery client requires this projection; changes to
+retention invalidate a reviewed candidate. Real mTLS/Git integration uses
+synthetic signed witness state, not a production deployment; CI pending.

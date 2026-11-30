@@ -41,7 +41,7 @@ class Fixture:
              "refsDigest": digest(manifest), "committedUnix": 123456 + generation}
         self.state = {"generation": generation, "refs": manifest,
                       "anchor": sign(a, self.witness_key), "anchorDigest": digest(a),
-                      "trustDigest": "f" * 64, "repair": None, "challenge": None,
+                      "trustDigest": "f" * 64, "retentionDigest": "d" * 64, "repair": None, "challenge": None,
                       "writerFence": {"phase": "frozen", "epoch": 1,
                                       "freeze": {"plan": None, "proofs": {"sync": {}, "history": {}}}}}
 

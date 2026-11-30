@@ -30,7 +30,10 @@ python3 server/integrity/diagnose_replicas.py \
 Zmienne oznaczają lokalne ścieżki do obu repozytoriów i plików
 certyfikatów/kluczy, adres HTTPS i techniczne ID tenanta. Nie umieszczaj
 zawartości kluczy w terminalu, zgłoszeniu ani logach. CLI nie przyjmuje
-samego zapisanego anchor jako dowodu aktualności. Nie uruchamiaj go
+samego zapisanego anchor jako dowodu aktualności. Błędy
+`recovery_status_missing_retention_digest` lub `recovery_status_missing_manifest`
+oznaczają niezgodną wersję API witness, a nie uszkodzenie Git: sprawdź wersje
+obu komponentów przed ponowieniem. Nie omijaj kontroli. Nie uruchamiaj go
 na aktywnych writerach. Nie dowodzi fizycznej niezależności dysków;
 mount binding i niezależne scan proofs nadal są obowiązkowe.
 
@@ -50,9 +53,14 @@ oznacza, że witness zmienił się w czasie kontroli; nie wykorzystuj wyniku.
 
 Jeżeli wynik to `candidate_unreplicated`, operator może po sprawdzeniu
 stanu źródeł przygotować **nową izolowaną kopię**. Użyj tego samego
-polecenia z sekcji 2, dodając dwa argumenty:
+polecenia z sekcji 2 z dodatkowymi argumentami:
 
 ```bash
+python3 server/integrity/diagnose_replicas.py \
+  --sync "$SYNC_REPO" --history "$HISTORY_REPO" \
+  --endpoint "$WITNESS_URL" --ca "$WITNESS_CA" \
+  --cert "$WITNESS_CERT" --key "$WITNESS_KEY" \
+  --public-key "$WITNESS_PUBLIC_KEY" --tenant "$TENANT" \
   --stage-candidate "$NEW_STAGE_REPO" \
   --expected-candidate-digest "$REVIEWED_CANDIDATE_DIGEST"
 ```
