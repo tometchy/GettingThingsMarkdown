@@ -833,3 +833,18 @@ loads with each independent age identity; restores home and marker only
 from the decrypted checkpoint, and repeats the exact live/tombstone/reconnect
 checks. This is a synthetic bounded test archive with simulated witness, not
 a production extraction/capture format or abrupt-loss guarantee. CI pending.
+
+## Isolated History metadata reconstruction (development)
+
+history_metadata_rebuild.py rebuilds technical Gitea metadata in a new
+loopback-only directory from an already verified full Git manifest. Native
+Gitea creates users and repository metadata/hooks, receives main via HTTP,
+then stops while remaining refs are fetched locally into the registered repo.
+Checks private/default main, archive/sync/reader permissions, reader Git
+read and rejected write, SQLite integrity and exact manifest after shutdown.
+CI 46413696067 failed at web startup because Gitea initializes its global
+Git config and /dev/null cannot be locked for writing. Use a private
+staging Git config instead; combined rerun pending. No existing destination is overwritten and no
+live activation is allowed. Actual witness-authorized staging, production
+configuration and credential recovery, mount binding and route isolation
+remain mandatory. No dependency on repository adoption APIs or a third store.
