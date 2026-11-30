@@ -885,12 +885,18 @@ The same diagnostic CLI optionally stages a reviewed unreplicated candidate
 into a NEW directory using existing stage_rebuild, with exact snapshot/ref
 digest, two current frozen inputs and post-copy rechecks. It cannot choose
 a divergent history, overwrite either input, authorize a witness commit,
-activate or delete. Failure preserves isolated staging. Real regression tests
-pending; no new permanent service/store. Operator runbook and ADR-0002 are
+activate or delete. Failure preserves isolated staging. Real regression tests passed in #45 CI 46431680622 (7/7); no new permanent service/store. Operator runbook and ADR-0002 are
 MVP acceptance gates, not deferred cleanup.
 
 Existing coordinator-only mTLS status exposes exact refs, trustDigest and
 retentionDigest computed from the actual state, without raw retention
 records. The shared recovery client requires this projection; changes to
 retention invalidate a reviewed candidate. Real mTLS/Git integration uses
-synthetic signed witness state, not a production deployment; CI pending.
+synthetic signed witness state, not a production deployment; #45 CI 46431680622 7/7.
+
+The existing CLI now optionally preserves uncommitted stopped Sync bytes in
+an isolated new Git using native add and the existing raw verifier. Review
+digest pins refs/witness, not bytes; only root native marker excluded,
+unknown technical/special paths block. Prior main remains ancestor; both
+originals intact; no native index approval/activation. Real stopped receiver
+fixture with initially uncommitted data, checkpoint and reconnect pending CI.

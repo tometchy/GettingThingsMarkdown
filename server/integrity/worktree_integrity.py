@@ -68,7 +68,39 @@ def hash_file(path, algorithm, deadline):
         os.close(fd)
 
 
-def verify(repo, worktree, expected_main, timeout=86400):
+def regular_files(root, deadline, *, sync_marker=False):
+    """Walk raw paths; only the root native marker may be excluded explicitly."""
+    root_bytes = os.fsencode(root)
+    if sync_marker:
+        marker = os.path.join(root_bytes, b".stfolder")
+        if not os.path.isdir(marker) or os.path.islink(marker):
+            raise IntegrityError("sync_marker_missing_or_unsafe")
+    def check_path(name):
+        lower = name.lower()
+        if sync_marker and (lower in (b".git", b".gitmodules", b".gitattributes", b".gitignore",
+                                    b".stfolder", b".stversions", b".stignore")
+                            or lower.startswith(b".syncthing.")):
+            raise IntegrityError("unexpected_sync_technical_path")
+    for current, dirs, files in os.walk(root_bytes, followlinks=False,
+            onerror=lambda exc: (_ for _ in ()).throw(exc)):
+        if time.monotonic() >= deadline:
+            raise IntegrityError("worktree_timeout")
+        if sync_marker and current == root_bytes and b".stfolder" in dirs:
+            # Marker belongs to native checkpoint, not Git user data.
+            dirs.remove(b".stfolder")
+        for directory in dirs:
+            check_path(directory)
+            if not stat.S_ISDIR(os.lstat(os.path.join(current, directory)).st_mode):
+                raise IntegrityError("non_regular_worktree_directory")
+        for filename in files:
+            check_path(filename)
+            path = os.path.join(current, filename)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise IntegrityError("non_regular_worktree_file")
+            yield path, os.path.relpath(path, root_bytes)
+
+
+def verify(repo, worktree, expected_main, timeout=86400, *, sync_marker=False):
     if not isinstance(expected_main, str) or not OID.fullmatch(expected_main):
         raise IntegrityError("invalid_expected_main")
     repo, root = Path(repo).resolve(strict=True), Path(worktree).resolve(strict=True)
@@ -111,26 +143,17 @@ def verify(repo, worktree, expected_main, timeout=86400):
                         raise IntegrityError("invalid_tree_oid")
                     db.execute("INSERT INTO expected VALUES (?,?)", (path, oid))
             db.commit()
-            # os.walk with bytes preserves even non-UTF8 Git paths.
-            root_bytes = os.fsencode(root)
-            for current, dirs, files in os.walk(root_bytes, followlinks=False,
-                    onerror=lambda exc: (_ for _ in ()).throw(exc)):
+            for path, relative in regular_files(root, deadline, sync_marker=sync_marker):
                 remaining()
-                for directory in dirs:
-                    if not stat.S_ISDIR(os.lstat(os.path.join(current, directory)).st_mode):
-                        raise IntegrityError("non_regular_worktree_directory")
-                for filename in files:
-                    path = os.path.join(current, filename)
-                    relative = os.path.relpath(path, root_bytes)
-                    expected = db.execute("SELECT oid FROM expected WHERE path=?", (relative,)).fetchone()
-                    if expected is None:
-                        raise IntegrityError("unexpected_worktree_file")
-                    oid, size = hash_file(path, algorithm, deadline)
-                    if oid != expected[0]:
-                        raise IntegrityError("worktree_blob_mismatch")
-                    db.execute("DELETE FROM expected WHERE path=?", (relative,))
-                    count += 1
-                    total += size
+                expected = db.execute("SELECT oid FROM expected WHERE path=?", (relative,)).fetchone()
+                if expected is None:
+                    raise IntegrityError("unexpected_worktree_file")
+                oid, size = hash_file(path, algorithm, deadline)
+                if oid != expected[0]:
+                    raise IntegrityError("worktree_blob_mismatch")
+                db.execute("DELETE FROM expected WHERE path=?", (relative,))
+                count += 1
+                total += size
             if db.execute("SELECT 1 FROM expected LIMIT 1").fetchone():
                 raise IntegrityError("missing_worktree_file")
         finally:

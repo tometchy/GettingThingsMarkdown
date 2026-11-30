@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/integrity"))
 from anchored_git import git, MAIN
-from git_integrity import git as read_git, refs, stage_rebuild
+from git_integrity import git as read_git, refs, stage_rebuild, IntegrityError
 from recovery_crypto import digest, sign, RecoveryError
 from diagnose_replicas import diagnose, stage_candidate
 
@@ -101,9 +101,77 @@ class Tests(unittest.TestCase):
             self.inspect()
 
 
-    def stage(self, digest, dest=None):
+    def stage(self, digest, dest=None, worktree=None):
         return stage_candidate(self.a, self.b, self, self.public, self.tenant,
-                               dest or self.root / "stage.git", digest)
+                               dest or self.root / "stage.git", digest, worktree=worktree)
+
+    def files(self):
+        files = self.root / "files"
+        files.mkdir()
+        (files / ".stfolder").mkdir()
+        (files / ".stfolder" / "marker").write_bytes(b"native technical marker")
+        return files
+
+    def test_preserve_uncommitted_raw_bytes_and_deletions(self):
+        files = self.files()
+        old_blob = git(self.a, "hash-object", "-w", "--stdin", data=b"old ciphertext").decode().strip()
+        old_tree = git(self.a, "mktree", data=(
+            "100644 blob " + old_blob + "\tmodified\n100644 blob " + old_blob + "\tdeleted\n").encode()).decode().strip()
+        head = git(self.a, "commit-tree", old_tree, "-p", self.base, "-m", "committed").decode().strip()
+        git(self.a, "update-ref", MAIN, head, self.base)
+        (files / "modified").write_bytes(b"new\r\nciphertext")
+        (files / "added").write_bytes(b"new file")
+        (files / "tab\tnewline\n").write_bytes(b"opaque")
+        before = (refs(self.a), refs(self.b))
+        plan = self.inspect()
+        result = self.stage(plan["syncPreservationDigest"], worktree=files)
+        dest = self.root / "stage.git"
+        self.assertTrue(result["mainChanged"])
+        self.assertFalse(result["nativeIndexVerified"])
+        self.assertEqual(result["filesVerified"], 3)
+        new = refs(dest)[MAIN]
+        self.assertEqual(git(dest, "rev-parse", new + "^").decode().strip(), head)
+        self.assertEqual(git(dest, "cat-file", "blob", new + ":modified"), b"new\r\nciphertext")
+        self.assertEqual(git(dest, "cat-file", "blob", head + ":deleted"), b"old ciphertext")
+        self.assertEqual(git(dest, "ls-tree", "--name-only", new).decode().splitlines(),
+                         ["added", "modified", '"tab\\tnewline\\n"'])
+        self.assertEqual((refs(self.a), refs(self.b)), before)
+        self.assertEqual((files / ".stfolder" / "marker").read_bytes(), b"native technical marker")
+        self.assertEqual((files / "modified").read_bytes(), b"new\r\nciphertext")
+
+    def test_preserve_blocks_unsafe_files_and_history_only_ahead(self):
+        files = self.files()
+        (files / ".stignore").write_bytes(b"unexpected")
+        plan = self.inspect()
+        with self.assertRaisesRegex(IntegrityError, "unexpected_sync_technical_path"):
+            self.stage(plan["syncPreservationDigest"], worktree=files)
+        (files / ".stignore").unlink()
+        (files / "link").symlink_to("/dev/null")
+        with self.assertRaisesRegex(IntegrityError, "non_regular_worktree_file"):
+            self.stage(plan["syncPreservationDigest"], self.root / "stage2.git", files)
+        (files / "link").unlink()
+        self.advance(self.b, "history ahead")
+        self.assertNotIn("syncPreservationDigest", self.inspect())
+        with self.assertRaisesRegex(RecoveryError, "sync_preservation_requires_safe_history"):
+            self.stage(plan["syncPreservationDigest"], self.root / "stage3.git", files)
+
+    def test_preserve_unchanged_tree_and_post_capture_mutation(self):
+        files = self.files()
+        plan = self.inspect()
+        result = self.stage(plan["syncPreservationDigest"], worktree=files)
+        self.assertFalse(result["mainChanged"])
+        self.assertEqual(refs(self.root / "stage.git")[MAIN], self.base)
+        (files / "new").write_bytes(b"original")
+        from unittest.mock import patch
+        from worktree_integrity import verify
+        def change(*args, **kwargs):
+            (files / "new").write_bytes(b"changed")
+            return verify(*args, **kwargs)
+        with patch("diagnose_replicas.verify_worktree", side_effect=change):
+            with self.assertRaisesRegex(IntegrityError, "worktree_blob_mismatch"):
+                self.stage(plan["syncPreservationDigest"], self.root / "stage2.git", files)
+        self.assertEqual(refs(self.a)[MAIN], self.base)
+        self.assertEqual(refs(self.b)[MAIN], self.base)
 
     def test_stage_new_copy_preserves_both_originals_and_protected_refs(self):
         new = self.advance(self.a, "unreplicated")

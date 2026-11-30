@@ -129,3 +129,8 @@ isolated temporary destination while preserving both existing replicas. No
 third permanent copy/service; account for temporary usable space and transfer
 in the existing repair/migration budget. Refuse staging without capacity and
 mount verification in production; those admission gates remain unimplemented.
+
+Preserving a stopped uncommitted Sync tree reuses that same temporary Git
+staging allocation; budget new opaque blobs as well as existing history.
+No additional permanent copy; native index checkpoint capacity and actual
+mount/capacity admission remain separate release checks.

@@ -273,11 +273,29 @@ def seal_fixture_checkpoint(root,server,repo,metadata):
                                        "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}
     api=Witness()
     api.anchor(1,None,refs(repo))
+    # Start from an empty committed main and recover bytes that were never
+    # committed by the stopped encrypted receiver, using the same operator CLI primitive.
+    from diagnose_replicas import diagnose, stage_candidate
+    old=refs(repo)
+    history=root/"old-history.git"
+    stage_rebuild(str(repo),history,old,60)
+    plan=diagnose(repo,history,api,public,tenant)
+    staged=root/"preserved-sync.git"
+    result=stage_candidate(repo,history,api,public,tenant,staged,
+                           plan["syncPreservationDigest"],worktree=server.files)
+    require(result["mainChanged"] and not result["nativeIndexVerified"]
+            and refs(repo)==refs(history)==old,"uncommitted_ciphertext_preservation_failed")
+    confirmed=root/"preserved-history.git"
+    stage_rebuild(str(staged),confirmed,refs(staged),60)
+    require(refs(staged)==refs(confirmed),"preserved_replica_mismatch")
+    api.anchor(2,api.state["anchorDigest"],refs(staged))
+    repo=staged
+    print("PASS: stopped native receiver's uncommitted ciphertext preserved in isolated Git",flush=True)
     engine=run("syncthing","--version").decode().split()[1]
     candidate=stage(repo,api,public,tenant,engine,recipients,archive.getvalue())
     rebuilt=root/"rebuilt.git"
     stage_rebuild(str(repo),rebuilt,candidate["refs"],60)
-    api.anchor(2,api.state["anchorDigest"],candidate["refs"])
+    api.anchor(3,api.state["anchorDigest"],candidate["refs"])
     first=load(repo,api,public,tenant,engine,keys[0])
     second=load(rebuilt,api,public,tenant,engine,keys[1])
     require(first==second==archive.getvalue(),"dual_checkpoint_payload_mismatch")
@@ -311,11 +329,12 @@ def restore(root,server):
     run("git","init","-q","-b","main","--separate-git-dir="+str(repo),str(root/"git-work"))
     args=("git","--git-dir="+str(repo),"--work-tree="+str(server.files),
           "-c","user.name=CI","-c","user.email=ci@example.invalid")
-    run(*args,"add","--all","--",".",":(exclude).stfolder",":(exclude).stfolder/**",cwd=server.files)
-    run(*args,"commit","-qm","ciphertext at frozen checkpoint",cwd=server.files)
+    encrypted=os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1"
+    if not encrypted:
+        run(*args,"add","--all","--",".",":(exclude).stfolder",":(exclude).stfolder/**",cwd=server.files)
+    run(*args,"commit","--allow-empty","-qm","ciphertext at frozen checkpoint",cwd=server.files)
     for branch in ("gtm-tenant","gtm-vault","gtm-mail"):
         run(*args,"branch",branch)
-    encrypted=os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1"
     if encrypted:
         rebuilt,payload=seal_fixture_checkpoint(root,server,repo,metadata)
     else:
