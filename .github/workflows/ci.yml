@@ -105,10 +105,6 @@ jobs:
         run: bash tests/security/worm-fail-closed.sh
       - name: Build independent witness image
         run: docker build -f server/recovery-witness/Dockerfile -t gtm/recovery-witness:ci .
-      - name: Build Control Plane image
-        run: docker build -f src/ControlPlane/Dockerfile -t gtm/controlplane:ci .
-      - name: Build standalone shared SMTP gateway image
-        run: docker build -f src/MailIngress/Dockerfile -t gtm/mail-ingress:ci .
       - name: Build encrypted Sync/Git image
         run: docker build -f server/sync/Dockerfile -t gtm/sync:ci .
       - name: Build Gitea History image
@@ -135,6 +131,8 @@ jobs:
           fi
           test -z "$(ls -A "$root")"
           rmdir "$root"
+      - name: Verify signed Git-only tenant configuration with real Git and age
+        run: docker run --rm --network none -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/tenant-config.py
       - name: Verify offline Sync state with real Syncthing and age
         run: docker run --rm --network none -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-state-real.py
       - name: Native Syncthing checkpoint and stale-peer reconnect experiment
@@ -143,6 +141,10 @@ jobs:
         run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --workdir / -e HOME=/tmp -e GTMD_TEST_ENCRYPTED_CHECKPOINT=1 --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-reconnect.py
       - name: Rebuild technical History metadata with real isolated Gitea
         run: docker run --rm --network none --workdir / -v "$PWD:/src:ro" --entrypoint python3 gtm/history:ci -B /src/tests/integration/history-metadata-rebuild.py
+      - name: Build Control Plane image
+        run: docker build -f src/ControlPlane/Dockerfile -t gtm/controlplane:ci .
+      - name: Build standalone shared SMTP gateway image
+        run: docker build -f src/MailIngress/Dockerfile -t gtm/mail-ingress:ci .
       - name: Prove full Git restoration in both directions (without LFS)
         run: bash tests/integration/full-git-recovery.sh
       - name: Verify tenant-prefixed Git LFS in local S3 emulator

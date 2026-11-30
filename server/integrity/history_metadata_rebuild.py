@@ -173,12 +173,27 @@ LEVEL = Error
             profile=api(user,"user")
             require(profile["login"]==user and bool(profile.get("is_admin",False))==admin,
                     "history_rebuild_user_mismatch")
-            registered=api(user,"repos/archive/history")
-            perm=registered["permissions"]
-            require(registered["private"] is True and registered["default_branch"]=="main"
-                    and not registered["empty"] and perm["pull"] is True
-                    and perm["push"] is push and perm["admin"] is admin,
-                    "history_rebuild_permission_mismatch")
+            # Native receive-pack may return before Gitea's post-receive
+            # metadata task marks the repository non-empty. Wait only for
+            # that publication, never for a permission or privacy failure.
+            deadline=time.monotonic()+15
+            while True:
+                registered=api(user,"repos/archive/history")
+                perm=registered["permissions"]
+                require(registered["private"] is True,
+                        "history_rebuild_repo_not_private")
+                require(perm["pull"] is True and perm["push"] is push
+                        and perm["admin"] is admin,
+                        "history_rebuild_permission_mismatch_"+user+
+                        "_pull_"+str(perm["pull"])+"_push_"+str(perm["push"])+
+                        "_admin_"+str(perm["admin"]))
+                if registered["empty"] is False:
+                    require(registered["default_branch"]=="main",
+                            "history_rebuild_default_branch_mismatch")
+                    break
+                require(registered["empty"] is True and time.monotonic()<deadline,
+                        "history_rebuild_repository_metadata_not_published")
+                time.sleep(.25)
     try:
         run(base+["migrate"],env)
         for user,password in passwords.items():
@@ -234,3 +249,22 @@ LEVEL = Error
             stop()
         finally:
             askpass.unlink(missing_ok=True)
+
+
+
+def prepare_from_config(source, dest, api, witness_public, tenant, config_public, age_key):
+    """Isolated development orchestration with a current witness.
+
+    Only recovered technical credentials are passed to native Gitea. A
+    changed witness after reconstruction invalidates the candidate; the
+    stage stays isolated for investigation, not published or deleted.
+    """
+    import tenant_config
+    anchor, snap = tenant_config.current(api, witness_public, tenant)
+    record = tenant_config.load(source, api, witness_public, tenant, config_public, age_key)
+    require(tenant_config.current(api, witness_public, tenant) == (anchor, snap),
+            "history_rebuild_config_state_changed")
+    result = prepare(source, dest, snap["refs"], record["technical"]["historyPasswords"])
+    require(tenant_config.current(api, witness_public, tenant) == (anchor, snap)
+            and refs(source) == snap["refs"], "history_rebuild_config_state_changed")
+    return {**result, "configVersion": record["version"], "generation": anchor["generation"]}
