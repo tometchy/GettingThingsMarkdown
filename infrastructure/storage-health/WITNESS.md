@@ -607,7 +607,7 @@ then failed on missing directory scaffolding before reconnect. Require all
 original directories before startup; after scan permit removal only of empty
 scaffolding, never missing ciphertext, changed live index or tombstones.
 The stale peer must accept the deletion without resurrecting ciphertext.
-Re-run pending; no production checkpoint, crash recovery or activation proof.
+Re-run 46411446093 passed all seven jobs: exact live version, deletion tombstone and stale reconnect verified; no production checkpoint, crash recovery or activation proof.
 
 
 ## Logical retention roots (development reference; MVP scope approved 2026-11-29)
@@ -811,3 +811,25 @@ from authenticated tenant configuration and positive fenced image launch
 remain release gates. A missing DB blocks; do not copy unverified DB,
 initialize an empty repo or bypass this check to recover. No production
 admission, enrollment, migration or cutover is authorized.
+
+## Encrypted native checkpoint storage primitive (development)
+
+The offline sync_checkpoint.py primitive stages a bounded opaque archive in
+an age-encrypted blob on gtm-tenant, not a new ref or service. Requires current
+frozen witness, full ref scan, exact main, previous anchor digest, next
+generation, tenant parent and engine version. Local CAS preserves other tree
+entries; no automatic replication or witness mutation. Load checks actual
+current witness status and exact refs twice; unanchored or old generation
+fails closed. A failed operation after CAS leaves a candidate for explicit
+reconciliation, never reset. Tests use actual Git/age and synthetic bytes with
+a simulated witness. No proof of native capture, independent fencing, restart,
+crash recovery or production capacity. A later anchor without a fresh
+checkpoint blocks; no automatic cutover is permitted.
+
+The first real Git/age primitive test passed in run 46411992750. The extended
+three-device fixture now additionally seals the real stopped native home,
+marker and filesystem metadata into Git; reconstructs B from exact refs;
+loads with each independent age identity; restores home and marker only
+from the decrypted checkpoint, and repeats the exact live/tombstone/reconnect
+checks. This is a synthetic bounded test archive with simulated witness, not
+a production extraction/capture format or abrupt-loss guarantee. CI pending.

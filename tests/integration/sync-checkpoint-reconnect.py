@@ -234,6 +234,71 @@ def verify_scaffolding_contract(root):
         raise RuntimeError("missing_ciphertext_accepted")
 
 
+def seal_fixture_checkpoint(root,server,repo,metadata):
+    # Synthetic fixture only: no live DB, no plaintext archive on disk.
+    # In production archive paths, capacity, capture fencing and extraction
+    # need their own independently verified contract.
+    from sync_checkpoint import stage, load
+    from recovery_crypto import digest, sign
+    require(server.process is None,"checkpoint_requires_stopped_engine")
+    archive=io.BytesIO()
+    with tarfile.open(fileobj=archive,mode="w:gz") as tar:
+        tar.add(server.home,arcname="home")
+        tar.add(server.files/".stfolder",arcname="marker")
+        raw=json.dumps(metadata,sort_keys=True).encode()
+        member=tarfile.TarInfo("metadata.json")
+        member.size=len(raw)
+        member.mode=0o600
+        tar.addfile(member,io.BytesIO(raw))
+    keys=[root/"age-a",root/"age-b"]
+    for key in keys:
+        run("age-keygen","-o",str(key))
+    recipients=[run("age-keygen","-y",str(key)).decode().strip() for key in keys]
+    key,public=root/"witness.key",root/"witness.pub"
+    run("openssl","genpkey","-algorithm","ED25519","-out",str(key))
+    run("openssl","pkey","-in",str(key),"-pubout","-out",str(public))
+    tenant="gtm-"+"a"*32
+    class Witness:
+        def call(self,request):
+            require(request=={"action":"status","tenant":tenant},"unexpected_witness_request")
+            return self.state
+        def anchor(self,generation,previous,manifest):
+            body={"schema":1,"kind":"generation","tenant":tenant,
+                  "generation":generation,"previousDigest":previous,
+                  "refsDigest":digest(manifest),"committedUnix":int(time.time())}
+            self.state={"generation":generation,"anchor":sign(body,key),
+                        "anchorDigest":digest(body),
+                        "writerFence":{"phase":"frozen","epoch":1}}
+    api=Witness()
+    api.anchor(1,None,refs(repo))
+    engine=run("syncthing","--version").decode().split()[1]
+    candidate=stage(repo,api,public,tenant,engine,recipients,archive.getvalue())
+    rebuilt=root/"rebuilt.git"
+    stage_rebuild(str(repo),rebuilt,candidate["refs"],60)
+    api.anchor(2,api.state["anchorDigest"],candidate["refs"])
+    first=load(repo,api,public,tenant,engine,keys[0])
+    second=load(rebuilt,api,public,tenant,engine,keys[1])
+    require(first==second==archive.getvalue(),"dual_checkpoint_payload_mismatch")
+    print("PASS: real stopped native home and metadata recovered through dual encrypted Git",flush=True)
+    return rebuilt,second
+
+
+def open_fixture_checkpoint(root,payload):
+    dest=root/"checkpoint-open"
+    dest.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(payload),mode="r:gz") as tar:
+        for member in tar.getmembers():
+            parts=Path(member.name).parts
+            require(parts and parts[0] in ("home","marker","metadata.json")
+                    and not Path(member.name).is_absolute() and ".." not in parts
+                    and (member.isdir() or member.isfile()),"unsafe_fixture_archive")
+        tar.extractall(dest,filter="data")
+    require({p.name for p in dest.iterdir()}=={"home","marker","metadata.json"},
+            "fixture_checkpoint_contents_mismatch")
+    metadata={k:tuple(v) for k,v in json.loads((dest/"metadata.json").read_bytes()).items()}
+    return dest,metadata
+
+
 def restore(root,server):
     # No copy of user files from the old disk. Native Git export supplies
     # bytes; only filesystem metadata, the technical marker and stopped
@@ -248,18 +313,29 @@ def restore(root,server):
     run(*args,"commit","-qm","ciphertext at frozen checkpoint",cwd=server.files)
     for branch in ("gtm-tenant","gtm-vault","gtm-mail"):
         run(*args,"branch",branch)
-    manifest=refs(repo)
-    stage_rebuild(str(repo),rebuilt,manifest,60)
+    encrypted=os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1"
+    if encrypted:
+        rebuilt,payload=seal_fixture_checkpoint(root,server,repo,metadata)
+    else:
+        manifest=refs(repo)
+        stage_rebuild(str(repo),rebuilt,manifest,60)
     archive=run("git","--git-dir="+str(rebuilt),"archive","main")
     original_home=root/"old-server-home"
     original_files=root/"old-server-files"
     server.home.rename(original_home)
     server.files.rename(original_files)
-    shutil.copytree(original_home,server.home)
+    if encrypted:
+        checkpoint,restored_metadata=open_fixture_checkpoint(root,payload)
+        require(restored_metadata==metadata,"checkpoint_metadata_mismatch")
+        metadata=restored_metadata
+        (checkpoint/"home").rename(server.home)
+        marker=checkpoint/"marker"
+    else:
+        shutil.copytree(original_home,server.home)
+        marker=original_files/".stfolder"
     server.files.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(server.files,filter="data")
-    marker=original_files/".stfolder"
     require(marker.is_dir() and not marker.is_symlink(),"missing_original_marker")
     shutil.copytree(marker,server.files/".stfolder")
     for name,(directory,mode,atime,mtime,sha) in metadata.items():
