@@ -599,6 +599,21 @@ revert, reset or override the engine or modify the export. Discard
 temporary DB and terminate the duplicate device. Real stale-peer and
 deletion reconnect, durable index placement and cutover remain gated.
 
+The separate sync-checkpoint-reconnect.py CI experiment tests a different
+hypothesis: after a clean shutdown of all synthetic writers, copy the
+native Syncthing home and technical folder marker, restore all user file
+bytes from an independently verified Git export, restore exact filesystem
+metadata (including mtime and empty directories), restart the same Device
+ID only after the old process has stopped, and compare a live index entry
+and deletion tombstone before/after reconnect of a deliberately stale
+trusted peer. All three processes live in a disposable network-none
+container, with loopback only. No live database is copied. The test must
+fail if a version or tombstone changes or ciphertext is resurrected.
+The native checkpoint is not yet a production format or committed to Git;
+its freshness, capture consistency, encryption, storage cost, abrupt loss
+and version compatibility must be solved before activation. No extra
+permanent store is proposed. Reference: https://docs.syncthing.net/users/untrusted.html .
+
 
 ## Logical retention roots (development reference; MVP scope approved 2026-11-29)
 
