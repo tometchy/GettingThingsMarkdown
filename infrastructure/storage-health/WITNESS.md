@@ -599,6 +599,16 @@ revert, reset or override the engine or modify the export. Discard
 temporary DB and terminate the duplicate device. Real stale-peer and
 deletion reconnect, durable index placement and cutover remain gated.
 
+The separate sync-checkpoint-reconnect.py experiment restores all ciphertext
+bytes from verified Git and a cleanly stopped native home, marker and file
+metadata in a disposable network-none container with three synthetic devices.
+Initial CI 46362045225 reached the exact live/tombstone comparison after restart,
+then failed on missing directory scaffolding before reconnect. Require all
+original directories before startup; after scan permit removal only of empty
+scaffolding, never missing ciphertext, changed live index or tombstones.
+The stale peer must accept the deletion without resurrecting ciphertext.
+Re-run 46411446093 passed all seven jobs: exact live version, deletion tombstone and stale reconnect verified; no production checkpoint, crash recovery or activation proof.
+
 
 ## Logical retention roots (development reference; MVP scope approved 2026-11-29)
 
@@ -815,3 +825,11 @@ reconciliation, never reset. Tests use actual Git/age and synthetic bytes with
 a simulated witness. No proof of native capture, independent fencing, restart,
 crash recovery or production capacity. A later anchor without a fresh
 checkpoint blocks; no automatic cutover is permitted.
+
+The first real Git/age primitive test passed in run 46411992750. The extended
+three-device fixture now additionally seals the real stopped native home,
+marker and filesystem metadata into Git; reconstructs B from exact refs;
+loads with each independent age identity; restores home and marker only
+from the decrypted checkpoint, and repeats the exact live/tombstone/reconnect
+checks. This is a synthetic bounded test archive with simulated witness, not
+a production extraction/capture format or abrupt-loss guarantee. CI pending.
