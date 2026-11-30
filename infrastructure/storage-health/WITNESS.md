@@ -870,3 +870,13 @@ anchored_git.py for current frozen witness, scan, age and local CAS for both
 metadata types. Both stop proofs now required for checkpoints too. Rerun pending. Full account schema, independent config version
 coordination, dual replication/ack, fencing and production credential
 management are not implemented. No additional permanent storage.
+
+## Operator diagnosis and shared primitive
+
+anchored_git.py now owns the common frozen snapshot, exact full manifest,
+age and append-only local Git CAS; no additional service or state. The
+read-only diagnose_replicas.py compares isolated repositories to that
+current witness with native ancestry, reports an actionable reason and
+never fetches/resets/pushes/anchors/activates/deletes. Distinct paths alone
+do not prove failure-domain independence or mount binding. See
+[operator runbook](../../docs/recovery-runbook.md). Real tests pending.
