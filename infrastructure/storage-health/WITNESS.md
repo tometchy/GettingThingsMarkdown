@@ -599,6 +599,16 @@ revert, reset or override the engine or modify the export. Discard
 temporary DB and terminate the duplicate device. Real stale-peer and
 deletion reconnect, durable index placement and cutover remain gated.
 
+The separate sync-checkpoint-reconnect.py experiment restores all ciphertext
+bytes from verified Git and a cleanly stopped native home, marker and file
+metadata in a disposable network-none container with three synthetic devices.
+Initial CI 46362045225 reached the exact live/tombstone comparison after restart,
+then failed on missing directory scaffolding before reconnect. Require all
+original directories before startup; after scan permit removal only of empty
+scaffolding, never missing ciphertext, changed live index or tombstones.
+The stale peer must accept the deletion without resurrecting ciphertext.
+Re-run pending; no production checkpoint, crash recovery or activation proof.
+
 
 ## Logical retention roots (development reference; MVP scope approved 2026-11-29)
 
@@ -810,7 +820,8 @@ Gitea creates users and repository metadata/hooks, receives main via HTTP,
 then stops while remaining refs are fetched locally into the registered repo.
 Checks private/default main, archive/sync/reader permissions, reader Git
 read and rejected write, SQLite integrity and exact manifest after shutdown.
-Real Gitea image CI pending. No existing destination is overwritten and no
+Initial real Gitea image CI failed at web startup after migrate. Explicit
+internal and OAuth2 secrets and fixture-only diagnostics added; rerun pending. No existing destination is overwritten and no
 live activation is allowed. Actual witness-authorized staging, production
 configuration and credential recovery, mount binding and route isolation
 remain mandatory. No dependency on repository adoption APIs or a third store.

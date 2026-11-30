@@ -61,6 +61,15 @@ def prepare(source,dest,manifest,passwords):
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     url="http://127.0.0.1:"+str(port)
+    # Explicit installer secrets, generated via the native binary; the
+    # manual INSTALL_LOCK path must not rely on the interactive installer.
+    secret_env={k:v for k,v in os.environ.items() if not k.startswith(("GITEA_","GIT_"))}
+    def generate(name):
+        value=run(["gitea","generate","secret",name],secret_env).decode().strip()
+        require(value and "\n" not in value and "\r" not in value,"invalid_generated_history_secret")
+        return value
+    internal=generate("INTERNAL_TOKEN")
+    jwt=generate("JWT_SECRET")
     raw=f"""APP_NAME = GTMD isolated recovery
 RUN_USER = {getpass.getuser()}
 RUN_MODE = prod
@@ -83,6 +92,9 @@ DEFAULT_BRANCH = main
 [security]
 INSTALL_LOCK = true
 SECRET_KEY = {secrets.token_hex(32)}
+INTERNAL_TOKEN = {internal}
+[oauth2]
+JWT_SECRET = {jwt}
 [service]
 DISABLE_REGISTRATION = true
 REQUIRE_SIGNIN_VIEW = true
@@ -113,8 +125,11 @@ LEVEL = Error
     def start():
         nonlocal child
         require(child is None,"duplicate_history_process")
-        child=subprocess.Popen(base+["web"],env=env,stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        log_fd=os.open(dest/"history-rebuild.log",
+                       os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        with os.fdopen(log_fd,"ab") as log:
+            child=subprocess.Popen(base+["web"],env=env,stdin=subprocess.DEVNULL,
+                                   stdout=log,stderr=log)
         deadline=time.monotonic()+90
         while time.monotonic()<deadline:
             require(child.poll() is None,"history_rebuild_process_exited")

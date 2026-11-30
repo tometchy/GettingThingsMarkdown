@@ -31,7 +31,19 @@ class Tests(unittest.TestCase):
             manifest=refs(source)
             passwords={u:"Aa1!"+secrets.token_hex(24) for u in ("archive","sync","reader")}
             dest=root/"stage"
-            result=prepare(source,dest,manifest,passwords)
+            try:
+                result=prepare(source,dest,manifest,passwords)
+            except Exception:
+                # Synthetic-only diagnostics; never print production logs
+                # or generated credentials.
+                log=dest/"history-rebuild.log"
+                if log.exists():
+                    content=log.read_text(errors="replace")
+                    import re
+                    for line in content.splitlines()[-20:]:
+                        line=re.sub(r"[A-Za-z0-9_+/=-]{24,}","[redacted]",line)
+                        print(line,file=sys.stderr)
+                raise
             self.assertFalse(result["activationAllowed"])
             self.assertEqual(refs(dest/REPO),manifest)
             self.assertEqual(refs(source),manifest)
