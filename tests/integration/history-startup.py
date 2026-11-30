@@ -115,7 +115,9 @@ class Tests(unittest.TestCase):
             self.start()
         self.git("update-ref","refs/heads/gtm-mail",self.manifest["refs/heads/gtm-mail"])
         oid=self.manifest["refs/heads/main"]
-        (self.repo/"objects"/oid[:2]/oid[2:]).write_bytes(b"corrupt")
+        obj=self.repo/"objects"/oid[:2]/oid[2:]
+        obj.chmod(0o600)  # Git creates loose objects read-only.
+        obj.write_bytes(b"corrupt")
         with self.assertRaises(IntegrityError):
             self.start()
 
