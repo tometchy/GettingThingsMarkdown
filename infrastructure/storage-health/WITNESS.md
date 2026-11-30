@@ -801,3 +801,16 @@ from authenticated tenant configuration and positive fenced image launch
 remain release gates. A missing DB blocks; do not copy unverified DB,
 initialize an empty repo or bypass this check to recover. No production
 admission, enrollment, migration or cutover is authorized.
+
+## Isolated History metadata reconstruction (development)
+
+history_metadata_rebuild.py rebuilds technical Gitea metadata in a new
+loopback-only directory from an already verified full Git manifest. Native
+Gitea creates users and repository metadata/hooks, receives main via HTTP,
+then stops while remaining refs are fetched locally into the registered repo.
+Checks private/default main, archive/sync/reader permissions, reader Git
+read and rejected write, SQLite integrity and exact manifest after shutdown.
+Real Gitea image CI pending. No existing destination is overwritten and no
+live activation is allowed. Actual witness-authorized staging, production
+configuration and credential recovery, mount binding and route isolation
+remain mandatory. No dependency on repository adoption APIs or a third store.
