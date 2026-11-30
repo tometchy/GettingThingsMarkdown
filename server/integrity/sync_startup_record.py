@@ -16,6 +16,7 @@ import tempfile
 from recovery_crypto import RecoveryError, read, decode, digest, verify
 from sync_identity import require
 from sync_startup import configuration
+from history_startup import configuration as history_configuration, REPO as HISTORY_REPO, DB as HISTORY_DB, local_path
 from git_integrity import refs, IntegrityError
 from local_lvm_fence import Lvm, configuration as lvm_configuration
 from lvm_mount_binding import bound_mounts, verify_mount
@@ -26,7 +27,7 @@ from witness_client import Client
 def current(api, public, cfg):
     s=api.call({"action":"status","tenant":cfg["tenant"]})
     f=s.get("writerFence")
-    require(f and f["phase"]=="open" and f["writers"]["sync"]==cfg["identity"]
+    require(f and f["phase"]=="open" and f["writers"][cfg["role"]]==cfg["identity"]
             and s["repair"] is None and s["generation"]>0, "startup_writer_not_open_or_enrolled")
     anchor=verify(s["anchor"],public)
     require(anchor["schema"]==1 and anchor["kind"]=="generation"
@@ -70,6 +71,33 @@ def build(kube, witness, public, cfg, expected, node, root, machine, lvm,
                           "refs":manifest,"anchor":envelope,**expected})
 
 
+def build_history(kube, witness, public, cfg, node, root, machine, lvm,
+                  mountinfo="/proc/self/mountinfo"):
+    cfg=lvm_configuration(cfg)
+    require(cfg["role"]=="history" and machine==cfg["machineId"]
+            and len(cfg["identity"]["pvcUids"])==1,"startup_host_or_role_mismatch")
+    epoch,envelope,anchor=current(witness,public,cfg)
+    def sample():
+        paths=bound_mounts(kube,cfg,node,root)
+        ns="/api/v1/namespaces/"+cfg["tenant"]+"/persistentvolumeclaims/history-data"
+        uid=kube.get(ns)["metadata"]["uid"]
+        require(set(paths)=={uid},"startup_claim_mapping_mismatch")
+        path=paths[uid]
+        device=verify_mount(path,lvm.inspect(cfg,uid),Path(mountinfo).read_text())["device"]
+        repo=local_path(path,HISTORY_REPO,True)
+        local_path(path,HISTORY_DB,False)
+        manifest=refs(repo)
+        require(digest(manifest)==anchor["refsDigest"],"startup_refs_not_current_anchor")
+        return path,device,manifest
+    first=sample()
+    require(first==sample(),"startup_binding_changed")
+    require(current(witness,public,cfg)==(epoch,envelope,anchor),"startup_anchor_or_epoch_changed")
+    _,device,manifest=first
+    return history_configuration({"schema":1,"tenant":cfg["tenant"],"role":"history",
+                                  "identity":cfg["identity"],"epoch":epoch,"mounts":{"data":device},
+                                  "refs":manifest,"anchor":envelope})
+
+
 def publish(directory, record):
     directory=Path(directory)
     s=directory.lstat()
@@ -105,25 +133,30 @@ def publish(directory, record):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for field in ("inventory","expected-identity","node-name","mount-root","permit-directory",
+    for field in ("inventory","node-name","mount-root","permit-directory",
                   "kube-endpoint","kube-ca","kube-token","witness-endpoint",
                   "witness-ca","witness-cert","witness-key","witness-public"):
         p.add_argument("--"+field,required=True)
+    p.add_argument("--expected-identity")
+    p.add_argument("--role",choices=("sync","history"),default="sync")
     p.add_argument("--apply-development-publish",action="store_true")
     a=p.parse_args()
     try:
         require(os.geteuid()==0,"trusted_host_root_required")
-        for path in (a.inventory,a.expected_identity,a.kube_ca,a.kube_token,a.witness_ca,
-                     a.witness_cert,a.witness_key,a.witness_public):
+        require((a.expected_identity is not None)==(a.role=="sync"),"unexpected_or_missing_sync_identity")
+        for path in (a.inventory,a.kube_ca,a.kube_token,a.witness_ca,
+                     a.witness_cert,a.witness_key,a.witness_public,*([a.expected_identity] if a.expected_identity else [])):
             s=Path(path).lstat()
             require(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
                     "host_trust_file_not_root_owned")
         for path in (a.kube_token,a.witness_key):
             require(not Path(path).stat().st_mode&0o077,"insecure_host_credential")
-        result=build(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),
-                     Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key),
-                     a.witness_public,decode(read(a.inventory)),decode(read(a.expected_identity)),
-                     a.node_name,a.mount_root,Path("/etc/machine-id").read_text().strip(),Lvm())
+        args=(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),
+              Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key),
+              a.witness_public,decode(read(a.inventory)))
+        tail=(a.node_name,a.mount_root,Path("/etc/machine-id").read_text().strip(),Lvm())
+        result=(build(*args,decode(read(a.expected_identity)),*tail) if a.role=="sync"
+                else build_history(*args,*tail))
         if a.apply_development_publish:
             publish(a.permit_directory,result)
         print(json.dumps({"state":"startup_record_published" if a.apply_development_publish

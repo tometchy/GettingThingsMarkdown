@@ -188,16 +188,50 @@ def snapshot_metadata(root):
     return result
 
 
-def verify_bytes(root,metadata):
+def verify_bytes(root,metadata,*,after_scan=False):
+    expected_files={n for n,v in metadata.items() if not v[0]}
+    # Git does not track empty directories. Before starting the engine the
+    # checkpoint must restore them; afterwards Syncthing may clean up empty
+    # encrypted filename scaffolding left by a deletion. Never relax a file,
+    # its ancestor, the tombstone or the live index comparison.
+    required_dirs={parent.as_posix() for name in expected_files
+                   for parent in Path(name).parents if parent!=Path(".")}
     for name,(directory,mode,atime,mtime,sha) in metadata.items():
         p=root/name
+        require(not p.is_symlink(),"unexpected_checkpoint_symlink")
         if directory:
+            if after_scan and name not in required_dirs and not p.exists():
+                continue
             require(p.is_dir(),"restored_directory_missing")
         else:
             require(p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==sha,
                     "restored_ciphertext_mismatch")
-    require(opaque_files(root)=={n for n,v in metadata.items() if not v[0]},
+    require(opaque_files(root)==expected_files,
             "restored_ciphertext_set_mismatch")
+
+
+def verify_scaffolding_contract(root):
+    fixture=root/"scaffolding-contract"
+    (fixture/"live").mkdir(parents=True)
+    (fixture/"empty"/"nested").mkdir(parents=True)
+    (fixture/"live"/"file").write_bytes(b"ciphertext")
+    metadata=snapshot_metadata(fixture)
+    verify_bytes(fixture,metadata)
+    shutil.rmtree(fixture/"empty")
+    try:
+        verify_bytes(fixture,metadata)
+    except RuntimeError as exc:
+        require(str(exc)=="restored_directory_missing","unexpected_fixture_failure")
+    else:
+        raise RuntimeError("missing_prestart_directory_accepted")
+    verify_bytes(fixture,metadata,after_scan=True)
+    (fixture/"live"/"file").unlink()
+    try:
+        verify_bytes(fixture,metadata,after_scan=True)
+    except RuntimeError as exc:
+        require(str(exc)=="restored_ciphertext_mismatch","unexpected_fixture_failure")
+    else:
+        raise RuntimeError("missing_ciphertext_accepted")
 
 
 def restore(root,server):
@@ -292,7 +326,7 @@ def experiment(root,devices):
     wait("restored_scan_idle",server.idle,[server])
     after={name:server.local(name) for name in (live,gone)}
     require(after==baseline,"checkpoint_version_or_tombstone_changed")
-    verify_bytes(server.files,metadata)
+    verify_bytes(server.files,metadata,after_scan=True)
     require(not server.connected(active) and not server.connected(stale),"unexpected_peer")
     print("PASS: native checkpoint retains exact live metadata and tombstone after Git-only byte restore",flush=True)
 
@@ -305,7 +339,7 @@ def experiment(root,devices):
     require((stale.files/"keep.md").read_bytes()==payload,"live_file_changed_on_stale_peer")
     require({name:server.local(name) for name in (live,gone)}==baseline,
             "stale_peer_changed_anchored_index")
-    verify_bytes(server.files,metadata)
+    verify_bytes(server.files,metadata,after_scan=True)
     isolated()
     print(json.dumps({"state":"checkpoint_reconnect_verified","liveVersions":1,
          "deletionTombstones":1,"stalePeersReconnected":1,"activationAllowed":False}),flush=True)
@@ -315,6 +349,7 @@ def main():
     isolated()
     with tempfile.TemporaryDirectory(prefix="gtmd-checkpoint-") as directory:
         root=Path(directory)
+        verify_scaffolding_contract(root)
         devices=[]
         try:
             for name,port in (("server",22000),("active",22001),("stale",22002)):

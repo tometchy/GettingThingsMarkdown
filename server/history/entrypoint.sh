@@ -4,19 +4,34 @@ set -eu
 : "${GTM_GITEA_SYNC_PASSWORD:?Missing sync writer secret}"
 : "${GTM_GITEA_READER_PASSWORD:?Missing read-only secret}"
 : "${GITEA__server__DOMAIN:?Missing service DNS}"
+STRICT="${GTM_WRITER_FENCE_MODE:-development}"
+if [ "$STRICT" = required ]; then
+  python3 -B /usr/local/bin/history_startup.py
+  # Pin the paths checked above; do not let generated Gitea configuration
+  # silently select a fresh store or another repository root.
+  export GITEA__repository__ROOT=/var/lib/gitea/git/repositories
+  export GITEA__database__DB_TYPE=sqlite3
+  export GITEA__database__PATH=/var/lib/gitea/data/gitea.db
+elif [ "$STRICT" != development ]; then
+  echo 'Invalid writer fence mode' >&2
+  exit 1
+fi
 /usr/local/bin/docker-setup.sh
 GITEA="/usr/local/bin/gitea -c ${GITEA_APP_INI}"
 $GITEA migrate
 
 if ! $GITEA admin user list | grep -Eq '[[:space:]]archive[[:space:]]'; then
+  if [ "$STRICT" = required ]; then echo 'History technical user missing' >&2; exit 1; fi
   $GITEA admin user create --username archive --email archive@localhost.invalid \
     --password "$GTM_GITEA_ADMIN_PASSWORD" --admin --must-change-password=false
 fi
 if ! $GITEA admin user list | grep -Eq '[[:space:]]reader[[:space:]]'; then
+  if [ "$STRICT" = required ]; then echo 'History technical user missing' >&2; exit 1; fi
   $GITEA admin user create --username reader --email reader@localhost.invalid \
     --password "$GTM_GITEA_READER_PASSWORD" --must-change-password=false
 fi
 if ! $GITEA admin user list | grep -Eq '[[:space:]]sync[[:space:]]'; then
+  if [ "$STRICT" = required ]; then echo 'History technical user missing' >&2; exit 1; fi
   $GITEA admin user create --username sync --email sync@localhost.invalid \
     --password "$GTM_GITEA_SYNC_PASSWORD" --must-change-password=false
 fi
@@ -38,6 +53,7 @@ done
 
 if ! $CURL --user "archive:$GTM_GITEA_ADMIN_PASSWORD" \
    "$ROOT/api/v1/repos/archive/history" >/dev/null 2>&1; then
+  if [ "$STRICT" = required ]; then echo 'History repository registration missing or unavailable' >&2; exit 1; fi
   $CURL --user "archive:$GTM_GITEA_ADMIN_PASSWORD" \
     -H 'Content-Type: application/json' \
     -d '{"name":"history","private":true,"auto_init":false,"default_branch":"main"}' \

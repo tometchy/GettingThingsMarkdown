@@ -56,6 +56,7 @@ jobs:
           python3 tests/integration/stage-mount-guard.py
           python3 tests/integration/sync-index-probe.py
           python3 tests/integration/sync-startup-record.py
+          python3 tests/integration/history-startup.py
           sudo python3 tests/integration/sync-startup-record.py
           python3 tests/integration/writer-fencing.py
           python3 tests/integration/host-runtime-fence.py
@@ -120,6 +121,15 @@ jobs:
           chmod 0777 "$root"
           if docker run --rm --network none --workdir / -v "$root:/data" -e GTM_WRITER_FENCE_MODE=required -e GTM_RECOVERY_LAYOUT=git-only -e GTM_SYNCTHING_API_KEY=test -e GTM_GIT_URL=https://invalid.example/git -e GTM_GIT_PASSWORD=test --entrypoint sh gtm/sync:ci /usr/local/bin/entrypoint.sh; then
             echo "Strict startup unexpectedly succeeded" >&2; exit 1
+          fi
+          test -z "$(ls -A "$root")"
+          rmdir "$root"
+      - name: Verify strict History entrypoint cannot bootstrap missing state
+        run: |
+          root=$(mktemp -d)
+          chmod 0777 "$root"
+          if docker run --rm --network none --workdir / -v "$root:/var/lib/gitea" -e GTM_WRITER_FENCE_MODE=required -e GTM_RECOVERY_LAYOUT=git-only -e GTM_GITEA_ADMIN_PASSWORD=test -e GTM_GITEA_SYNC_PASSWORD=test -e GTM_GITEA_READER_PASSWORD=test -e GITEA__server__DOMAIN=invalid.example --entrypoint sh gtm/history:ci /usr/local/bin/gtm-history-entrypoint; then
+            echo "Strict History startup unexpectedly succeeded" >&2; exit 1
           fi
           test -z "$(ls -A "$root")"
           rmdir "$root"

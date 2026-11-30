@@ -511,7 +511,7 @@ Syncthing index reconstruction still need a coordinated protocol.
 The host record is current at publication; it is not a durable
 external rollback watermark and cannot prove the latest generation
 after a rollback. Production provisioning must enforce the trusted
-mounts, entrypoint and host record lifecycle; History startup and
+mounts, entrypoint and host record lifecycle; History metadata recovery and
 replacement enrollment/cutover remain gated. The current implementation
 does not launch a new writer from a frozen incident.
 
@@ -599,20 +599,15 @@ revert, reset or override the engine or modify the export. Discard
 temporary DB and terminate the duplicate device. Real stale-peer and
 deletion reconnect, durable index placement and cutover remain gated.
 
-The separate sync-checkpoint-reconnect.py CI experiment tests a different
-hypothesis: after a clean shutdown of all synthetic writers, copy the
-native Syncthing home and technical folder marker, restore all user file
-bytes from an independently verified Git export, restore exact filesystem
-metadata (including mtime and empty directories), restart the same Device
-ID only after the old process has stopped, and compare a live index entry
-and deletion tombstone before/after reconnect of a deliberately stale
-trusted peer. All three processes live in a disposable network-none
-container, with loopback only. No live database is copied. The test must
-fail if a version or tombstone changes or ciphertext is resurrected.
-The native checkpoint is not yet a production format or committed to Git;
-its freshness, capture consistency, encryption, storage cost, abrupt loss
-and version compatibility must be solved before activation. No extra
-permanent store is proposed. Reference: https://docs.syncthing.net/users/untrusted.html .
+The separate sync-checkpoint-reconnect.py experiment restores all ciphertext
+bytes from verified Git and a cleanly stopped native home, marker and file
+metadata in a disposable network-none container with three synthetic devices.
+Initial CI 46362045225 reached the exact live/tombstone comparison after restart,
+then failed on missing directory scaffolding before reconnect. Require all
+original directories before startup; after scan permit removal only of empty
+scaffolding, never missing ciphertext, changed live index or tombstones.
+The stale peer must accept the deletion without resurrecting ciphertext.
+Re-run pending; no production checkpoint, crash recovery or activation proof.
 
 
 ## Logical retention roots (development reference; MVP scope approved 2026-11-29)
@@ -787,3 +782,32 @@ Neither writer is re-enrolled or unfrozen. The ordinary anchor API
 cannot consume the final challenge, which is not placed in s.challenge.
 No writes to repositories, no reconciliation of lagging Git or dirty
 Sync state, no actual host stop proof collection, no production cutover.
+
+## Strict History startup (development reference)
+
+The existing sync_startup_record.py host publisher also accepts
+--role history (omit --expected-identity). It verifies the current OPEN
+enrollment, exact named history-data PVC, LVM device, signed anchor
+and repeated observations of the existing bare Git and local Gitea DB
+paths. Same root-owned no-overwrite startup.json publication and
+read-only permit directory; no new host daemon.
+
+GTM_WRITER_FENCE_MODE=required and GTM_RECOVERY_LAYOUT=git-only in
+History run history_startup.py before docker-setup, migrate or web.
+The fixed /var/lib/gitea mount, exact bare git/repositories/archive/history.git,
+data/gitea.db (existing nonempty file), signed anchor and permit, all
+anchored refs, HEAD=main, no symbolic refs or external object stores
+and a full Git integrity scan must pass. Reject nested mounts and
+symlinked repository entries. Recheck record, mount, refs and permit.
+The strict entrypoint pins Gitea repository and SQLite paths and never
+creates missing technical users or a missing/unavailable repo registration.
+Legacy development bootstrap remains unchanged. No new persistent data.
+
+The DB presence test does not prove metadata contents, authorization,
+Gitea hooks or TLS are correctly restored. The API registration check
+runs after local Gitea web starts; routing/network isolation before
+activation is mandatory. Full offline reconstruction of Gitea metadata
+from authenticated tenant configuration and positive fenced image launch
+remain release gates. A missing DB blocks; do not copy unverified DB,
+initialize an empty repo or bypass this check to recover. No production
+admission, enrollment, migration or cutover is authorized.
