@@ -7,6 +7,13 @@ anything in this repository. It is the authoritative big-picture product
 and architecture specification. Also read relevant parts of
 [docs/mvp-acceptance.md](docs/mvp-acceptance.md), pricing and component docs.
 
+Read the accepted [architecture decisions (ADRs)](docs/adr/README.md)
+before architectural or infrastructure changes. Important owner decisions
+must be recorded in a versioned ADR and reconciled with the authoritative
+MVP specification in the same PR. Never rely on chat history or memory as
+the only record. Do not supersede an accepted ADR without explicit owner
+approval.
+
 For **every change**, including fixes, tests, infrastructure, refactors,
 documentation and small follow-up PRs:
 
@@ -53,7 +60,7 @@ and no access to user plaintext/keys remain mandatory; strong prevention of
 full infrastructure root/provider access to ciphertext is optional for MVP.
 Never substitute a local RAID or provider backup for cross-provider copies.
 
-**Provider-agnostic is a product requirement. We do not build the product
+**[ADR-0001: Provider-agnostic is a product requirement.](docs/adr/0001-provider-agnostic-price-first.md) We do not build the product
 around a particular provider; providers compete for us on price.** Keep
 application data and protocols portable (Linux, standard Kubernetes,
 Git, Syncthing, HTTPS/mTLS and portable encrypted configuration). Limit
