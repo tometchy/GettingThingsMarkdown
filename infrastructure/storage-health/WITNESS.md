@@ -867,7 +867,7 @@ Gitea startup succeeded, combined permissions/metadata check failed after
 push. Bounded non-empty publication wait and precise checks added; CI 46425103007: 6/7, two of three config tests passed; the bare-Git deletion
 fixture failed before Gitea. #43 merged. Use native index-info and a shared
 anchored_git.py for current frozen witness, scan, age and local CAS for both
-metadata types. Both stop proofs now required for checkpoints too. Rerun pending. Full account schema, independent config version
+metadata types. Both stop proofs now required for checkpoints too. PR #44 CI 46428245602 7/7, native recovery tests passed. Full account schema, independent config version
 coordination, dual replication/ack, fencing and production credential
 management are not implemented. No additional permanent storage.
 
@@ -879,4 +879,18 @@ read-only diagnose_replicas.py compares isolated repositories to that
 current witness with native ancestry, reports an actionable reason and
 never fetches/resets/pushes/anchors/activates/deletes. Distinct paths alone
 do not prove failure-domain independence or mount binding. See
-[operator runbook](../../docs/recovery-runbook.md). Real tests pending.
+[operator runbook](../../docs/recovery-runbook.md). PR #44 CI 46428245602 7/7, all four diagnosis tests passed.
+
+The same diagnostic CLI optionally stages a reviewed unreplicated candidate
+into a NEW directory using existing stage_rebuild, with exact snapshot/ref
+digest, two current frozen inputs and post-copy rechecks. It cannot choose
+a divergent history, overwrite either input, authorize a witness commit,
+activate or delete. Failure preserves isolated staging. Real regression tests
+pending; no new permanent service/store. Operator runbook and ADR-0002 are
+MVP acceptance gates, not deferred cleanup.
+
+Existing coordinator-only mTLS status exposes exact refs, trustDigest and
+retentionDigest computed from the actual state, without raw retention
+records. The shared recovery client requires this projection; changes to
+retention invalidate a reviewed candidate. Real mTLS/Git integration uses
+synthetic signed witness state, not a production deployment; CI pending.

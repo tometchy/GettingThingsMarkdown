@@ -64,7 +64,7 @@ def retention_digest(s):
                                       "retentionIncidentUntilUnix")})
 
 
-def snapshot(s,*,frozen=False):
+def snapshot(s,*,frozen=False,retention_hash=None):
     f=s.get("writerFence")
     require(s["generation"]>0 and s["repair"] is None and s["challenge"] is None
             and isinstance(f,dict) and f["phase"]==("frozen" if frozen else "open")
@@ -77,9 +77,14 @@ def snapshot(s,*,frozen=False):
                 and set(fr.get("proofs",{}))==set(ROLES),"migration_requires_both_stop_proofs_no_repair")
     require(hash_value(s["anchorDigest"]) and hash_value(s["trustDigest"]),
             "invalid_migration_anchor")
+    # The mTLS status projection exposes only the retention digest; the
+    # offline witness uses its own full retention records.
+    if retention_hash is None:
+        retention_hash=retention_digest(s)
+    require(hash_value(retention_hash),"invalid_retention_digest")
     result={"generation":s["generation"],"anchorDigest":s["anchorDigest"],
             "trustDigest":s["trustDigest"],"epoch":f["epoch"],
-            "refs":refmap(s["refs"]),"retentionDigest":retention_digest(s)}
+            "refs":refmap(s["refs"]),"retentionDigest":retention_hash}
     if frozen:
         result["freezeDigest"]=digest(f["freeze"])
     return result

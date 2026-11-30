@@ -55,7 +55,10 @@ def git(repo, *args, data=None, index=None):
 def current(api, public, tenant):
     require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_recovery_tenant")
     state = api.call({"action": "status", "tenant": tenant})
-    snap = snapshot(state, frozen=True)
+    require(isinstance(state, dict) and isinstance(state.get("retentionDigest"), str),
+            "recovery_status_missing_retention_digest")
+    require("refs" in state and "trustDigest" in state, "recovery_status_missing_manifest")
+    snap = snapshot(state, frozen=True, retention_hash=state["retentionDigest"])
     anchor = verify(state["anchor"], public)
     require(anchor.get("schema") == 1 and anchor.get("kind") == "generation"
             and anchor.get("tenant") == tenant
