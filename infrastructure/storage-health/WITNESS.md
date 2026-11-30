@@ -848,3 +848,16 @@ staging Git config instead; combined rerun pending. No existing destination is o
 live activation is allowed. Actual witness-authorized staging, production
 configuration and credential recovery, mount binding and route isolation
 remain mandatory. No dependency on repository adoption APIs or a third store.
+
+## Signed technical tenant configuration (development)
+
+The existing gtm-tenant branch stores tenant.json.age with a closed
+technical-credentials-only development schema. Separate Ed25519 signer,
+two age recipients, monotonic local CAS, exact current frozen witness
+manifest and both stop proofs. A record is bound to the single parent
+of the commit changing its blob; a later unchanged configuration remains
+readable, replay at another parent is rejected. No activation or ack.
+Real Git/age with synthetic witness and native Gitea recovery fixture from
+replica B are pending CI; full account schema, independent config version
+coordination, dual replication/ack, fencing and production credential
+management are not implemented. No additional permanent storage.

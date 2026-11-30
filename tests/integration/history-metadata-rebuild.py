@@ -9,6 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 from git_integrity import git, refs
 from history_metadata_rebuild import prepare, REPO
 from recovery_crypto import RecoveryError
+from tenant_config_fixture import Fixture
 
 
 class Tests(unittest.TestCase):
@@ -28,8 +29,18 @@ class Tests(unittest.TestCase):
                 git(source,"update-ref","refs/heads/"+name,head)
             git(source,"update-ref","refs/gtmd/protected/retention-"+"a"*32,head)
             git(source,"update-ref","refs/tags/test",head)
-            manifest=refs(source)
             passwords={u:"Aa1!"+secrets.token_hex(24) for u in ("archive","sync","reader")}
+            fixture=Fixture(root,source)
+            candidate=fixture.stage(0,passwords)
+            replica=root/"replica-b.git"
+            fixture.replicate(replica)
+            fixture.anchor(candidate["refs"])
+            manifest=refs(replica)
+            self.assertEqual(manifest,candidate["refs"])
+            recovered=fixture.load(replica,fixture.age[1])["technical"]["historyPasswords"]
+            self.assertEqual(recovered,passwords)
+            source=replica
+            passwords=recovered
             dest=root/"stage"
             try:
                 result=prepare(source,dest,manifest,passwords)

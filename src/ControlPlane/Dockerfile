@@ -10,7 +10,11 @@ RUN dotnet publish src/ControlPlane/GettingThingsMarkdown.ControlPlane.csproj -c
 # so that public /app/ registration actually works on a fresh kind deployment.
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS browser-build
 WORKDIR /source
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python-is-python3 && rm -rf /var/lib/apt/lists/*
+# Official HTTPS mirrors, bounded retry and fail on incomplete indexes.
+RUN sed -i 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o APT::Update::Error-Mode=any update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3 python-is-python3 \
+    && rm -rf /var/lib/apt/lists/*
 RUN dotnet workload install wasm-tools
 COPY src/Automations/GettingThingsMarkdown.Automations.csproj src/Automations/
 COPY src/Client/Shared/GettingThingsMarkdown.Client.Shared.csproj src/Client/Shared/
