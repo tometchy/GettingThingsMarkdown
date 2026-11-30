@@ -36,14 +36,18 @@ def command(args, *, data=None, env=None, operation=None):
         raise RecoveryError(label + "_io_failed") from None
 
 
-def git(repo, *args, data=None, index=None):
+def git(repo, *args, data=None, index=None, worktree=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
                GIT_TERMINAL_PROMPT="0")
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
-    return command(["git", "--git-dir", str(repo), "-c", "protocol.allow=never",
+    work = (["--work-tree", str(worktree), "-C", str(worktree),
+             "-c", "core.bare=false", "-c", "core.autocrlf=false",
+             "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false"]
+            if worktree is not None else [])
+    return command(["git", "--git-dir", str(repo), *work, "-c", "protocol.allow=never",
                     "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
                     "-c", "maintenance.auto=false", "-c", "core.fsync=all",
                     "-c", "core.fsyncMethod=fsync",

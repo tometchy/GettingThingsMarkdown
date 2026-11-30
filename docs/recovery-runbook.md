@@ -77,7 +77,29 @@ rozbieżnych nowszych historiach. Jeśli witness/refs zmieniły się podczas
 kopiowania, wynik jest zablokowany; nie nadpisuj katalogu po nieudanej
 próbie, zachowaj go w izolacji i powtórz diagnozę.
 
-## 4. Natywne narzędzia do potwierdzenia
+## 4. Niecommitowane pliki po zatrzymaniu Sync (development)
+
+Jeśli diagnoza zwraca `syncPreservationDigest`, a oryginalny katalog
+zaszyfrowanych danych jest dostępny i zweryfikowany, można zachować
+obserwowane bajty w nowym Git. Użyj polecenia staging z sekcji 3,
+podając wartość `syncPreservationDigest` jako expected-candidate-digest
+i dodatkowo `--preserve-sync-worktree "$STOPPED_SYNC_FILES"`.
+Nie myl tego skrótu z hashem treści plików: identyfikuje przejrzany stan
+Git/witness. Katalog źródłowy musi być niezmienny, z natywnym
+`.stfolder`, poza repozytoriami i staging. Wcześniejszy commit pozostaje
+rodzicem; zmiany, nowe pliki i usunięcia trafiają wyłącznie do kandydata.
+Wynik podaje liczbę i bajty zweryfikowanych plików, stagedRefsDigest
+i `nativeIndexVerified=false`. Sam wynik nie potwierdza, czy dane
+są prawidłowe lub usunięcia zamierzone. Marker należy do odrębnego
+natywnego checkpointu; nie zapisuj go jako dane klienta.
+`unexpected_sync_technical_path`, `sync_marker_missing_or_unsafe`,
+`non_regular_worktree_file`, `worktree_blob_mismatch` oznaczają blokadę:
+zachowaj źródło, sprawdź stan mounta i natywnego silnika; nie usuwaj
+nieznanych plików aby wymusić przejście. Nie wznawiaj synchronizacji.
+Gdy tylko History wyprzedza Sync lub historie są rozbieżne, ten tryb
+jest niedostępny; zachowaj oba źródła.
+
+## 5. Natywne narzędzia do potwierdzenia
 
 Tylko w izolowanej kopii, ze sprawdzonymi ścieżkami:
 
@@ -93,7 +115,7 @@ referencje. Nie publikuj surowych danych diagnostycznych klientów.
 Nie stosuj `reset --hard`, `push --force`, `gc --prune=now` ani
 usuwania PVC jako sposobu na usunięcie błędu.
 
-## 5. Gdzie szukać w kodzie
+## 6. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
@@ -113,10 +135,10 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 6. Granice obecnej implementacji
+## 7. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
-nie widzi niecommitowanego working tree, nie wykonuje transferu bez jawnej opcji staging, nie
+domyślnie nie sprawdza working tree; jawne zachowanie bajtów nie dowodzi ich poprawności ani zgodności natywnego indeksu. Nie wykonuje transferu bez jawnej opcji staging, nie
 potwierdza pełnego stanu Syncthing i nie autoryzuje cutover. Nie zastępuje
 niezależnego witness, fizycznego scrubu, stop proofs ani kontroli retencji.
 Nie uruchamia się jako trzeci stały serwis. Produkcyjny runbook musi
