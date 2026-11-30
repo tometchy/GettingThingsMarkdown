@@ -22,7 +22,10 @@ def mount_entries(raw):
         left,right=line.split(" - ",1)
         a,b=left.split(),right.split()
         require(len(a)>=6 and len(b)==3,"invalid_startup_mountinfo")
-        rows.append({"device":a[2],"root":unescape(a[3]),"path":unescape(a[4]),
+        require(a[0].isdigit() and a[1].isdigit() and re.fullmatch(r"[0-9]+:[0-9]+",a[2]),
+                "invalid_startup_mountinfo")
+        rows.append({"mountId":int(a[0]),"parentId":int(a[1]),
+                     "device":a[2],"root":unescape(a[3]),"path":unescape(a[4]),
                      "options":a[5].split(","),"super":b[2].split(","),"filesystem":b[0]})
     return rows
 
@@ -45,6 +48,32 @@ def check_mount(path, entries, device=None, readonly=False):
                 and "rw" in m["options"] and "rw" in m["super"]
                 and not os.statvfs(path).f_flag&os.ST_RDONLY, "startup_data_mount_mismatch")
     return m
+
+
+def reject_nested(path, entries, *, allowed=()):
+    """No hidden bind mount or other filesystem below an expected root."""
+    prefix = str(Path(path)).rstrip("/") + "/"
+    require(not any(m["path"].startswith(prefix) and m["path"] not in allowed
+                    for m in entries), "unexpected_nested_startup_mount")
+
+
+def local_tree(root, path, *, reason="startup_external_state"):
+    """All native state must be regular files/dirs on the expected volume.
+
+    Reject symlinks and special files anywhere, including intermediate
+    directories. Mountinfo is checked separately (bind mounts can share dev).
+    """
+    root, path = Path(root), Path(path)
+    require(path.is_absolute() and root in path.parents
+            and path.resolve(strict=True) == path and path.is_dir()
+            and path.stat().st_dev == root.stat().st_dev, reason)
+    device = root.stat().st_dev
+    for base, dirs, names in os.walk(path, followlinks=False,
+            onerror=lambda exc: (_ for _ in ()).throw(exc)):
+        for name in dirs + names:
+            s = (Path(base) / name).lstat()
+            require(s.st_dev == device and
+                    (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)), reason)
 
 
 def trusted_file(path):

@@ -166,6 +166,19 @@ def main():
             assert sync_startup.check_mount(mount,entries,actual["device"])["filesystem"]=="ext4"
             reject(lambda: sync_startup.check_mount(mount,entries,"999:1"),"startup_data_mount_mismatch")
             reject(lambda: sync_startup.check_mount(mount,entries,readonly=True),"startup_trust_mount_not_read_only")
+            # A same-device bind below a mount can hide content without
+            # changing st_dev. Both host and pod must reject it.
+            nested=mount/"hidden"
+            nested.mkdir()
+            run("mount","--bind",str(mount),str(nested))
+            try:
+                reject(verify_stage,"unexpected_nested_startup_mount")
+                reject(lambda: sync_startup.reject_nested(mount,sync_startup.mount_entries(
+                    Path("/proc/self/mountinfo").read_text())),"unexpected_nested_startup_mount")
+            finally:
+                run("umount",str(nested))
+                nested.rmdir()
+            assert verify_stage()==actual
             pinned=os.open(mount,os.O_RDONLY|os.O_DIRECTORY)
             try:
                 assert run("umount",str(mount),check=False).returncode!=0

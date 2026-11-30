@@ -19,10 +19,10 @@ from host_runtime_fence import UID
 from local_lvm_fence import Lvm, configuration
 from kube_client import Kube, ApiError
 from namespace_fence import namespace_state, MARKER
+from startup_mounts import mount_entries, check_mount, reject_nested
 
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z")
 CLAIMS = {"sync": {"sync-data", "sync-live"}, "history": {"history-data"}}
-FSTYPES = {"ext4", "xfs"}
 
 
 def name(value):
@@ -98,31 +98,21 @@ def bound_mounts(api, cfg, node_name, root):
     return mounts
 
 
-def unescape(value):
-    return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m.group(1), 8)), value)
-
-
 def verify_mount(path, state, raw):
-    """Reject parent filesystem fallback, subdirectory binds and stacked mounts."""
+    """One shared mount parser/check for host and pod, plus LV identity."""
     path = Path(path)
     require(state["active"] and not state["readOnly"] and not state["activationSkip"]
             and state["device"], "lvm_not_active_writable")
-    require(path == path.resolve(strict=True) and path.is_dir(), "invalid_pvc_mount_path")
-    matches = []
-    for line in raw.splitlines():
-        left, right = line.split(" - ", 1)
-        a, b = left.split(), right.split()
-        require(len(a) >= 6 and len(b) == 3, "invalid_mountinfo")
-        if unescape(a[4]) == str(path):
-            matches.append((a, b))
-    require(len(matches) == 1, "pvc_not_exactly_one_mount")
-    a, b = matches[0]
-    device = path.stat().st_dev
-    require(a[2] == state["device"] == str(os.major(device))+":"+str(os.minor(device))
-            and unescape(a[3]) == "/" and b[0] in FSTYPES
-            and "rw" in a[5].split(",") and "rw" in b[2].split(","),
-            "pvc_mount_device_or_mode_mismatch")
-    return {"device": state["device"], "filesystem": b[0]}
+    entries = mount_entries(raw)
+    # Keep the existing operator error for missing/stacked PVC mounts.
+    require(len([m for m in entries if m["path"] == str(path)]) == 1,
+            "pvc_not_exactly_one_mount")
+    try:
+        m = check_mount(path, entries, state["device"])
+    except RecoveryError as exc:
+        raise RecoveryError("pvc_mount_device_or_mode_mismatch") from None
+    reject_nested(path, entries)
+    return {"device": m["device"], "filesystem": m["filesystem"], "mountId": m["mountId"]}
 
 
 def inspect(api, lvm, cfg, node_name, root, machine_id, proc="/proc/self/mountinfo"):

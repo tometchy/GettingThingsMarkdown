@@ -14,7 +14,7 @@ import time
 from recovery_crypto import RecoveryError, decode, read, digest, verify
 from writer_guard import Guard
 from git_integrity import IntegrityError, git, scan, refs, OID
-from startup_mounts import require, check_mount, mount_entries, trusted_file
+from startup_mounts import require, check_mount, mount_entries, trusted_file, reject_nested, local_tree
 
 TENANT = re.compile(r"gtm-[a-f0-9]{32}\Z")
 UID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
@@ -65,9 +65,10 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
         return budget
     def mounts():
         entries=mount_entries(Path(mountinfo).read_text())
-        check_mount(trust,entries,readonly=True)
-        return entries
-    entries=mounts()
+        observed=check_mount(trust,entries,readonly=True)
+        reject_nested(trust,entries)
+        return entries,observed
+    entries,trust_mount=mounts()
     cfg=configuration(decode(read(trusted_file(trust/"startup.json"))))
     require(cfg["tenant"]==tenant and cfg["identity"]==identity,"startup_enrollment_mismatch")
     def authorization():
@@ -81,19 +82,12 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
         guard.check(decode(read(trusted_file(trust/"permit.json"))))
         require(guard.epoch==cfg["epoch"],"startup_epoch_mismatch")
     def paths(entries):
-        check_mount(root,entries,cfg["mounts"]["data"])
-        require(not any(m["path"].startswith(str(root)+"/") for m in entries),
-                "unexpected_nested_startup_mount")
+        observed=check_mount(root,entries,cfg["mounts"]["data"])
+        reject_nested(root,entries)
         repo=local_path(root,REPO,True)
         local_path(root,DB,False)
-        # Do not allow Git to follow a separate object store, ref or config.
-        for base,dirs,names in os.walk(repo,followlinks=False):
-            for name in dirs+names:
-                s=(Path(base)/name).lstat()
-                require(s.st_dev==root.stat().st_dev and
-                        (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)),
-                        "history_startup_external_state")
-        return repo
+        local_tree(root,repo,reason="history_startup_external_state")
+        return repo,observed
     def manifest(repo):
         require(git(repo,"rev-parse","--is-bare-repository",capture=True,timeout=min(60,remaining())).strip()=="true",
                 "history_startup_not_bare")
@@ -103,10 +97,12 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
                         timeout=min(60,remaining())).strip(),"history_startup_symbolic_ref")
         require(refs(repo,min(60,remaining()))==cfg["refs"],"startup_refs_mismatch")
     authorization()
-    repo=paths(entries)
+    repo,observed=paths(entries)
     manifest(repo)
     scan(repo,cfg["refs"],remaining())
-    require(paths(mounts())==repo,"startup_binding_changed")
+    latest,latest_trust=mounts()
+    require(latest_trust==trust_mount,"startup_trust_mount_changed")
+    require(paths(latest)==(repo,observed),"startup_binding_changed")
     manifest(repo)
     require(configuration(decode(read(trusted_file(trust/"startup.json"))))==cfg,
             "startup_inventory_changed")

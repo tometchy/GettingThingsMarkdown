@@ -130,6 +130,16 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(RecoveryError,"unexpected_nested_startup_mount"):
                 self.start()
 
+    def test_mount_id_changes_during_scan_block(self):
+        # A remount may retain the same device but has a different mount ID.
+        with patch.object(h,"check_mount",side_effect=[
+                {"mountId":1},{"mountId":2},{"mountId":1},{"mountId":3}]):
+            with self.assertRaisesRegex(RecoveryError,"startup_binding_changed"):
+                self.start()
+        with patch.object(h,"mount_entries",return_value=[{"path":str(self.trust/"hidden")}]):
+            with self.assertRaisesRegex(RecoveryError,"unexpected_nested_startup_mount"):
+                self.start()
+
     def test_history_host_publisher_checks_current_role_claim_and_manifest(self):
         pvc=self.ids["pvcUids"][0]
         cfg={"tenant":self.tenant,"role":"history","namespaceUid":uid(),"machineId":"b"*32,

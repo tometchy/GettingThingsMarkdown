@@ -107,11 +107,19 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
     # unmount remains outside the trusted-host guarantee.
     root_fd = os.open(root, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
     fd = None
+    binding = None
     def check():
+        nonlocal binding
         if guard is not None:
             observed = guard()
             require(Path(observed["mount"]) == root, "staging_mount_path_mismatch")
             validate_mount(root, observed["device"])
+            # Pin the kernel mount ID, not only a reusable major:minor.
+            require(type(observed.get("mountId")) is int and observed["mountId"] > 0,
+                    "staging_mount_identity_missing")
+            if binding is None:
+                binding = observed
+            require(observed == binding, "staging_mount_changed")
         pinned = os.fstat(root_fd)
         current = root.stat(follow_symlinks=False)
         require((pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino),

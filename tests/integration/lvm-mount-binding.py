@@ -89,7 +89,11 @@ class Tests(unittest.TestCase):
             self.rows = old
 
     def test_exact_mount_not_fallback_or_stack(self):
-        self.assertEqual(m.verify_mount(self.path, self.state, self.mount)["filesystem"], "ext4")
+        self.assertEqual(m.verify_mount(self.path, self.state, self.mount),
+                         {"device":self.device,"filesystem":"ext4","mountId":1})
+        with self.assertRaisesRegex(RecoveryError,"unexpected_nested_startup_mount"):
+            m.verify_mount(self.path,self.state,self.mount+
+                           "3 1 "+self.device+" /sub "+str(self.path/"hidden")+" rw - ext4 /dev/dm-0 rw\n")
         for raw in ("", self.mount*2, self.mount.replace(" / ", " /subdir "),
                     self.mount.replace(" rw ", " ro "), self.mount.replace("ext4", "tmpfs"),
                     self.mount.replace(self.device, "999:1")):

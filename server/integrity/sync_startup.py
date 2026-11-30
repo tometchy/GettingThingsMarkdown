@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 from recovery_crypto import RecoveryError, read, decode, digest, verify as verify_signature
 from writer_guard import Guard
-from startup_mounts import mount_entries, check_mount, trusted_file
+from startup_mounts import mount_entries, check_mount, trusted_file, reject_nested, local_tree
 from git_integrity import IntegrityError, git, refs, OID
 from worktree_integrity import verify
 from sync_identity import DEVICE_ID, validate_config, verify_device, require
@@ -97,7 +97,8 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
     def read_mounts():
         return mount_entries(Path(mountinfo).read_text())
     entries=read_mounts()
-    check_mount(trust,entries,readonly=True)
+    trust_mount=check_mount(trust,entries,readonly=True)
+    reject_nested(trust,entries)
     startup=trusted_file(trust/"startup.json")
     cfg=configuration(decode(read(startup)))
     require(cfg["tenant"]==tenant and cfg["identity"]==identity,"startup_enrollment_mismatch")
@@ -113,16 +114,14 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
         guard.check(decode(read(permit)))
         require(guard.epoch==cfg["epoch"],"startup_epoch_mismatch")
     def check_paths(entries):
-        check_mount(root,entries,cfg["mounts"]["data"])
-        check_mount(root/"files",entries,cfg["mounts"]["files"])
-        require(not any(m["path"].startswith(str(root)+"/") and m["path"]!=str(root/"files")
-                        for m in entries),"unexpected_nested_startup_mount")
+        data_mount=check_mount(root,entries,cfg["mounts"]["data"])
+        files_mount=check_mount(root/"files",entries,cfg["mounts"]["files"])
+        reject_nested(root,entries,allowed=(str(root/"files"),))
         for name in ("git","syncthing"):
-            p=root/name
-            require(p.is_dir() and p.resolve(strict=True)==p and p.stat().st_dev==root.stat().st_dev,
-                    "startup_state_path_mismatch")
+            local_tree(root,root/name,reason="startup_state_path_mismatch")
+        return data_mount,files_mount
     check_permit()
-    check_paths(entries)
+    observed=check_paths(entries)
     check_identity(root/"syncthing",cfg)
     repo=root/"git"
     def check_refs():
@@ -136,8 +135,10 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
     result=verify(repo,root/"files",cfg["refs"]["refs/heads/main"],remaining())
     check_refs()
     entries=read_mounts()
-    check_mount(trust,entries,readonly=True)
-    check_paths(entries)
+    require(check_mount(trust,entries,readonly=True)==trust_mount,
+            "startup_trust_mount_changed")
+    reject_nested(trust,entries)
+    require(check_paths(entries)==observed,"startup_binding_changed")
     require(configuration(decode(read(trusted_file(startup))))==cfg,"startup_inventory_changed")
     check_identity(root/"syncthing",cfg)
     check_permit()
