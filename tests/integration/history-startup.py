@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,7 @@ class Tests(unittest.TestCase):
         git("symbolic-ref","HEAD","refs/heads/main")
         db=self.data/h.DB
         db.parent.mkdir()
-        db.write_bytes(b"metadata fixture, not restored Gitea DB")
+        self.create_db()
         self.trust=self.root/"trust"
         self.trust.mkdir()
         self.key,self.public=self.root/"key",self.trust/"witness.pub"
@@ -69,6 +70,13 @@ class Tests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def create_db(self):
+        # Minimal real SQLite schema, not a Gitea installation. The native
+        # History rebuild fixture separately tests the actual Gitea DB.
+        with sqlite3.connect(self.data/h.DB) as conn:
+            for name in ("user","repository","collaboration"):
+                conn.execute('CREATE TABLE "'+name+'" (id INTEGER PRIMARY KEY)')
+
     def save(self):
         (self.trust/"startup.json").write_text(json.dumps(self.cfg))
         (self.trust/"permit.json").write_text(json.dumps(sign(self.permit,self.key)))
@@ -83,11 +91,30 @@ class Tests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.start()
         self.assertFalse(db.exists())
-        db.write_bytes(b"fixture")
+        self.create_db()
         shutil.rmtree(self.repo)
         with self.assertRaises(OSError):
             self.start()
         self.assertFalse(self.repo.exists())
+
+    def test_invalid_or_dirty_sqlite_blocks_without_mutation(self):
+        db=self.data/h.DB
+        raw=db.read_bytes()
+        wal=Path(str(db)+"-wal")
+        wal.write_bytes(b"not a clean shutdown")
+        with self.assertRaisesRegex(RecoveryError,"history_startup_database_not_clean"):
+            self.start()
+        self.assertEqual(wal.read_bytes(),b"not a clean shutdown")
+        wal.unlink()
+        db.write_bytes(b"not SQLite")
+        with self.assertRaisesRegex(RecoveryError,"history_startup_database_unreadable"):
+            self.start()
+        self.assertEqual(db.read_bytes(),b"not SQLite")
+        db.write_bytes(raw)
+        with sqlite3.connect(db) as conn:
+            conn.execute("DROP TABLE collaboration")
+        with self.assertRaisesRegex(RecoveryError,"history_startup_database_schema_missing"):
+            self.start()
 
     def test_wrong_epoch_role_and_anchor(self):
         self.permit["epoch"]=2

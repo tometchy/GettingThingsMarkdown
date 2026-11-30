@@ -181,6 +181,7 @@ def main():
             assert verify_stage()==actual
             pinned=os.open(mount,os.O_RDONLY|os.O_DIRECTORY)
             try:
+                assert stage_runner.fd_mount_id(pinned)==actual["mountId"]
                 assert run("umount",str(mount),check=False).returncode!=0
             finally:
                 os.close(pinned)

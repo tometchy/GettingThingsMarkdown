@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
+import sqlite3
 import time
 
 from recovery_crypto import RecoveryError, decode, read, digest, verify
@@ -56,6 +56,39 @@ def local_path(root, relative, directory):
     return p
 
 
+def verify_database(root, timeout=60):
+    """Validate a clean stopped Gitea SQLite file, without creating sidecars.
+
+    Native SQLite performs the check. Never ignore a journal/WAL on a dirty
+    database: preserve the state and reconstruct or investigate offline.
+    """
+    db=local_path(root,DB,False)
+    local_tree(root,db.parent,reason="history_startup_external_state")
+    require(not any(Path(str(db)+suffix).exists() or Path(str(db)+suffix).is_symlink()
+                    for suffix in ("-wal","-shm","-journal")),
+            "history_startup_database_not_clean")
+    deadline=time.monotonic()+timeout
+    before=db.stat()
+    try:
+        # immutable read-only is safe only for a stopped DB with no journals.
+        with sqlite3.connect(db.as_uri()+"?mode=ro&immutable=1",uri=True) as conn:
+            conn.set_progress_handler(lambda: int(time.monotonic()>=deadline),1000)
+            require(conn.execute("PRAGMA integrity_check").fetchall()==[("ok",)],
+                    "history_startup_database_integrity_failed")
+            tables={r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('user','repository','collaboration')")}
+            require(tables=={"user","repository","collaboration"},
+                    "history_startup_database_schema_missing")
+    except sqlite3.Error:
+        raise RecoveryError("history_startup_database_unreadable") from None
+    after=db.stat()
+    require((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)
+            ==(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+            and not any(Path(str(db)+suffix).exists() or Path(str(db)+suffix).is_symlink()
+                        for suffix in ("-wal","-shm","-journal")),
+            "history_startup_database_changed")
+
+
 def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/mountinfo"):
     root,trust=Path(root),Path(trust)
     started=time.monotonic()
@@ -100,6 +133,7 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
     repo,observed=paths(entries)
     manifest(repo)
     scan(repo,cfg["refs"],remaining())
+    verify_database(root,remaining())
     latest,latest_trust=mounts()
     require(latest_trust==trust_mount,"startup_trust_mount_changed")
     require(paths(latest)==(repo,observed),"startup_binding_changed")

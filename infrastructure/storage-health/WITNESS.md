@@ -899,4 +899,12 @@ an isolated new Git using native add and the existing raw verifier. Review
 digest pins refs/witness, not bytes; only root native marker excluded,
 unknown technical/special paths block. Prior main remains ancestor; both
 originals intact; no native index approval/activation. Real stopped receiver
-fixture with initially uncommitted data, checkpoint and reconnect pending CI.
+fixture with initially uncommitted data, checkpoint and reconnect passed in #46 CI 46439802179 (7/7).
+
+Host LVM and both pod startup checks now share startup_mounts.py, reject
+nested/stacked mounts even with the same device, and compare observed mount
+IDs within each namespace. Stage runner also compares the kernel mnt_id of
+its open directory FD, revalidates before receipt, rejects external state.
+The History publisher/preflight checks stopped SQLite integrity and minimal
+schema without ignoring WAL/SHM/journal. This neither opens a writer nor
+proves production role readiness; actual LVM/bind and Gitea tests pending.

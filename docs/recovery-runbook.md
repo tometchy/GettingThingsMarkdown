@@ -115,11 +115,39 @@ referencje. Nie publikuj surowych danych diagnostycznych klientów.
 Nie stosuj `reset --hard`, `push --force`, `gc --prune=now` ani
 usuwania PVC jako sposobu na usunięcie błędu.
 
-## 6. Gdzie szukać w kodzie
+## 6. Kontrola właściwego wolumenu i czystego History
+
+Na zaufanym hoście, tylko do odczytu:
+
+```bash
+findmnt --mountpoint "$TARGET_MOUNT" -o TARGET,ID,MAJ:MIN,FSROOT,FSTYPE,OPTIONS
+findmnt -R "$TARGET_MOUNT" -o TARGET,ID,MAJ:MIN,FSROOT,FSTYPE,OPTIONS
+```
+
+Porównaj z zaufanym inventory i właściwym PVC/LV UUID, nie z samą nazwą
+katalogu. Dokładny mount ext4/XFS, root filesystemu i brak zagnieżdżonych
+mountów są wymagane. W Sync oczekiwany drugi mount /data/files jest
+jedynym wyjątkiem w podzie. Mount ID porównuje się w tej samej przestrzeni
+nazw; host i pod mogą mieć różne ID. Nie używaj wartości z innego namespace.
+Stage runner sprawdza mnt_id otwartego katalogu w /proc/self/fdinfo.
+`staging_mount_changed`, `unexpected_nested_startup_mount`,
+`startup_binding_changed`, `startup_external_state`: nie wysyłaj receipt,
+nie uruchamiaj usługi; sprawdź binding, mountinfo i nieoczekiwane symlinki.
+Nie odmontowuj automatycznie cudzego urządzenia.
+
+History przed startem sprawdza zatrzymaną bazę SQLite. Błędy
+`history_startup_database_not_clean`, `history_startup_database_unreadable`,
+`history_startup_database_integrity_failed`, `history_startup_database_schema_missing`
+oznaczają blokadę. Zachowaj DB razem z WAL/SHM/journal, nie usuwaj ich dla
+przejścia testu; odtwórz metadane z poprawnego Git w izolowanej kopii.
+Kontrola SQLite nie zastępuje testu uprawnień natywnego Gitea.
+
+## 7. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
 | Skan i kopiowanie Git | server/integrity/git_integrity.py |
+| Wspólna kontrola mountów | server/integrity/startup_mounts.py |
 | Bieżący witness, age, lokalny CAS metadanych | server/integrity/anchored_git.py |
 | Techniczna konfiguracja | server/integrity/tenant_config.py |
 | Natywny checkpoint | server/integrity/sync_checkpoint.py |
@@ -135,7 +163,7 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 7. Granice obecnej implementacji
+## 8. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
 domyślnie nie sprawdza working tree; jawne zachowanie bajtów nie dowodzi ich poprawności ani zgodności natywnego indeksu. Nie wykonuje transferu bez jawnej opcji staging, nie

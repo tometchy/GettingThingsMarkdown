@@ -50,6 +50,14 @@ def check_mount(path, entries, device=None, readonly=False):
     return m
 
 
+def fd_mount_id(fd):
+    """Kernel mount ID of an open directory, not of its possibly replaced path."""
+    values = [line.split()[1] for line in Path("/proc/self/fdinfo/"+str(fd)).read_text().splitlines()
+              if line.startswith("mnt_id:")]
+    require(len(values)==1 and values[0].isdigit(), "mount_fd_identity_unavailable")
+    return int(values[0])
+
+
 def reject_nested(path, entries, *, allowed=()):
     """No hidden bind mount or other filesystem below an expected root."""
     prefix = str(Path(path)).rstrip("/") + "/"

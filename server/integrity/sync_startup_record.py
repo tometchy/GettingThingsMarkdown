@@ -16,7 +16,7 @@ import tempfile
 from recovery_crypto import RecoveryError, read, decode, digest, verify
 from sync_identity import require
 from sync_startup import configuration
-from history_startup import configuration as history_configuration, REPO as HISTORY_REPO, DB as HISTORY_DB, local_path
+from history_startup import configuration as history_configuration, REPO as HISTORY_REPO, DB as HISTORY_DB, local_path, verify_database
 from git_integrity import refs, IntegrityError
 from local_lvm_fence import Lvm, configuration as lvm_configuration
 from lvm_mount_binding import bound_mounts, verify_mount
@@ -94,6 +94,7 @@ def build_history(kube, witness, public, cfg, node, root, machine, lvm,
         require(digest(manifest)==anchor["refsDigest"],"startup_refs_not_current_anchor")
         return path,observation,manifest
     first=sample()
+    verify_database(first[0])
     require(first==sample(),"startup_binding_changed")
     require(current(witness,public,cfg)==(epoch,envelope,anchor),"startup_anchor_or_epoch_changed")
     _,observation,manifest=first
