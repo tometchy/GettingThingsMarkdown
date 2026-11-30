@@ -724,8 +724,9 @@ for the existing replica_evidence.py attest command on both old stores.
 It cannot be submitted as an ordinary anchor. Scan the isolated
 candidate with provider_migration.py using the frozen plan. All three
 proofs must be fresh and match the exact existing committed anchor.
-Any unanchored advance or disagreement blocks; no final post-stop
-anchor or dirty working-tree reconciliation exists yet.
+Any unanchored advance or disagreement blocks this handoff. Use the
+separate final frozen anchor protocol below for identical replicated
+advances; dirty working-tree reconciliation remains unimplemented.
 
 Prepare a separate new witness config with ONLY the migrating role
 changed to the exact planned cloud, endpoint and public key. Keep the
@@ -751,3 +752,23 @@ reinitialize or overwrite the watermark. No activation, rollback,
 config deployment, final anchor, host mount attestation, role restore,
 new writer enrollment, routing or retirement implemented. A dry-run
 or committed record does not authorize these operations.
+
+## Final frozen anchor (development only)
+
+After both current writers are independently stopped and their signed
+stop proofs are accepted, use the existing witness CLI with OLD config:
+
+1. frozen-anchor-challenge (signed stateless anchor challenge; one hour).
+2. Use existing replica_evidence.py attest on both isolated old repos.
+3. finalize-frozen-anchor CHALLENGE SYNC_EVIDENCE HISTORY_EVIDENCE
+   (dry run); --apply-development commits matching append-only refs.
+4. Obtain a new frozen migration plan and new candidate evidence for the
+   resulting generation. Previous challenges/plans cannot be replayed.
+
+The exact generation, refs, freeze, trust, epoch and retention digests
+must still match current state. Both independent signatures must match
+all refs, with protected refs intact; normal retention rules apply.
+Neither writer is re-enrolled or unfrozen. The ordinary anchor API
+cannot consume the final challenge, which is not placed in s.challenge.
+No writes to repositories, no reconciliation of lagging Git or dirty
+Sync state, no actual host stop proof collection, no production cutover.

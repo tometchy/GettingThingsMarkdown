@@ -14,6 +14,7 @@ import replica_evidence as e
 import git_integrity as g
 import provider_migration as migration
 import provider_handoff as handoff
+import frozen_anchor as final_anchor
 from witness_watermark import WatermarkedStore
 import writer_fence as fence
 from retention_protection import extend_incident
@@ -290,6 +291,103 @@ class Tests(unittest.TestCase):
             new.status(TENANT)
         backend.raw,backend.rev=latest,backend.rev+1
         self.assertIsNotNone(new.status(TENANT)["providerHandoff"])
+
+    def final_anchor_scans(self,challenge):
+        return (self.attest(challenge,"sync"),
+                e.attest(self.root/"old-history.git",challenge,self.public["witness"],
+                         self.keys["history"],TENANT,"history","history-cloud",lambda:self.now,60))
+
+    def test_frozen_final_anchor_preserves_last_commits_and_invalidates_old_plan(self):
+        args,key,target=self.frozen_handoff_fixture()
+        before=self.w.status(TENANT)
+        # Disposable fixture: materialize a legitimate commit not yet
+        # included in the witness anchor, as if completed before stop.
+        (self.repo/"file").write_bytes(b"last encrypted commit")
+        self.git("add","file")
+        self.git("commit","-qm","last commit before stop")
+        self.git("push",str(self.root/"old-history.git"),"HEAD:refs/heads/main")
+        ch=final_anchor.challenge(self.w,TENANT)
+        a,b=self.final_anchor_scans(ch)
+        with self.assertRaises(crypto.RecoveryError):
+            self.w.anchor(TENANT,a,b)
+        result=final_anchor.finalize(self.w,TENANT,ch,a,b)
+        self.assertTrue(result["refsChanged"])
+        self.assertEqual(self.w.status(TENANT),before)
+        result=final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
+        after=self.w.status(TENANT)
+        self.assertEqual(result["generation"],2)
+        self.assertEqual(after["generation"],2)
+        self.assertEqual(after["refs"],g.refs(self.repo/".git"))
+        self.assertEqual(after["anchor"]["payload"]["previousDigest"],before["anchorDigest"])
+        for field in ("writerFence","trustDigest","retentionIncidentUntilUnix","repair","challenge"):
+            self.assertEqual(after[field],before[field])
+        self.assertFalse(result["activationAllowed"])
+        with self.assertRaisesRegex(crypto.RecoveryError,"challenge_stale"):
+            final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
+        with self.assertRaisesRegex(crypto.RecoveryError,"plan_stale"):
+            handoff.commit(self.w,TENANT,*args,apply=True)
+        # Reuse actual Git staging and trust handoff on the new generation.
+        plan=migration.plan(self.w,TENANT,"history",target,2,frozen=True)
+        sc=handoff.scan_challenge(self.w,TENANT,plan)
+        sa,sb=self.final_anchor_scans(sc)
+        repo=self.root/"candidate-final.git"
+        g.stage_rebuild(str(self.repo/".git"),repo,after["refs"],60)
+        proof=migration.candidate(repo,plan,self.public["witness"],key,tenant=TENANT,
+                                  role="history",target=target,clock=lambda:self.now,timeout=60)
+        result=handoff.commit(self.w,TENANT,plan,sa,sb,proof,args[-1],apply=True)
+        self.assertFalse(result["activationAllowed"])
+        new=w.Witness(self.state,args[-1],self.keys["witness"],lambda:self.now)
+        self.assertEqual(new.status(TENANT)["generation"],2)
+        self.assertEqual(new.status(TENANT)["writerFence"]["phase"],"frozen")
+
+    def test_frozen_final_anchor_rejects_disagreement_retention_change_and_expiry(self):
+        self.frozen_handoff_fixture()
+        before=self.w.status(TENANT)
+        ch=final_anchor.challenge(self.w,TENANT)
+        a,b=self.final_anchor_scans(ch)
+        # Genuine signed evidence from a divergent replica is insufficient.
+        (self.repo/"file").write_bytes(b"lagging replica")
+        self.git("add","file")
+        self.git("commit","-qm","not replicated")
+        a=self.attest(ch,"sync")
+        with self.assertRaisesRegex(crypto.RecoveryError,"replicas_disagree"):
+            final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
+        self.assertEqual(self.w.status(TENANT),before)
+        extend_incident(self.w,TENANT,self.now+172800)
+        with self.assertRaisesRegex(crypto.RecoveryError,"challenge_stale"):
+            final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
+        ch=final_anchor.challenge(self.w,TENANT)
+        a,b=self.final_anchor_scans(ch)
+        self.now+=final_anchor.TTL
+        with self.assertRaisesRegex(crypto.RecoveryError,"challenge_stale"):
+            final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
+
+    def test_frozen_final_anchor_requires_stop_proofs(self):
+        self.prepare_migration()
+        with self.assertRaisesRegex(crypto.RecoveryError,"frozen_anchor"):
+            final_anchor.challenge(self.w,TENANT)
+        fence.freeze(self.w,TENANT,"migration-test")
+        with self.assertRaisesRegex(crypto.RecoveryError,"frozen_anchor"):
+            final_anchor.challenge(self.w,TENANT)
+
+    def test_frozen_final_anchor_rejects_deleted_protected_ref(self):
+        self.frozen_handoff_fixture()
+        before=self.w.status(TENANT)
+        ch=final_anchor.challenge(self.w,TENANT)
+        a,b=self.final_anchor_scans(ch)
+        self.git("update-ref","-d","refs/gtmd/protected/hold")
+        with self.assertRaisesRegex(crypto.RecoveryError,"previous_ref_missing"):
+            self.attest(ch,"sync")
+        # Witness independently rejects even two signed manifests that
+        # omit a protected ref, regardless of the agent's claim.
+        proofs=[]
+        for role,proof in (("sync",a),("history",b)):
+            payload={**proof["payload"],"refs":dict(proof["payload"]["refs"])}
+            del payload["refs"]["refs/gtmd/protected/hold"]
+            proofs.append(crypto.sign(payload,self.keys[role]))
+        with self.assertRaisesRegex(crypto.RecoveryError,"protected_ref_changed"):
+            final_anchor.finalize(self.w,TENANT,ch,*proofs,apply=True)
+        self.assertEqual(self.w.status(TENANT),before)
 
     def test_monotonic_anchor_restart_and_replay(self):
         ch=self.w.challenge(TENANT,"anchor")
