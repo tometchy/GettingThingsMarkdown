@@ -801,3 +801,17 @@ from authenticated tenant configuration and positive fenced image launch
 remain release gates. A missing DB blocks; do not copy unverified DB,
 initialize an empty repo or bypass this check to recover. No production
 admission, enrollment, migration or cutover is authorized.
+
+## Encrypted native checkpoint storage primitive (development)
+
+The offline sync_checkpoint.py primitive stages a bounded opaque archive in
+an age-encrypted blob on gtm-tenant, not a new ref or service. Requires current
+frozen witness, full ref scan, exact main, previous anchor digest, next
+generation, tenant parent and engine version. Local CAS preserves other tree
+entries; no automatic replication or witness mutation. Load checks actual
+current witness status and exact refs twice; unanchored or old generation
+fails closed. A failed operation after CAS leaves a candidate for explicit
+reconciliation, never reset. Tests use actual Git/age and synthetic bytes with
+a simulated witness. No proof of native capture, independent fencing, restart,
+crash recovery or production capacity. A later anchor without a fresh
+checkpoint blocks; no automatic cutover is permitted.

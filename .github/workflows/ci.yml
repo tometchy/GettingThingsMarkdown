@@ -124,6 +124,8 @@ jobs:
           fi
           test -z "$(ls -A "$root")"
           rmdir "$root"
+      - name: Verify encrypted generation-bound checkpoint storage with real Git and age
+        run: docker run --rm --network none -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-storage.py
       - name: Verify strict History entrypoint cannot bootstrap missing state
         run: |
           root=$(mktemp -d)
