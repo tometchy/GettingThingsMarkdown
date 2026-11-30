@@ -125,7 +125,10 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             index = Path(d) / "index"
             cfg.git(self.repo, "read-tree", old, index=index)
-            cfg.git(self.repo, "update-index", "--force-remove", cfg.BLOB, index=index)
+            # Bare Git needs the index-info form; --force-remove uses a worktree.
+            zero = "0" * len(old)
+            cfg.git(self.repo, "update-index", "--index-info",
+                    data=("0 " + zero + "\t" + cfg.BLOB + "\n").encode(), index=index)
             tree = cfg.git(self.repo, "write-tree", index=index).decode().strip()
             new = cfg.git(self.repo, "commit-tree", tree, "-p", old,
                           "-m", "deleted config").decode().strip()

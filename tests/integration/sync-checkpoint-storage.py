@@ -58,7 +58,10 @@ class Tests(unittest.TestCase):
            "generation":generation,"previousDigest":previous,
            "refsDigest":digest(manifest),"committedUnix":123456+generation}
         self.api.state={"generation":generation,"anchor":sign(a,self.key),
-                        "anchorDigest":digest(a),"writerFence":{"phase":"frozen","epoch":1}}
+                        "anchorDigest":digest(a),"refs":manifest,"trustDigest":"f"*64,
+                        "repair":None,"challenge":None,
+                        "writerFence":{"phase":"frozen","epoch":1,
+                                       "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}
 
     def stage(self):
         return cp.stage(self.repo,self.api,self.pub,self.api.tenant,
@@ -94,16 +97,16 @@ class Tests(unittest.TestCase):
 
     def test_crash_before_anchor_blocks_and_does_not_overwrite_candidate(self):
         out=self.stage()
-        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+        with self.assertRaisesRegex(RecoveryError,"recovery_refs_not_current_anchor"):
             self.load()
-        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+        with self.assertRaisesRegex(RecoveryError,"recovery_refs_not_current_anchor"):
             self.stage()
         self.assertEqual(refs(self.repo),out["refs"])
 
     def test_rollback_old_refs_and_later_generation_fail(self):
         out=self.publish()
         self.git("update-ref",cp.TENANT,self.initial)
-        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+        with self.assertRaisesRegex(RecoveryError,"recovery_refs_not_current_anchor"):
             self.load()
         self.git("update-ref",cp.TENANT,out["checkpointCommit"])
         self.anchor(3,self.api.state["anchorDigest"],out["refs"])
@@ -112,13 +115,17 @@ class Tests(unittest.TestCase):
 
     def test_unfrozen_and_divergent_main_rejected(self):
         self.api.state["writerFence"]["phase"]="open"
-        with self.assertRaisesRegex(RecoveryError,"checkpoint_requires_frozen_witness"):
+        with self.assertRaisesRegex(RecoveryError,"migration_requires_frozen_anchor"):
             self.stage()
         self.api.state["writerFence"]["phase"]="frozen"
+        self.api.state["writerFence"]["freeze"]["proofs"].pop("history")
+        with self.assertRaisesRegex(RecoveryError,"migration_requires_both_stop_proofs"):
+            self.stage()
+        self.api.state["writerFence"]["freeze"]["proofs"]["history"]={}
         tree=self.git("mktree",data=b"").decode().strip()
         head=self.git("commit-tree",tree,"-p",self.initial,"-m","new main").decode().strip()
         self.git("update-ref",cp.MAIN,head)
-        with self.assertRaisesRegex(RecoveryError,"checkpoint_refs_not_current_anchor"):
+        with self.assertRaisesRegex(RecoveryError,"recovery_refs_not_current_anchor"):
             self.stage()
 
 if __name__=="__main__":

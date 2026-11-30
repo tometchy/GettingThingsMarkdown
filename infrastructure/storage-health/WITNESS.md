@@ -864,7 +864,9 @@ Gitea reconstruction. No activation or ack.
 Real Git/age with synthetic witness and native Gitea recovery fixture from
 replica B: initial CI 46424653242 passed real Git/age and native reconnect;
 Gitea startup succeeded, combined permissions/metadata check failed after
-push. Bounded non-empty publication wait and precise checks added; extended
-CI pending. Full account schema, independent config version
+push. Bounded non-empty publication wait and precise checks added; CI 46425103007: 6/7, two of three config tests passed; the bare-Git deletion
+fixture failed before Gitea. #43 merged. Use native index-info and a shared
+anchored_git.py for current frozen witness, scan, age and local CAS for both
+metadata types. Both stop proofs now required for checkpoints too. Rerun pending. Full account schema, independent config version
 coordination, dual replication/ack, fencing and production credential
 management are not implemented. No additional permanent storage.

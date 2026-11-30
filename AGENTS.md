@@ -65,6 +65,30 @@ in the same PR; use focused commits within that PR for reviewability.
   If CI is still running or failing, keep working in the same PR and
   report the real state. Do not leave conflict resolution to the owner.
 
+## Maintainability without AI (owner decision, 2026-11-30)
+
+The owner must be able to understand, operate and debug GTMD without an
+AI assistant. Prefer fewer mechanisms and one documented path, not
+clever code, abstractions for hypothetical needs, or parallel recovery
+protocols. Preserve all agreed safety guarantees; simplify the mechanism,
+not the guarantee.
+
+- Before adding a component, state what failure it covers and why an
+  existing native Git, Syncthing, Gitea, Linux or Kubernetes mechanism
+  cannot cover it. Reuse shared primitives instead of copying checks.
+- Prefer small named functions, direct control flow, explicit invariants,
+  bounded waits and standard commands. Avoid extra services, persistent
+  state, generic frameworks, hidden retries and unbounded state machines.
+- Every failure must identify the phase and a stable, safe reason code;
+  provide a read-only diagnosis and operator action. Never log secrets,
+  plaintext, full commands containing credentials or raw sensitive paths.
+- Keep a practical recovery runbook with exact commands and interpretation,
+  including when to stop. Test failure paths and real native components,
+  not just mocks. A successful diagnostic is not authorization to repair.
+- Review existing complexity as part of each coherent PR; remove duplicated
+  logic or obsolete paths when regression tests preserve guarantees.
+  Document deliberate tradeoffs and keep the overview current.
+
 ## Simplicity, cost and safety
 
 Prefer the simplest sufficient design, existing components and native
