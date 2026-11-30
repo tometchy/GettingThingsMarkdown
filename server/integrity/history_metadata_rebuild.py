@@ -42,7 +42,7 @@ def prepare(source,dest,manifest,passwords):
     dest=Path(dest)
     require(dest.is_absolute() and dest.parent.resolve(strict=True)==dest.parent
             and not dest.exists() and not dest.is_symlink()
-            and source!=dest and dest not in source.parents,
+            and source!=dest and dest not in source.parents and source not in dest.parents,
             "history_rebuild_requires_new_isolated_destination")
     require(set(passwords)=={"archive","reader","sync"} and
             len(set(passwords.values()))==3 and all(isinstance(p,str) and len(p)>=16
@@ -150,7 +150,7 @@ LEVEL = Error
     def check_permissions():
         for user,push,admin in (("archive",True,True),("sync",True,False),("reader",False,False)):
             profile=api(user,"user")
-            require(profile["login"]==user and bool(profile["is_admin"])==admin,
+            require(profile["login"]==user and bool(profile.get("is_admin",False))==admin,
                     "history_rebuild_user_mismatch")
             registered=api(user,"repos/archive/history")
             perm=registered["permissions"]
