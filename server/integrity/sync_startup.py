@@ -21,6 +21,7 @@ from startup_mounts import mount_entries, check_mount, trusted_file, reject_nest
 from git_integrity import IntegrityError, git, refs, OID
 from worktree_integrity import verify
 from sync_identity import DEVICE_ID, validate_config, verify_device, require
+from sync_checkpoint_state import description, verify_for_startup
 
 TENANT = re.compile(r"gtm-[a-f0-9]{32}\Z")
 UID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
@@ -33,7 +34,7 @@ MAX_IDENTITY = 4*1024*1024
 
 def configuration(value):
     require(isinstance(value,dict) and set(value)=={
-        "schema","tenant","role","identity","epoch","mounts","refs","anchor","deviceId","folderId","identitySha256"},
+        "schema","tenant","role","identity","epoch","mounts","refs","anchor","deviceId","folderId","identitySha256","checkpoint"},
         "invalid_startup_inventory")
     require(type(value["schema"]) is int and value["schema"]==1 and value["role"]=="sync"
             and isinstance(value["tenant"],str) and TENANT.fullmatch(value["tenant"])
@@ -59,6 +60,7 @@ def configuration(value):
     hashes=value["identitySha256"]
     require(isinstance(hashes,dict) and set(hashes)==FILES and all(
         isinstance(v,str) and HASH.fullmatch(v) for v in hashes.values()), "invalid_startup_hashes")
+    description(value["checkpoint"])
     return value
 
 
@@ -132,7 +134,8 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
     # One read-only scan per start, no periodic additional job. Unknown files,
     # uncommitted changes or unexpected technical files block rather than
     # silently deleting/committing them. Full ordinary restart policy is open.
-    result=verify(repo,root/"files",cfg["refs"]["refs/heads/main"],remaining())
+    result=verify(repo,root/"files",cfg["refs"]["refs/heads/main"],remaining(),sync_marker=True)
+    verify_for_startup(root/"syncthing",root/"files",cfg["checkpoint"],remaining())
     check_refs()
     entries=read_mounts()
     require(check_mount(trust,entries,readonly=True)==trust_mount,
@@ -142,7 +145,7 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
     require(configuration(decode(read(trusted_file(startup))))==cfg,"startup_inventory_changed")
     check_identity(root/"syncthing",cfg)
     check_permit()
-    return {"state":"startup_preflight_verified","files":result["files"],
+    return {"state":"startup_preflight_verified","files":result["files"],"checkpointBytesVerified":True,
             "activationAuthorizedByPreflight":False}
 
 

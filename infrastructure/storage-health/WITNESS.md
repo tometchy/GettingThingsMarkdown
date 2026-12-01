@@ -907,4 +907,15 @@ IDs within each namespace. Stage runner also compares the kernel mnt_id of
 its open directory FD, revalidates before receipt, rejects external state.
 The History publisher/preflight checks stopped SQLite integrity and minimal
 schema without ignoring WAL/SHM/journal. This neither opens a writer nor
-proves production role readiness; actual LVM/bind and Gitea tests pending.
+proves production role readiness; actual LVM/bind and Gitea tests passed in #47 CI 46456852341 (7/7).
+
+The existing Sync startup publisher reads the exact current OPEN signed
+anchor and enrollment, scans Git, decrypts generation-bound checkpoint on
+the trusted host with shared read_at_anchor, compares its bounded archive
+manifest against stopped native home, marker, live metadata and raw bytes.
+Rechecks witness and binding; pod sees only compact digests and engine
+version in existing startup.json, no age key. Required preflight compares
+actual binary version, same exact state, raw Git (root marker separately
+verified), mounts and permit. Old record or later-generation stale
+checkpoint fails closed. No extraction/capture, semantic index approval,
+production activation or enrollment; native regression CI pending.

@@ -138,3 +138,10 @@ mount/capacity admission remain separate release checks.
 Shared mount validation and one-shot stopped SQLite integrity checks use the
 existing host/pod/startup jobs, no resident workload, additional storage or
 changed pricing. Account for scan duration in recovery RTO measurement.
+
+Native checkpoint startup validation reuses existing host publisher and pod
+preflight. No extra permanent storage or age key in tenant workload. The
+current bounded development parser uses up to 128 MiB expanded archive
+plus member buffers and performs an extra raw-byte traversal; measure peak
+RAM, large index limits, metadata size and scan duration in recovery RTO
+before production. No change to plan pricing.

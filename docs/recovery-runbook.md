@@ -142,7 +142,37 @@ oznaczają blokadę. Zachowaj DB razem z WAL/SHM/journal, nie usuwaj ich dla
 przejścia testu; odtwórz metadane z poprawnego Git w izolowanej kopii.
 Kontrola SQLite nie zastępuje testu uprawnień natywnego Gitea.
 
-## 7. Gdzie szukać w kodzie
+## 7. Checkpoint natywnego indeksu przed startem Sync
+
+Dotychczasowe polecenie hosta `sync_startup_record.py` w trybie Sync
+wymaga dodatkowo `--checkpoint-age-key "$AGE_KEY"` oraz
+`--checkpoint-engine-version "$ENGINE_VERSION"`. Wartość wersji to
+dokładnie drugi token `syncthing --version` z docelowego obrazu.
+Uruchom najpierw bez `--apply-development-publish` (tylko odczyt).
+Klucz age ma być jednorazowo dostępny na zaufanym hoście jako plik 0600,
+nigdy montowany do poda. Nie drukuj archiwum ani prywatnego klucza.
+
+Host sprawdza aktualny anchor/enrollment i stan odzyskanych katalogów;
+do istniejącego startup.json trafiają trzy skróty i wersja. Pod ponownie
+porównuje cały native home, .stfolder, pliki/katalogi i ich mtime oraz
+surowe bajty z tym rekordem i Git. Brak checkpointu lub jego
+niezgodność oznacza blokadę, nie polecenie resetowania indeksu.
+
+| Kod | Co sprawdzić |
+| --- | --- |
+| checkpoint_native_index_missing | Czy oryginalny zatrzymany indeks zawiera DB główne i folderu; sama tożsamość nie wystarcza. |
+| checkpoint_binding_mismatch | Czy checkpoint należy do dokładnej bieżącej generacji, main, rodzica tenant i wersji silnika. |
+| checkpoint_home_mismatch | Czy odtworzono wszystkie natywne pliki, nie tylko cert/key/config. |
+| checkpoint_marker_mismatch | Czy marker jest oryginalny i kompletny. |
+| checkpoint_files_metadata_mismatch | Czy odtworzono wszystkie bajty, katalogi, tryby i mtime. |
+| checkpoint_engine_version_mismatch | Czy obraz uruchamia tę samą wersję Syncthing. |
+| checkpoint_unsafe_archive_member / checkpoint_archive_expansion_limit | Zachowaj źródło; nie wypakowuj niezweryfikowanego archiwum. |
+
+Nie uruchamiaj nowego indeksu na pustym home i nie usuwaj markerów ani
+tombstone. Kontrola bajtów nie dowodzi poprawności semantycznej DB ani
+bezpiecznego zatrzymania źródła. Nie jest autoryzacją cutover.
+
+## 8. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
@@ -151,6 +181,7 @@ Kontrola SQLite nie zastępuje testu uprawnień natywnego Gitea.
 | Bieżący witness, age, lokalny CAS metadanych | server/integrity/anchored_git.py |
 | Techniczna konfiguracja | server/integrity/tenant_config.py |
 | Natywny checkpoint | server/integrity/sync_checkpoint.py |
+| Walidacja odtworzonego checkpointu przed startem | server/integrity/sync_checkpoint_state.py |
 | Odtwarzanie Gitea | server/integrity/history_metadata_rebuild.py |
 | Końcowe zatwierdzenie już zreplikowanego stanu | server/integrity/frozen_anchor.py |
 | Stan implementacji/testów | docs/mvp-acceptance.md |
@@ -163,7 +194,7 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 8. Granice obecnej implementacji
+## 9. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
 domyślnie nie sprawdza working tree; jawne zachowanie bajtów nie dowodzi ich poprawności ani zgodności natywnego indeksu. Nie wykonuje transferu bez jawnej opcji staging, nie

@@ -61,6 +61,19 @@ def load(repo, api, public, tenant, version, age_key):
     repo = Path(repo).resolve(strict=True)
     anchor, snap = current(api,public,tenant)
     manifest = anchored_manifest(repo,snap)
+    payload = read_at_anchor(repo, anchor, manifest, tenant, version, age_key)
+    require(refs(repo)==manifest and current(api,public,tenant)==(anchor,snap),
+            "checkpoint_state_changed")
+    return payload
+
+
+def read_at_anchor(repo, anchor, manifest, tenant, version, age_key):
+    """Internal read primitive. Caller authenticates *current* witness first
+    and rechecks it afterwards (frozen load or enrolled host publisher).
+    Not a standalone authority; never accept an operator-supplied old anchor.
+    """
+    require(anchor.get("tenant")==tenant and anchor.get("refsDigest")==digest(manifest)
+            and refs(repo)==manifest, "checkpoint_anchor_manifest_mismatch")
     obj = manifest[TENANT]+":"+BLOB
     require(git(repo,"cat-file","-t",obj).strip()==b"blob","checkpoint_not_blob")
     size = int(git(repo,"cat-file","-s",obj))
@@ -81,6 +94,5 @@ def load(repo, api, public, tenant, version, age_key):
                 "payloadSha256":hashlib.sha256(payload).hexdigest()}
     require(header==expected and header_raw==canonical(expected),
             "checkpoint_binding_mismatch")
-    require(refs(repo)==manifest and current(api,public,tenant)==(anchor,snap),
-            "checkpoint_state_changed")
+    require(refs(repo)==manifest, "checkpoint_state_changed")
     return payload
