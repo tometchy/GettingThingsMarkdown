@@ -69,14 +69,16 @@ docker run -d --name "$history" --network "$network" --network-alias history \
   -e GITEA__lfs__MINIO_BASE_PATH=tenants/gtm-ci/lfs/ \
   gtm/history:ci >/dev/null
 
+# With pipefail, grep -q can close the pipe early and make docker logs
+# fail with SIGPIPE even when the marker exists. Consume the full stream.
 for i in $(seq 1 90); do
-  if docker logs "$history" 2>&1 | grep -q "Gitea archive initialized"; then break; fi
+  if docker logs "$history" 2>&1 | grep "Gitea archive initialized" >/dev/null; then break; fi
   if [ "$(docker inspect -f '{{.State.Running}}' "$history")" != true ]; then
     docker logs "$history" --tail=100 >&2; exit 1
   fi
   sleep 2
 done
-docker logs "$history" 2>&1 | grep -q "Gitea archive initialized" || {
+docker logs "$history" 2>&1 | grep "Gitea archive initialized" >/dev/null || {
   docker logs "$history" --tail=100 >&2; exit 1
 }
 
@@ -93,7 +95,7 @@ docker run -d --name "$sync" --network "$network" \
   -e GTM_GIT_LFS_ENABLED=true \
   gtm/sync:ci >/dev/null
 for i in $(seq 1 40); do
-  if docker logs "$sync" 2>&1 | grep -q 'GUI and API listening'; then break; fi
+  if docker logs "$sync" 2>&1 | grep 'GUI and API listening' >/dev/null; then break; fi
   sleep 1
 done
 dd if=/dev/urandom of="$root/sync/files/opaque.bin" bs=1024 count=1024 status=none
@@ -114,7 +116,7 @@ if [ "$ok" != 1 ]; then
 fi
 docker exec "$history" git \
   --git-dir=/var/lib/gitea/git/repositories/archive/history.git \
-  show main:opaque.bin | grep -q 'version https://git-lfs.github.com/spec/v1'
+  show main:opaque.bin | grep 'version https://git-lfs.github.com/spec/v1' >/dev/null
 
 # Verify S3 actually contains opaque Git LFS objects under the tenant prefix.
 docker run --rm --network "$network" --entrypoint python "$moto_image" \

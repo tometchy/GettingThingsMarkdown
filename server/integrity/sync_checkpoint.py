@@ -17,7 +17,7 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 
-from git_integrity import IntegrityError, refs
+from git_integrity import IntegrityError, refs, scan, git as transfer_git
 from recovery_crypto import RecoveryError, canonical, decode, digest, read
 from sync_checkpoint_state import capture_archive, verify_state, engine_version
 from worktree_integrity import verify as verify_worktree
@@ -146,6 +146,68 @@ def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,tim
             "checkpoint_source_or_witness_changed")
     return {**result,"state":"checkpoint_candidate_staged","checkpoint":expected,
             "acknowledged":False,"sourceDeletionAllowed":False}
+
+
+def replicate_candidate(source,target,api,public,tenant,expected_digest,version,age_key,timeout=86400):
+    """Replicate exactly one reviewed checkpoint commit into a stopped bare copy.
+
+    Both paths must already be isolated by the trusted operator. This helper
+    does not establish physical independence, mount ownership or a fence.
+    Fetch objects without refs, then use one native all-ref CAS. Never
+    overwrite a divergent target, remove a ref, or push to a live writer.
+    """
+    source,target=Path(source),Path(target)
+    require(all(p.is_absolute() and p.resolve(strict=True)==p and p.is_dir()
+                for p in (source,target))
+            and not source.samefile(target) and source not in target.parents
+            and target not in source.parents,"checkpoint_replica_path_invalid")
+    require(all(git(p,"rev-parse","--is-bare-repository").strip()==b"true"
+                for p in (source,target)),"checkpoint_replica_must_be_bare")
+    anchor,snap=current(api,public,tenant)
+    base=snap["refs"]
+    candidate=refs(source)
+    require(digest(candidate)==expected_digest,"checkpoint_candidate_review_changed")
+    require(set(candidate)==set(base) and candidate[TENANT]!=base[TENANT]
+            and all(candidate[k]==base[k] for k in base if k!=TENANT),
+            "checkpoint_candidate_refs_invalid")
+    head=candidate[TENANT]
+    require(git(source,"rev-list","--parents","-n","1",head).decode().split()
+            ==[head,base[TENANT]],"checkpoint_candidate_parent_invalid")
+    require(git(source,"diff-tree","--no-commit-id","--name-only","-r","-z",
+                base[TENANT],head)==BLOB.encode()+b"\0","checkpoint_candidate_tree_invalid")
+    scan(source,candidate,timeout)
+    prospective={"tenant":tenant,"generation":anchor["generation"]+1,
+                 "previousDigest":digest(anchor),"refsDigest":digest(candidate)}
+    # Decrypt/validate the exact prospective binding, not merely an age header.
+    payload=read_at_anchor(source,prospective,candidate,tenant,version,age_key)
+    from sync_checkpoint_state import describe_archive
+    expected=describe_archive(payload,version)
+    before=refs(target)
+    require(before in (base,candidate),"checkpoint_replica_diverged")
+    scan(target,before,timeout)
+    def check():
+        require(current(api,public,tenant)==(anchor,snap) and refs(source)==candidate,
+                "checkpoint_replication_state_changed")
+    check()
+    if before==base:
+        # Exact object transfer only; no refspec destination or FETCH_HEAD.
+        transfer_git(target,"-c","fetch.fsckObjects=true","fetch","--no-tags",
+                     "--no-write-fetch-head","--",str(source),head,timeout=timeout)
+        require(refs(target)==base,"checkpoint_replica_changed")
+        require(git(target,"rev-parse",head+"^{commit}").decode().strip()==head,
+                "checkpoint_replica_object_missing")
+        check()
+        txn=["start"]+["verify "+name+" "+oid for name,oid in sorted(base.items()) if name!=TENANT]
+        txn+=["update "+TENANT+" "+head+" "+base[TENANT],"prepare","commit"]
+        git(target,"update-ref","--stdin",data=("\n".join(txn)+"\n").encode())
+    scan(target,candidate,timeout)
+    require(read_at_anchor(target,prospective,candidate,tenant,version,age_key)==payload,
+            "checkpoint_replica_payload_mismatch")
+    check()
+    require(refs(target)==candidate,"checkpoint_replica_changed")
+    return {"state":"checkpoint_candidate_replicated","generation":prospective["generation"],
+            "refsDigest":digest(candidate),"checkpoint":expected,"acknowledged":False,
+            "activationAllowed":False,"sourceDeletionAllowed":False}
 
 
 def host_capture(args):
