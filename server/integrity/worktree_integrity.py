@@ -40,7 +40,7 @@ def signature(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def hash_file(path, algorithm, deadline):
+def hash_file(path, algorithm, deadline, *, raw=False):
     # Do not follow symlinks or block indefinitely on special files.
     initial = os.lstat(path)
     if not stat.S_ISREG(initial.st_mode):
@@ -50,7 +50,8 @@ def hash_file(path, algorithm, deadline):
         if signature(os.fstat(fd)) != signature(initial):
             raise IntegrityError("worktree_changed")
         h = hashlib.new(algorithm, usedforsecurity=True)
-        h.update(b"blob " + str(initial.st_size).encode() + b"\0")
+        if not raw:
+            h.update(b"blob " + str(initial.st_size).encode() + b"\0")
         size = 0
         with os.fdopen(fd, "rb", closefd=False) as file:
             while True:
