@@ -11,6 +11,8 @@ import uuid
 import importlib.util
 import os
 from pathlib import Path
+import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -23,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/"server/integrity"))
 import sync_state as s
 import sync_startup as startup
+import sync_checkpoint as cp
+from sync_checkpoint_state import describe_archive, engine_version
 from recovery_crypto import sign, digest
 from git_integrity import refs, stage_rebuild, IntegrityError
 from recovery_crypto import RecoveryError
@@ -198,8 +202,76 @@ class Tests(unittest.TestCase):
         with patch.object(startup,"check_mount"),patch.object(startup,"trusted_file",side_effect=Path):
             def preflight():
                 return startup.preflight(data,trust,tenant,ids,timeout=60,mountinfo=fake_mountinfo)
-            self.assertEqual(preflight()["files"],2)
-            self.assertFalse(preflight()["activationAuthorizedByPreflight"])
+            # Identity-only restores must no longer pass the strict gate.
+            with self.assertRaisesRegex(RecoveryError,"invalid_startup_inventory"):
+                preflight()
+
+            # Exercise the actual encrypted-checkpoint path and signed anchor
+            # in this no-serve test. SQLite DBs here are synthetic fixtures;
+            # sync-checkpoint-reconnect.py separately tests real native state.
+            home=data/"syncthing"
+            files=data/"files"
+            index=home/"index-v2"
+            index.mkdir()
+            for name in ("main.db","folder.0001-fixture.db"):
+                db=sqlite3.connect(index/name)
+                try:
+                    db.execute("CREATE TABLE fixture (id INTEGER PRIMARY KEY)")
+                    db.commit()
+                finally:
+                    db.close()
+            marker=files/".stfolder"
+            marker.mkdir()
+            (marker/"fixture").write_bytes(b"synthetic marker")
+            metadata={}
+            for p in files.rglob("*"):
+                if ".stfolder" in p.relative_to(files).parts:
+                    continue
+                st=p.lstat()
+                metadata[p.relative_to(files).as_posix()]=(
+                    p.is_dir(),stat.S_IMODE(st.st_mode),st.st_atime_ns,st.st_mtime_ns,
+                    None if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest())
+            payload=io.BytesIO()
+            with tarfile.open(fileobj=payload,mode="w:gz") as archive:
+                archive.add(home,arcname="home")
+                archive.add(marker,arcname="marker")
+                raw=json.dumps(metadata).encode()
+                member=tarfile.TarInfo("metadata.json")
+                member.mode=0o600
+                member.size=len(raw)
+                archive.addfile(member,io.BytesIO(raw))
+            second=self.root/"checkpoint-second.key"
+            run("age-keygen","-o",str(second))
+            recipients=[self.recipient,run("age-keygen","-y",str(second)).decode().strip()]
+            class Witness:
+                def call(self,request):
+                    assert request=={"action":"status","tenant":tenant}
+                    return self.state
+            api=Witness()
+            def freeze(anchor,manifest):
+                api.state={"generation":anchor["payload"]["generation"],"anchor":anchor,
+                           "anchorDigest":digest(anchor["payload"]),"refs":manifest,
+                           "trustDigest":"f"*64,"retentionDigest":"d"*64,
+                           "repair":None,"challenge":None,
+                           "writerFence":{"phase":"frozen","epoch":1,
+                                          "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}
+            freeze(cfg["anchor"],self.manifest)
+            version=engine_version()
+            candidate=cp.stage(data/"git",api,pub,tenant,version,recipients,payload.getvalue())
+            previous=api.state["anchorDigest"]
+            self.manifest=candidate["refs"]
+            cfg["refs"]=self.manifest
+            cfg["anchor"]=sign({"schema":1,"kind":"generation","tenant":tenant,"generation":2,
+                                "previousDigest":previous,"refsDigest":digest(self.manifest),
+                                "committedUnix":now},key)
+            freeze(cfg["anchor"],self.manifest)
+            recovered=cp.load(data/"git",api,pub,tenant,version,second)
+            cfg["checkpoint"]=describe_archive(recovered,version)
+            save()
+            result=preflight()
+            self.assertEqual(result["files"],2)
+            self.assertTrue(result["checkpointBytesVerified"])
+            self.assertFalse(result["activationAuthorizedByPreflight"])
             old_anchor=cfg["anchor"]
             cfg["anchor"]=sign({**old_anchor["payload"],"refsDigest":"0"*64},key)
             save()
