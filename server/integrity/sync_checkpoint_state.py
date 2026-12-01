@@ -54,7 +54,10 @@ def metadata_rows(raw):
     require(isinstance(rows,dict) and len(rows)<=MAX_ENTRIES,"checkpoint_metadata_limit")
     result = {}
     for name,row in rows.items():
-        require(relative(name) and ".stfolder" not in name.split("/")
+        require(relative(name) and all(
+                    p.lower() not in (".git",".gitmodules",".gitattributes",".gitignore",
+                                      ".stfolder",".stversions",".stignore")
+                    and not p.lower().startswith(".syncthing.") for p in name.split("/"))
                 and isinstance(row,list) and len(row)==5 and type(row[0]) is bool
                 and type(row[1]) is int and 0<=row[1]<=0o777
                 and type(row[2]) is int and type(row[3]) is int
@@ -68,7 +71,7 @@ def metadata_rows(raw):
     return result
 
 
-def describe_archive(payload, version):
+def parse_archive(payload, version):
     require(isinstance(payload,bytes) and 0<len(payload)<=MAX_COMPRESSED,
             "checkpoint_archive_size")
     try:
@@ -117,11 +120,16 @@ def describe_archive(payload, version):
                 and "index-v2/main.db" in databases
                 and any(re.fullmatch(r"index-v2/folder\.[^/]+\.db",name) for name in databases),
                 "checkpoint_native_index_missing")
-        return description({"engineVersion":version,"homeDigest":digest(groups["home"]),
-                            "markerDigest":digest(groups["marker"]),
-                            "filesDigest":digest(metadata)})
+        expected=description({"engineVersion":version,"homeDigest":digest(groups["home"]),
+                              "markerDigest":digest(groups["marker"]),
+                              "filesDigest":digest(metadata)})
+        return raw, metadata, expected
     except (OSError, EOFError, tarfile.TarError) as exc:
         raise RecoveryError("checkpoint_invalid_archive") from None
+
+
+def describe_archive(payload, version):
+    return parse_archive(payload,version)[2]
 
 
 def tree_digest(root, deadline, *, live=False):

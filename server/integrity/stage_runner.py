@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from authorized_rebuild import verify_ticket, execute
 from git_integrity import IntegrityError, atomic_json
 from physical_scrub import scrub
-from recovery_crypto import RecoveryError, read, decode, sign, canonical
+from recovery_crypto import RecoveryError, read, decode, sign, canonical, digest, verify
 from recovery_witness import require, identifier, TENANT
 from witness_client import Client
 from startup_mounts import fd_mount_id, local_tree
@@ -70,8 +70,9 @@ def validate_contents(root, operation):
                     and entry.is_dir() and not entry.is_symlink(), "unexpected_staging_content")
 
 
-def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout):
-    from sync_state import prepare
+def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
+                          witness_public, engine_version):
+    from sync_state import prepare_checkpoint
     require(identity["target_role"] == "sync", "sync_state_requires_sync_role")
     status = api.call({"action":"status","tenant":identity["tenant"]})
     repair = status["repair"]
@@ -94,15 +95,31 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout)
             and (attempt/"receipt.json").is_file() and not (attempt/"receipt.json").is_symlink()
             and decode(read(attempt/"receipt.json")) == receipt, "sync_state_local_receipt_mismatch")
     local_tree(root,attempt,reason="staging_external_state")
-    return prepare(attempt/"repository.git", attempt/"sync-state", ticket["refs"], cfg, age_key, timeout)
+    anchor=verify(status["anchor"],witness_public)
+    require(anchor.get("schema")==1 and anchor.get("kind")=="generation"
+            and anchor.get("tenant")==identity["tenant"]
+            and anchor.get("generation")==identity["generation"]
+            and digest(anchor)==status["anchorDigest"]==repair["anchorDigest"]
+            and anchor.get("refsDigest")==digest(ticket["refs"])
+            and status["refs"]==ticket["refs"]
+            and set(status["writerFence"]["freeze"]["proofs"])=={"sync","history"},
+            "sync_checkpoint_repair_anchor_mismatch")
+    result=prepare_checkpoint(attempt/"repository.git",attempt/"sync-state",
+                              ticket["refs"],cfg,age_key,anchor,engine_version,timeout)
+    require(api.call({"action":"status","tenant":identity["tenant"]})==status,
+            "sync_checkpoint_repair_state_changed")
+    return result
 
 
 def run(api, identity, operation, root, witness_public, target_key, timeout=86400,
-        allow_local_test_source=False, guard=None, sync_config=None, sync_age_key=None):
+        allow_local_test_source=False, guard=None, sync_config=None, sync_age_key=None,
+        sync_engine_version=None):
     require(identifier(operation) and TENANT.fullmatch(identity["tenant"]), "invalid_operation")
     root = Path(root)
-    require((sync_config is None and sync_age_key is None) or (sync_config is not None and sync_age_key is not None
-            and identity["target_role"] == "sync"), "invalid_sync_state_request")
+    require((sync_config is None and sync_age_key is None and sync_engine_version is None)
+            or (sync_config is not None and sync_age_key is not None
+                and sync_engine_version is not None and identity["target_role"]=="sync"),
+            "invalid_sync_state_request")
     require(guard is not None or allow_local_test_source, "verified_staging_binding_required")
     # Hold the mount open throughout the job: ordinary unmount is busy.
     # No writes before the first real binding check. A privileged lazy
@@ -141,7 +158,8 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
         if pair is None:
             if sync_config is not None:
                 check()
-                result = prepare_recorded_sync(api, identity, operation, root, sync_config, sync_age_key, timeout)
+                result = prepare_recorded_sync(api, identity, operation, root, sync_config,
+                                               sync_age_key, timeout, witness_public, sync_engine_version)
                 check()
                 return result
             return {"state":"already_recorded","activationAllowed":False}
@@ -195,7 +213,8 @@ def main():
               "binding-inventory","storage-inventory","repair-class","kube-endpoint","kube-ca","kube-token"):
         p.add_argument("--"+k,required=True)
     p.add_argument("--sync-inventory", help="Optional one-shot offline Sync state after recorded Git receipt")
-    p.add_argument("--sync-age-key", help="One-shot infrastructure identity decryption key")
+    p.add_argument("--sync-age-key", help="One-shot infrastructure checkpoint decryption key")
+    p.add_argument("--sync-engine-version", help="Exact version token of the pinned Syncthing binary")
     p.add_argument("--generation",type=int,required=True)
     p.add_argument("--timeout",type=int,default=86400)
     a=p.parse_args()
@@ -225,7 +244,8 @@ def main():
                                       host,identity,a.operation,lvm,machine)
             except ApiError as exc:
                 raise RecoveryError("staging_kubernetes_http_" + str(exc.code)) from None
-        require(bool(a.sync_inventory) == bool(a.sync_age_key), "sync_inventory_and_key_required")
+        require(bool(a.sync_inventory) == bool(a.sync_age_key) == bool(a.sync_engine_version),
+                "sync_inventory_key_and_version_required")
         sync_config = None
         if a.sync_inventory:
             for path in (a.sync_inventory,a.sync_age_key):
@@ -235,7 +255,7 @@ def main():
             sync_config = decode(read(a.sync_inventory))
         result=run(witness,identity,a.operation,Path(host["mount"]),
                    a.witness_public,a.target_key,a.timeout,guard=guard,
-                   sync_config=sync_config,sync_age_key=a.sync_age_key)
+                   sync_config=sync_config,sync_age_key=a.sync_age_key,sync_engine_version=a.sync_engine_version)
         print(json.dumps(result,separators=(",",":")))
     except (RecoveryError,IntegrityError,OSError,ValueError,KeyError,TypeError,AttributeError,ImportError,subprocess.SubprocessError,tarfile.TarError,ET.ParseError,EOFError) as exc:
         print(json.dumps({"event":"gtmd_stage_runner","state":"failed",

@@ -21,6 +21,10 @@ from recovery_crypto import decode, read
 from recovery_witness import require
 from physical_scrub import scrub
 from sync_identity import DEVICE_ID, validate_config, verify_device
+from sync_checkpoint_state import parse_archive, verify_state, engine_version
+from sync_checkpoint import read_at_anchor
+from recovery_crypto import digest
+from startup_mounts import local_tree
 
 MAX_IDENTITY = 4 * 1024 * 1024
 IDENTITY_FILES = {"config.xml", "cert.pem", "key.pem"}
@@ -103,15 +107,15 @@ def verify_identity(home, bundle, cfg, deadline):
     validate_config(bundle["config.xml"], cfg)
     verify_device(home, cfg, min(30, remaining(deadline)))
 
-def check_tree_capacity(repo, parent, main, deadline, identity_bytes):
+def check_tree_capacity(repo, parent, main, deadline, identity_bytes, extra_entries=0):
     # One streamed tree traversal before checkout: reject unsafe entries
     # and conservatively budget filesystem blocks/inodes. Shared ancestors
     # may be counted repeatedly; fail closed instead of risking ENOSPC.
     fs = os.statvfs(parent)
     block = fs.f_frsize
     require(block > 0, "invalid_staging_filesystem")
-    blocks = (identity_bytes+block-1)//block + 32
-    inodes = 16
+    blocks = (identity_bytes+block-1)//block + 32 + extra_entries
+    inodes = 16 + extra_entries
     with tempfile.TemporaryFile() as listing:
         git(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", main, output=listing,
             timeout=remaining(deadline))
@@ -194,11 +198,150 @@ def prepare(repo, dest, manifest, raw_cfg, age_key, timeout=86400):
     verify_identity(dest/"syncthing",bundle,cfg,deadline)
     require((dest/"files").is_dir() and not (dest/"files").is_symlink(), "invalid_sync_files_directory")
     checked = verify(repo,dest/"files",main,remaining(deadline))
-    # No Syncthing index is fabricated, no technical files injected. The
-    # later fenced start must safely rebuild the index before opening peers.
+    # Identity-only diagnostic. Never fabricate an index or enable peers.
+    # Strict startup requires the separate current native checkpoint.
     require(refs(repo,min(60,remaining(deadline))) == manifest, "sync_manifest_changed")
     if not marker.exists():
         atomic_json(marker,identity)
     return {"state":"sync_state_prepared","files":checked["files"],
             "verifiedBytes":checked["verifiedBytes"],"deviceIdVerified":True,
             "activationAllowed":False}
+
+
+def fsync_directory(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
+    """Populate only new paths; the bounded archive was validated in full.
+
+    Native Git supplies user ciphertext; the archive supplies only native
+    home, marker and metadata. No extractall, chown, special modes or links.
+    Failed writes stay in isolation, never automatically removed or reused.
+    """
+    raw, metadata, expected=parsed
+    home,files=Path(home),Path(files)
+    require(home.is_absolute() and files.is_absolute() and home!=files
+            and home.parent==files.parent and home.parent.resolve(strict=True)==home.parent
+            and not home.exists() and not home.is_symlink()
+            and not files.exists() and not files.is_symlink(),
+            "checkpoint_restore_requires_new_paths")
+    check_tree_capacity(repo,home.parent,main,deadline,len(raw),
+                        len(metadata)+len(raw)//512)
+    restore_files(repo,files,main,deadline)
+    home.mkdir(mode=0o700)
+    marker=files/".stfolder"
+    marker.mkdir(mode=0o700)
+    destinations={"home":home,"marker":marker}
+    modes=[]
+    # Validation and extraction operate on exactly the same immutable bytes.
+    # Parent directories are created privately before any modes are applied.
+    with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as archive:
+        members=[m for m in archive if "/" in m.name]
+        for member in sorted(members,key=lambda m:m.name.count("/")):
+            remaining(deadline)
+            group,_,name=member.name.partition("/")
+            path=destinations[group]/name
+            if member.isdir():
+                path.mkdir(mode=0o700)
+            else:
+                fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"wb") as stream:
+                    source=archive.extractfile(member)
+                    while True:
+                        remaining(deadline)
+                        chunk=source.read(1024*1024)
+                        if not chunk:
+                            break
+                        stream.write(chunk)
+                    stream.flush()
+                    os.fchmod(stream.fileno(),member.mode)
+                    os.fsync(stream.fileno())
+            if member.isdir():
+                modes.append((path,member.mode))
+    for name,row in sorted(metadata.items(),key=lambda item:item[0].count("/")):
+        remaining(deadline)
+        path=files/name
+        if row[0]:
+            path.mkdir(mode=0o700,exist_ok=True)
+            require(path.is_dir() and not path.is_symlink(),"checkpoint_restore_directory_mismatch")
+        else:
+            require(path.is_file() and not path.is_symlink(),"checkpoint_restore_file_missing")
+    # Validate raw Git before trusting metadata to change modes.
+    checked=verify(repo,files,main,remaining(deadline),sync_marker=True)
+    for name,(directory,mode,mtime,sha) in sorted(
+            metadata.items(),key=lambda item:item[0].count("/"),reverse=True):
+        remaining(deadline)
+        path=files/name
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|
+                   (os.O_DIRECTORY if directory else 0))
+        try:
+            os.fchmod(fd,mode)
+            os.utime(fd,ns=(mtime,mtime))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    for path,mode in reversed(modes):
+        fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd,mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    for path in (home,marker,files,home.parent):
+        fsync_directory(path)
+    verify_state(home,files,expected,remaining(deadline))
+    return checked
+
+
+def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout=86400):
+    """Restore a checkpoint from the authenticated repair generation.
+
+    Caller must authenticate and recheck current witness and physical
+    staging binding. This never grants activation or starts Syncthing.
+    """
+    cfg=config(raw_cfg)
+    repo,dest=Path(repo).resolve(strict=True),Path(dest)
+    deadline=time.monotonic()+timeout
+    require(dest.is_absolute() and not dest.is_symlink()
+            and dest.parent.resolve(strict=True)==dest.parent
+            and repo.parent==dest.parent and repo.name=="repository.git"
+            and dest.name=="sync-state","invalid_sync_staging_path")
+    require(refs(repo)==manifest,"sync_manifest_mismatch")
+    scrub(repo,remaining(deadline),manifest)
+    require(engine_version()==version,"checkpoint_engine_version_mismatch")
+    payload=read_at_anchor(repo,anchor,manifest,anchor["tenant"],version,age_key)
+    parsed=parse_archive(payload,version)
+    expected=parsed[2]
+    main=manifest["refs/heads/main"]
+    ready=dest/"ready.json"
+    record={"schema":2,"kind":"offline_sync_checkpoint","anchorDigest":digest(anchor),
+            "main":main,"checkpoint":expected,"deviceId":cfg["deviceId"],
+            "folderId":cfg["folderId"],"activationAllowed":False}
+    if dest.exists():
+        require(dest.is_dir() and ready.is_file() and not ready.is_symlink()
+                and decode(read(ready))==record
+                and {p.name for p in dest.iterdir()}=={"files","syncthing","ready.json"},
+                "incomplete_or_conflicting_sync_state")
+        local_tree(dest.parent,dest,reason="checkpoint_unsafe_local_state")
+    else:
+        dest.mkdir(mode=0o700)
+        restore_checkpoint_tree(repo,dest/"syncthing",dest/"files",main,parsed,deadline)
+    home=dest/"syncthing"
+    validate_config((home/"config.xml").read_bytes(),cfg)
+    verify_device(home,cfg,min(30,remaining(deadline)))
+    require(not (home/"key.pem").stat().st_mode&0o077,"insecure_checkpoint_identity_key")
+    checked=verify(repo,dest/"files",main,remaining(deadline),sync_marker=True)
+    verify_state(home,dest/"files",expected,remaining(deadline))
+    require(refs(repo)==manifest,"sync_manifest_changed")
+    if not ready.exists():
+        atomic_json(ready,record)
+        fsync_directory(dest)
+        fsync_directory(dest.parent)
+    return {"state":"sync_checkpoint_prepared","files":checked["files"],
+            "verifiedBytes":checked["verifiedBytes"],"deviceIdVerified":True,
+            "checkpointBytesVerified":True,"activationAllowed":False}
