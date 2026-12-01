@@ -94,6 +94,17 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError,"startup_refs_not_current_anchor"):
             self.build()
 
+    def test_changed_mount_id_and_nested_symlink_block(self):
+        def changed(path,state,raw):
+            return {**state,"mountId":next(sequence)}
+        sequence=iter((1,2,3,4))
+        with patch.object(rec,"verify_mount",side_effect=changed):
+            with self.assertRaisesRegex(RecoveryError,"startup_binding_changed"):
+                self.build()
+        (self.repo/"external").symlink_to(self.root)
+        with self.assertRaisesRegex(RecoveryError,"startup_external_state"):
+            self.build()
+
     def test_record_cannot_replace_existing(self):
         if os.geteuid()!=0:
             self.skipTest("root-only publication exercised separately on host")

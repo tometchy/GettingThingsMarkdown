@@ -10,6 +10,7 @@ from git_integrity import git, refs
 from history_metadata_rebuild import prepare, prepare_from_config, REPO
 from recovery_crypto import RecoveryError
 from tenant_config_fixture import Fixture
+from history_startup import verify_database
 
 
 class Tests(unittest.TestCase):
@@ -62,6 +63,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(refs(dest/REPO),manifest)
             self.assertEqual(refs(source),manifest)
             self.assertTrue((dest/"data/gitea.db").is_file())
+            verify_database(dest)
+            self.assertFalse((dest/"data/gitea.db-wal").exists())
+            self.assertFalse((dest/"data/gitea.db-shm").exists())
             self.assertTrue((dest/".gitconfig").is_file())
             self.assertEqual((dest/".gitconfig").stat().st_mode & 0o077,0)
             with self.assertRaisesRegex(RecoveryError,"history_rebuild_requires_new_isolated_destination"):

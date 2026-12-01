@@ -16,10 +16,11 @@ import tempfile
 from recovery_crypto import RecoveryError, read, decode, digest, verify
 from sync_identity import require
 from sync_startup import configuration
-from history_startup import configuration as history_configuration, REPO as HISTORY_REPO, DB as HISTORY_DB, local_path
+from history_startup import configuration as history_configuration, REPO as HISTORY_REPO, DB as HISTORY_DB, local_path, verify_database
 from git_integrity import refs, IntegrityError
 from local_lvm_fence import Lvm, configuration as lvm_configuration
 from lvm_mount_binding import bound_mounts, verify_mount
+from startup_mounts import local_tree
 from kube_client import Kube, ApiError
 from witness_client import Client
 
@@ -53,19 +54,21 @@ def build(kube, witness, public, cfg, expected, node, root, machine, lvm,
         require(set(ids.values())==set(paths) and len(set(ids.values()))==2,
                 "startup_claim_mapping_mismatch")
         raw=Path(mountinfo).read_text()
-        mounts={kind:verify_mount(paths[uid],lvm.inspect(cfg,uid),raw)["device"]
-                for kind,uid in ids.items()}
+        observations={kind:verify_mount(paths[uid],lvm.inspect(cfg,uid),raw)
+                      for kind,uid in ids.items()}
         repo=paths[ids["data"]]/"git"
         require(repo.is_dir() and not repo.is_symlink()
                 and repo.stat().st_dev==paths[ids["data"]].stat().st_dev,
                 "startup_repository_path_mismatch")
+        local_tree(paths[ids["data"]], repo)
         manifest=refs(repo)
         require(digest(manifest)==anchor["refsDigest"],"startup_refs_not_current_anchor")
-        return paths,ids,mounts,manifest
+        return paths,ids,observations,manifest
     first=sample()
     require(first==sample(),"startup_binding_changed")
     require(current(witness,public,cfg)==(epoch,envelope,anchor),"startup_anchor_or_epoch_changed")
-    _,_,mounts,manifest=first
+    _,_,observations,manifest=first
+    mounts={kind: observation["device"] for kind,observation in observations.items()}
     return configuration({"schema":1,"tenant":cfg["tenant"],"role":"sync",
                           "identity":cfg["identity"],"epoch":epoch,"mounts":mounts,
                           "refs":manifest,"anchor":envelope,**expected})
@@ -83,16 +86,19 @@ def build_history(kube, witness, public, cfg, node, root, machine, lvm,
         uid=kube.get(ns)["metadata"]["uid"]
         require(set(paths)=={uid},"startup_claim_mapping_mismatch")
         path=paths[uid]
-        device=verify_mount(path,lvm.inspect(cfg,uid),Path(mountinfo).read_text())["device"]
+        observation=verify_mount(path,lvm.inspect(cfg,uid),Path(mountinfo).read_text())
         repo=local_path(path,HISTORY_REPO,True)
+        local_tree(path,repo,reason="history_startup_external_state")
         local_path(path,HISTORY_DB,False)
         manifest=refs(repo)
         require(digest(manifest)==anchor["refsDigest"],"startup_refs_not_current_anchor")
-        return path,device,manifest
+        return path,observation,manifest
     first=sample()
+    verify_database(first[0])
     require(first==sample(),"startup_binding_changed")
     require(current(witness,public,cfg)==(epoch,envelope,anchor),"startup_anchor_or_epoch_changed")
-    _,device,manifest=first
+    _,observation,manifest=first
+    device=observation["device"]
     return history_configuration({"schema":1,"tenant":cfg["tenant"],"role":"history",
                                   "identity":cfg["identity"],"epoch":epoch,"mounts":{"data":device},
                                   "refs":manifest,"anchor":envelope})

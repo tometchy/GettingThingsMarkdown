@@ -26,6 +26,7 @@ from physical_scrub import scrub
 from recovery_crypto import RecoveryError, read, decode, sign, canonical
 from recovery_witness import require, identifier, TENANT
 from witness_client import Client
+from startup_mounts import fd_mount_id, local_tree
 
 
 def validate_mount(root, expected_dev):
@@ -92,6 +93,7 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout)
             and (attempt/"repository.git").is_dir() and not (attempt/"repository.git").is_symlink()
             and (attempt/"receipt.json").is_file() and not (attempt/"receipt.json").is_symlink()
             and decode(read(attempt/"receipt.json")) == receipt, "sync_state_local_receipt_mismatch")
+    local_tree(root,attempt,reason="staging_external_state")
     return prepare(attempt/"repository.git", attempt/"sync-state", ticket["refs"], cfg, age_key, timeout)
 
 
@@ -107,11 +109,20 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
     # unmount remains outside the trusted-host guarantee.
     root_fd = os.open(root, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
     fd = None
+    binding = None
     def check():
+        nonlocal binding
         if guard is not None:
             observed = guard()
             require(Path(observed["mount"]) == root, "staging_mount_path_mismatch")
             validate_mount(root, observed["device"])
+            # Pin the kernel mount ID, not only a reusable major:minor.
+            require(type(observed.get("mountId")) is int and observed["mountId"] > 0,
+                    "staging_mount_identity_missing")
+            if binding is None:
+                binding = observed
+            require(observed == binding and observed["mountId"] == fd_mount_id(root_fd),
+                    "staging_mount_changed")
         pinned = os.fstat(root_fd)
         current = root.stat(follow_symlinks=False)
         require((pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino),
@@ -150,6 +161,7 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
             require(destination.is_dir() and not destination.is_symlink()
                     and receipt_path.is_file() and not receipt_path.is_symlink(),
                     "incomplete_staging_requires_new_attempt")
+            local_tree(root,destination,reason="staging_external_state")
             receipt=decode(read(receipt_path))
             require(receipt.get("ticketSha256")==digest
                     and receipt.get("operation")==ticket["operation"]
@@ -166,6 +178,7 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
             require(time.time() < ticket["expiresUnix"], "ticket_expired_before_execution")
             receipt=execute(ticket,digest,destination,timeout,physical=True)
         require(receipt.get("state")=="staged_verified","invalid_receipt")
+        local_tree(root,destination,reason="staging_external_state")
         check()
         return api.call({"action":"receipt","tenant":identity["tenant"],
                          "operation":operation,"evidence":sign(receipt,target_key)})

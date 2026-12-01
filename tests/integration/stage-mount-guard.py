@@ -83,7 +83,7 @@ class Tests(unittest.TestCase):
                                 self.identity,"op",self.lvm,machine or self.cfg["machineId"],self.mountinfo)
 
     def test_read_only_reuse_of_allocator_and_mount_check(self):
-        self.assertEqual(self.call(),{"mount":str(self.mount),"device":self.device,"filesystem":"ext4"})
+        self.assertEqual(self.call(),{"mount":str(self.mount),"device":self.device,"filesystem":"ext4","mountId":1})
         self.assertEqual(self.calls,[{"apply":False}])
 
     def test_wrong_host_or_target_never_touches_allocator(self):

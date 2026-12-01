@@ -8,13 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
+import sqlite3
 import time
 
 from recovery_crypto import RecoveryError, decode, read, digest, verify
 from writer_guard import Guard
 from git_integrity import IntegrityError, git, scan, refs, OID
-from startup_mounts import require, check_mount, mount_entries, trusted_file
+from startup_mounts import require, check_mount, mount_entries, trusted_file, reject_nested, local_tree
 
 TENANT = re.compile(r"gtm-[a-f0-9]{32}\Z")
 UID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
@@ -56,6 +56,39 @@ def local_path(root, relative, directory):
     return p
 
 
+def verify_database(root, timeout=60):
+    """Validate a clean stopped Gitea SQLite file, without creating sidecars.
+
+    Native SQLite performs the check. Never ignore a journal/WAL on a dirty
+    database: preserve the state and reconstruct or investigate offline.
+    """
+    db=local_path(root,DB,False)
+    local_tree(root,db.parent,reason="history_startup_external_state")
+    require(not any(Path(str(db)+suffix).exists() or Path(str(db)+suffix).is_symlink()
+                    for suffix in ("-wal","-shm","-journal")),
+            "history_startup_database_not_clean")
+    deadline=time.monotonic()+timeout
+    before=db.stat()
+    try:
+        # immutable read-only is safe only for a stopped DB with no journals.
+        with sqlite3.connect(db.as_uri()+"?mode=ro&immutable=1",uri=True) as conn:
+            conn.set_progress_handler(lambda: int(time.monotonic()>=deadline),1000)
+            require(conn.execute("PRAGMA integrity_check").fetchall()==[("ok",)],
+                    "history_startup_database_integrity_failed")
+            tables={r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('user','repository','collaboration')")}
+            require(tables=={"user","repository","collaboration"},
+                    "history_startup_database_schema_missing")
+    except sqlite3.Error:
+        raise RecoveryError("history_startup_database_unreadable") from None
+    after=db.stat()
+    require((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)
+            ==(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+            and not any(Path(str(db)+suffix).exists() or Path(str(db)+suffix).is_symlink()
+                        for suffix in ("-wal","-shm","-journal")),
+            "history_startup_database_changed")
+
+
 def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/mountinfo"):
     root,trust=Path(root),Path(trust)
     started=time.monotonic()
@@ -65,9 +98,10 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
         return budget
     def mounts():
         entries=mount_entries(Path(mountinfo).read_text())
-        check_mount(trust,entries,readonly=True)
-        return entries
-    entries=mounts()
+        observed=check_mount(trust,entries,readonly=True)
+        reject_nested(trust,entries)
+        return entries,observed
+    entries,trust_mount=mounts()
     cfg=configuration(decode(read(trusted_file(trust/"startup.json"))))
     require(cfg["tenant"]==tenant and cfg["identity"]==identity,"startup_enrollment_mismatch")
     def authorization():
@@ -81,19 +115,12 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
         guard.check(decode(read(trusted_file(trust/"permit.json"))))
         require(guard.epoch==cfg["epoch"],"startup_epoch_mismatch")
     def paths(entries):
-        check_mount(root,entries,cfg["mounts"]["data"])
-        require(not any(m["path"].startswith(str(root)+"/") for m in entries),
-                "unexpected_nested_startup_mount")
+        observed=check_mount(root,entries,cfg["mounts"]["data"])
+        reject_nested(root,entries)
         repo=local_path(root,REPO,True)
         local_path(root,DB,False)
-        # Do not allow Git to follow a separate object store, ref or config.
-        for base,dirs,names in os.walk(repo,followlinks=False):
-            for name in dirs+names:
-                s=(Path(base)/name).lstat()
-                require(s.st_dev==root.stat().st_dev and
-                        (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)),
-                        "history_startup_external_state")
-        return repo
+        local_tree(root,repo,reason="history_startup_external_state")
+        return repo,observed
     def manifest(repo):
         require(git(repo,"rev-parse","--is-bare-repository",capture=True,timeout=min(60,remaining())).strip()=="true",
                 "history_startup_not_bare")
@@ -103,10 +130,13 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
                         timeout=min(60,remaining())).strip(),"history_startup_symbolic_ref")
         require(refs(repo,min(60,remaining()))==cfg["refs"],"startup_refs_mismatch")
     authorization()
-    repo=paths(entries)
+    repo,observed=paths(entries)
     manifest(repo)
     scan(repo,cfg["refs"],remaining())
-    require(paths(mounts())==repo,"startup_binding_changed")
+    verify_database(root,remaining())
+    latest,latest_trust=mounts()
+    require(latest_trust==trust_mount,"startup_trust_mount_changed")
+    require(paths(latest)==(repo,observed),"startup_binding_changed")
     manifest(repo)
     require(configuration(decode(read(trusted_file(trust/"startup.json"))))==cfg,
             "startup_inventory_changed")

@@ -134,3 +134,7 @@ Preserving a stopped uncommitted Sync tree reuses that same temporary Git
 staging allocation; budget new opaque blobs as well as existing history.
 No additional permanent copy; native index checkpoint capacity and actual
 mount/capacity admission remain separate release checks.
+
+Shared mount validation and one-shot stopped SQLite integrity checks use the
+existing host/pod/startup jobs, no resident workload, additional storage or
+changed pricing. Account for scan duration in recovery RTO measurement.

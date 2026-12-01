@@ -127,12 +127,19 @@ class Tests(unittest.TestCase):
             self.run_stage(guard=guard)
         self.assertEqual(list(self.root.iterdir()),[])
 
+    def mount_id(self):
+        fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            return runner.fd_mount_id(fd)
+        finally:
+            os.close(fd)
+
     def test_guard_detects_root_substitution_before_lock(self):
         previous=self.root.with_name("previous")
         def guard():
             self.root.rename(previous)
             self.root.mkdir()
-            return {"mount":str(self.root),"device":"0:0"}
+            return {"mount":str(self.root),"device":"0:0","mountId":self.mount_id()}
         with patch.object(runner,"validate_mount"):
             with self.assertRaisesRegex(c.RecoveryError,"staging_mount_changed"):
                 self.run_stage(guard=guard)
@@ -145,7 +152,7 @@ class Tests(unittest.TestCase):
             calls.append(1)
             if len(calls)==3:
                 raise c.RecoveryError("target_no_longer_healthy")
-            return {"mount":str(self.root),"device":"0:0"}
+            return {"mount":str(self.root),"device":"0:0","mountId":self.mount_id()}
         with patch.object(runner,"validate_mount"):
             try:
                 with self.assertRaisesRegex(c.RecoveryError,"target_no_longer_healthy"):
@@ -158,6 +165,35 @@ class Tests(unittest.TestCase):
             self.assertIsNone(self.api.receipt)
             self.assertTrue((self.root/"repair-1-1"/"receipt.json").is_file())
             self.assertEqual(self.run_stage(guard=guard)["state"],"staged_verified")
+
+    def test_guard_rejects_changed_mount_id_before_fetch(self):
+        actual=self.mount_id()
+        samples=iter((actual,actual+1))
+        def guard():
+            return {"mount":str(self.root),"device":"0:0","mountId":next(samples)}
+        with patch.object(runner,"validate_mount"):
+            with self.assertRaisesRegex(c.RecoveryError,"staging_mount_changed"):
+                self.run_stage(guard=guard)
+        self.assertIsNone(self.api.receipt)
+        self.assertFalse((self.root/"repair-1-1").exists())
+
+    def test_existing_attempt_external_state_blocks_receipt_retry(self):
+        self.api.fail_submit=True
+        try:
+            with self.assertRaisesRegex(c.RecoveryError,"simulated_connection_loss"):
+                self.run_stage()
+        except g.IntegrityError as exc:
+            if str(exc)=="direct_io_unsupported":
+                self.skipTest("filesystem does not support direct I/O")
+            raise
+        outside=self.root.parent/"external"
+        outside.write_bytes(b"keep")
+        (self.root/"repair-1-1"/"repository.git"/"unexpected").symlink_to(outside)
+        self.api.fail_submit=False
+        with self.assertRaisesRegex(c.RecoveryError,"staging_external_state"):
+            self.run_stage()
+        self.assertIsNone(self.api.receipt)
+        self.assertEqual(outside.read_bytes(),b"keep")
 
     def test_unrelated_data_preserved_and_rejected(self):
         marker=self.root/"unrelated"
