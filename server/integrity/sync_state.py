@@ -230,8 +230,10 @@ def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
             and not home.exists() and not home.is_symlink()
             and not files.exists() and not files.is_symlink(),
             "checkpoint_restore_requires_new_paths")
+    with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as archive:
+        members=[m for m in archive if "/" in m.name]
     check_tree_capacity(repo,home.parent,main,deadline,len(raw),
-                        len(metadata)+len(raw)//512)
+                        len(metadata)+len(members))
     restore_files(repo,files,main,deadline)
     home.mkdir(mode=0o700)
     marker=files/".stfolder"
@@ -241,7 +243,6 @@ def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
     # Validation and extraction operate on exactly the same immutable bytes.
     # Parent directories are created privately before any modes are applied.
     with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as archive:
-        members=[m for m in archive if "/" in m.name]
         for member in sorted(members,key=lambda m:m.name.count("/")):
             remaining(deadline)
             group,_,name=member.name.partition("/")

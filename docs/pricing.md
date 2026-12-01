@@ -145,3 +145,5 @@ current bounded development parser uses up to 128 MiB expanded archive
 plus member buffers and performs an extra raw-byte traversal; measure peak
 RAM, large index limits, metadata size and scan duration in recovery RTO
 before production. No change to plan pricing.
+
+Checkpoint restore uses the existing temporary repair allocation and native Git checkout; conservatively budgets expanded native archive plus working-tree bytes and entries. No extra permanent storage or changed prices. Peak RAM, temporary capacity and RTO still need production-size measurements.

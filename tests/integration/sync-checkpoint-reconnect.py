@@ -303,28 +303,6 @@ def seal_fixture_checkpoint(root,server,repo,metadata):
     return rebuilt,second
 
 
-def open_fixture_checkpoint(root,payload):
-    dest=root/"checkpoint-open"
-    dest.mkdir(mode=0o700)
-    with tarfile.open(fileobj=io.BytesIO(payload),mode="r:gz") as tar:
-        for member in tar.getmembers():
-            parts=Path(member.name).parts
-            require(parts and parts[0] in ("home","marker","metadata.json")
-                    and not Path(member.name).is_absolute() and ".." not in parts
-                    and (member.isdir() or member.isfile()),"unsafe_fixture_archive")
-        # data filter deliberately normalizes modes, especially directories.
-        # This fixture has already passed the bounded archive validator;
-        # restore exact ordinary mode bits on its safe regular members.
-        # Never restore ownership, special bits, symlinks or device nodes.
-        tar.extractall(dest,filter="data")
-        for member in reversed(tar.getmembers()):
-            (dest/member.name).chmod(member.mode&0o777)
-    require({p.name for p in dest.iterdir()}=={"home","marker","metadata.json"},
-            "fixture_checkpoint_contents_mismatch")
-    metadata={k:tuple(v) for k,v in json.loads((dest/"metadata.json").read_bytes()).items()}
-    return dest,metadata
-
-
 def restore(root,server):
     # No copy of user files from the old disk. Native Git export supplies
     # bytes; only filesystem metadata, the technical marker and stopped
@@ -346,42 +324,39 @@ def restore(root,server):
     else:
         manifest=refs(repo)
         stage_rebuild(str(repo),rebuilt,manifest,60)
-    archive=run("git","--git-dir="+str(rebuilt),"archive","main")
+    archive=None if encrypted else run("git","--git-dir="+str(rebuilt),"archive","main")
     original_home=root/"old-server-home"
     original_files=root/"old-server-files"
     server.home.rename(original_home)
     server.files.rename(original_files)
     if encrypted:
-        from sync_checkpoint_state import describe_archive, verify_for_startup, engine_version
+        from sync_checkpoint_state import parse_archive, verify_for_startup, engine_version
+        from sync_state import restore_checkpoint_tree
         from recovery_crypto import RecoveryError
-        expected=describe_archive(payload,engine_version())
-        # Distinguish an inconsistent archive from a bad restore. No
-        # relaxed comparison, even if an extraction tool changes modes.
+        parsed=parse_archive(payload,engine_version())
+        expected=parsed[2]
         verify_for_startup(original_home,original_files,expected,60)
-        checkpoint,restored_metadata=open_fixture_checkpoint(root,payload)
-        require(restored_metadata==metadata,"checkpoint_metadata_mismatch")
-        metadata=restored_metadata
-        (checkpoint/"home").rename(server.home)
-        marker=checkpoint/"marker"
+        # Exact same safe restoration primitive used by the repair runner.
+        restore_checkpoint_tree(rebuilt,server.home,server.files,
+                                refs(rebuilt)["refs/heads/main"],parsed,time.monotonic()+60)
+        print("PASS: shared native checkpoint restore from isolated replica B",flush=True)
     else:
         shutil.copytree(original_home,server.home)
         marker=original_files/".stfolder"
-    server.files.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-        tar.extractall(server.files,filter="data")
-    require(marker.is_dir() and not marker.is_symlink(),"missing_original_marker")
-    shutil.copytree(marker,server.files/".stfolder")
-    for name,(directory,mode,atime,mtime,sha) in metadata.items():
-        if directory:
-            (server.files/name).mkdir(parents=True,exist_ok=True)
-    verify_bytes(server.files,metadata)
-    # Restore times last, children before parents. Git alone does not
-    # preserve timestamps or empty encrypted directory scaffolding.
-    for name,(directory,mode,atime,mtime,sha) in sorted(
-            metadata.items(),key=lambda row:row[0].count("/"),reverse=True):
-        p=server.files/name
-        p.chmod(mode)
-        os.utime(p,ns=(atime,mtime))
+        server.files.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(server.files,filter="data")
+        require(marker.is_dir() and not marker.is_symlink(),"missing_original_marker")
+        shutil.copytree(marker,server.files/".stfolder")
+        for name,(directory,mode,atime,mtime,sha) in metadata.items():
+            if directory:
+                (server.files/name).mkdir(parents=True,exist_ok=True)
+        verify_bytes(server.files,metadata)
+        for name,(directory,mode,atime,mtime,sha) in sorted(
+                metadata.items(),key=lambda row:row[0].count("/"),reverse=True):
+            p=server.files/name
+            p.chmod(mode)
+            os.utime(p,ns=(atime,mtime))
     if encrypted:
         # The production-side read-only checker, with the real v2 native
         # home from the encrypted archive, is now exercised before reconnect.
