@@ -1,4 +1,4 @@
-"""Read-only comparison of a stopped native Sync checkpoint and its restored files.
+"""Bounded capture and read-only comparison of stopped native Sync state.
 
 No extraction, native engine startup, key publication or data writes. Only
 the trusted host decrypts the Git blob; the pod receives compact digests
@@ -15,7 +15,7 @@ import subprocess
 import tarfile
 import time
 
-from recovery_crypto import MAX, RecoveryError, decode, digest
+from recovery_crypto import MAX, RecoveryError, canonical, decode, digest
 from startup_mounts import require
 from worktree_integrity import hash_file, signature
 
@@ -132,7 +132,7 @@ def describe_archive(payload, version):
     return parse_archive(payload,version)[2]
 
 
-def tree_digest(root, deadline, *, live=False):
+def tree_rows(root, deadline, *, live=False):
     root=Path(root)
     require(root.is_dir() and root.resolve(strict=True)==root,"checkpoint_state_path_invalid")
     device=root.stat().st_dev
@@ -161,7 +161,11 @@ def tree_digest(root, deadline, *, live=False):
                 sha,_=hash_file(path,"sha256",deadline,raw=True)
                 require(signature(s)==signature(path.lstat()),"checkpoint_local_state_changed")
             result[rel]=[directory,stat.S_IMODE(s.st_mode),s.st_mtime_ns if live else None,sha]
-    return digest(result)
+    return result
+
+
+def tree_digest(root, deadline, *, live=False):
+    return digest(tree_rows(root,deadline,live=live))
 
 
 def verify_state(home, files, expected, timeout=86400):
@@ -187,3 +191,71 @@ def engine_version():
 def verify_for_startup(home, files, expected, timeout=86400):
     require(engine_version()==expected["engineVersion"],"checkpoint_engine_version_mismatch")
     verify_state(home,files,expected,timeout)
+
+
+class BoundedArchive(io.BytesIO):
+    def write(self, data):
+        require(self.tell()+len(data)<=MAX_ARCHIVE,"checkpoint_archive_expansion_limit")
+        return super().write(data)
+
+
+def capture_archive(home, files, version, deadline):
+    """No plaintext archive on disk; caller must hold a stopped source guard.
+
+    User ciphertext is NOT packed, only its metadata and raw hashes. Native
+    files are read with no-follow descriptors and checked again against the
+    archive. No process starts, no native DB is modified.
+    """
+    home,files=Path(home),Path(files)
+    marker=files/".stfolder"
+    require(all(p.is_absolute() and p.resolve(strict=True)==p and p.is_dir()
+                for p in (home,files,marker))
+            and home!=files and home not in files.parents and files not in home.parents,
+            "checkpoint_source_path_invalid")
+    groups={"home":(home,tree_rows(home,deadline)),
+            "marker":(marker,tree_rows(marker,deadline))}
+    live=tree_rows(files,deadline,live=True)
+    metadata=canonical({name:[row[0],row[1],0,row[2],row[3]] for name,row in live.items()})
+    metadata_rows(metadata)
+    require(sum(len(rows)+1 for _,rows in groups.values())+1<=MAX_ENTRIES,
+            "checkpoint_archive_entry_limit")
+    raw=BoundedArchive()
+    with tarfile.open(fileobj=raw,mode="w:",format=tarfile.PAX_FORMAT) as archive:
+        for group,(root,rows) in groups.items():
+            entry=tarfile.TarInfo(group)
+            entry.type=tarfile.DIRTYPE
+            entry.mode=0o700
+            archive.addfile(entry)
+            for name,(directory,mode,_,sha) in sorted(rows.items()):
+                require(time.monotonic()<deadline,"checkpoint_state_timeout")
+                path=root/name
+                entry=tarfile.TarInfo(group+"/"+name)
+                entry.mode=mode
+                if directory:
+                    entry.type=tarfile.DIRTYPE
+                    archive.addfile(entry)
+                else:
+                    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+                    with os.fdopen(fd,"rb") as stream:
+                        before=os.fstat(stream.fileno())
+                        require(stat.S_ISREG(before.st_mode) and before.st_nlink==1
+                                and before.st_dev==root.stat().st_dev
+                                and stat.S_IMODE(before.st_mode)==mode
+                                and before.st_size<=MAX_ARCHIVE-raw.tell(),
+                                "checkpoint_unsafe_capture_file")
+                        entry.size=before.st_size
+                        archive.addfile(entry,stream)
+                        require(signature(before)==signature(os.fstat(stream.fileno()))
+                                ==signature(path.lstat()),"checkpoint_local_state_changed")
+        entry=tarfile.TarInfo("metadata.json")
+        entry.mode=0o600
+        entry.size=len(metadata)
+        archive.addfile(entry,io.BytesIO(metadata))
+    payload=gzip.compress(raw.getvalue(),mtime=0)
+    require(len(payload)<=MAX_COMPRESSED,"checkpoint_archive_size")
+    expected=describe_archive(payload,version)
+    require(expected["homeDigest"]==digest(groups["home"][1])
+            and expected["markerDigest"]==digest(groups["marker"][1])
+            and expected["filesDigest"]==digest(live),"checkpoint_capture_changed")
+    verify_state(home,files,expected,deadline-time.monotonic())
+    return payload,expected

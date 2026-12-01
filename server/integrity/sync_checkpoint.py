@@ -5,12 +5,22 @@ an already captured opaque archive. The witness must independently approve
 the complete resulting refs on both replicas. An old signed anchor alone
 is not authority: read current status twice from the independent witness.
 """
+import argparse
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
+import stat
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 
-from git_integrity import refs
-from recovery_crypto import canonical, decode, digest
+from git_integrity import IntegrityError, refs
+from recovery_crypto import RecoveryError, canonical, decode, digest, read
+from sync_checkpoint_state import capture_archive, verify_state, engine_version
+from worktree_integrity import verify as verify_worktree
 from recovery_witness import require
 
 from anchored_git import MAIN, TENANT, command, git, current, anchored_manifest, encrypt, stage_blob
@@ -44,10 +54,14 @@ def stage(repo, api, public, tenant, version, recipients, payload):
     repo = Path(repo).resolve(strict=True)
     anchor, snap = current(api,public,tenant)
     manifest = anchored_manifest(repo,snap)
+    return stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,
+                         lambda: current(api,public,tenant)==(anchor,snap))
+
+
+def stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check):
     encrypted = encode(payload,tenant,anchor,manifest,version,recipients)
     commit, expected = stage_blob(repo, manifest, BLOB, encrypted,
-                                  "Encrypted native Sync checkpoint candidate",
-                                  lambda: current(api,public,tenant)==(anchor,snap))
+                                  "Encrypted native Sync checkpoint candidate",check)
     return {"generation":anchor["generation"]+1,"refs":expected,
             "checkpointCommit":commit,"activationAllowed":False}
 
@@ -96,3 +110,132 @@ def read_at_anchor(repo, anchor, manifest, tenant, version, age_key):
             "checkpoint_binding_mismatch")
     require(refs(repo)==manifest, "checkpoint_state_changed")
     return payload
+
+
+def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,timeout=86400):
+    """Capture a guarded stopped source into an isolated current Git candidate.
+
+    The guard is provided by the trusted host (or disposable test fixture).
+    Both stop proofs and the exact current witness are mandatory. Never
+    promote, push, acknowledge or modify the source.
+    """
+    repo,home,files=map(Path,(repo,home,files))
+    paths=(repo,home,files)
+    require(all(p.is_absolute() and p.resolve(strict=True)==p and p.is_dir() for p in paths)
+            and all(a!=b and a not in b.parents and b not in a.parents
+                    for i,a in enumerate(paths) for b in paths[i+1:]),
+            "checkpoint_source_overlaps_candidate")
+    require(git(repo,"rev-parse","--is-bare-repository").strip()==b"true",
+            "checkpoint_candidate_must_be_bare")
+    require(engine_version()==version,"checkpoint_engine_version_mismatch")
+    binding=guard()
+    anchor,snap=current(api,public,tenant)
+    manifest=anchored_manifest(repo,snap)
+    deadline=time.monotonic()+timeout
+    verify_worktree(repo,files,manifest[MAIN],timeout,sync_marker=True)
+    payload,expected=capture_archive(home,files,version,deadline)
+    def check():
+        require(guard()==binding,"checkpoint_source_binding_changed")
+        require(current(api,public,tenant)==(anchor,snap),"checkpoint_state_changed")
+        verify_state(home,files,expected,deadline-time.monotonic())
+        require(guard()==binding and current(api,public,tenant)==(anchor,snap),
+                "checkpoint_source_or_witness_changed")
+        return True
+    result=stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check)
+    require(guard()==binding and current(api,public,tenant)==(anchor,snap),
+            "checkpoint_source_or_witness_changed")
+    return {**result,"state":"checkpoint_candidate_staged","checkpoint":expected,
+            "acknowledged":False,"sourceDeletionAllowed":False}
+
+
+def host_capture(args):
+    # The same independently provisioned LVM inventory and namespace
+    # barrier used by local_lvm_fence; no mount or activation action here.
+    from local_lvm_fence import Lvm, configuration, current_freeze
+    from lvm_mount_binding import verify_capture_mount
+    from startup_mounts import fd_mount_id, local_tree, trusted_file
+    from kube_client import Kube
+    from witness_client import Client
+    from sync_identity import validate_config, verify_device
+    require(os.geteuid()==0,"trusted_host_root_required")
+    for path in (args.source_inventory,args.ca,args.cert,args.key,args.public_key,
+                 args.kube_ca,args.kube_token):
+        trusted_file(path)
+    for path in (args.key,args.kube_token):
+        require(not Path(path).stat().st_mode&0o077,"insecure_host_credential")
+    cfg=configuration(decode(read(args.source_inventory)))
+    require(cfg["role"]=="sync" and cfg["machineId"]==Path("/etc/machine-id").read_text().strip()
+            and len(cfg["identity"]["pvcUids"])==2 and args.data_pvc_uid in cfg["volumes"],
+            "checkpoint_source_inventory_mismatch")
+    root=Path(args.mount_root)
+    require(root.is_absolute() and root.resolve(strict=True)==root and root!=Path("/"),
+            "invalid_capture_mount_root")
+    data=root/args.data_pvc_uid
+    live_uid=next(uid for uid in cfg["volumes"] if uid!=args.data_pvc_uid)
+    files=root/live_uid
+    home=data/"syncthing"
+    repo=Path(args.repository)
+    require(repo.is_absolute() and repo.resolve(strict=True)==repo
+            and all(repo!=p and repo not in p.parents and p not in repo.parents
+                    for p in (data,files)), "checkpoint_source_overlaps_candidate")
+    api=Client(args.endpoint,args.ca,args.cert,args.key)
+    kube=Kube(args.kube_endpoint,args.kube_ca,args.kube_token)
+    lvm=Lvm()
+    with ExitStack() as stack:
+        fds={}
+        for uid,path in ((args.data_pvc_uid,data),(live_uid,files)):
+            fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            stack.callback(os.close,fd)
+            fds[uid]=(fd,path)
+        def guard():
+            ch=current_freeze(api,kube,args.public_key,cfg,time.time)
+            raw=Path("/proc/self/mountinfo").read_text()
+            observations={}
+            for uid,(fd,path) in fds.items():
+                m=verify_capture_mount(path,lvm.inspect(cfg,uid),raw)
+                s=os.fstat(fd)
+                current_stat=path.stat()
+                require(fd_mount_id(fd)==m["mountId"]
+                        and (s.st_dev,s.st_ino)==(current_stat.st_dev,current_stat.st_ino),
+                        "checkpoint_source_binding_changed")
+                observations[uid]=m
+            require(len({m["device"] for m in observations.values()})==2
+                    and repo.stat().st_dev not in {os.fstat(fd).st_dev for fd,_ in fds.values()},
+                    "checkpoint_source_overlaps_candidate")
+            local_tree(data,home,reason="checkpoint_unsafe_local_state")
+            return {"freeze":digest(ch),"mounts":observations}
+        guard()
+        identity={"deviceId":args.device_id,"folderId":args.folder_id}
+        for name in ("config.xml","cert.pem","key.pem"):
+            s=(home/name).lstat()
+            require(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and 0<s.st_size<=4*1024*1024,
+                    "invalid_checkpoint_identity")
+        require(not (home/"key.pem").stat().st_mode&0o077,"insecure_checkpoint_identity_key")
+        validate_config(read(home/"config.xml"),identity)
+        verify_device(home,identity)
+        return stage_stopped(repo,api,args.public_key,cfg["tenant"],args.engine_version,
+                             args.recipient,home,files,guard,args.timeout)
+
+
+def main():
+    p=argparse.ArgumentParser(description="Stage a stopped native Sync checkpoint (development, no activation)")
+    for name in ("source-inventory","mount-root","data-pvc-uid","repository","device-id","folder-id",
+                 "engine-version","endpoint","ca","cert","key","public-key",
+                 "kube-endpoint","kube-ca","kube-token"):
+        p.add_argument("--"+name,required=True)
+    p.add_argument("--recipient",action="append",required=True)
+    p.add_argument("--timeout",type=int,default=86400)
+    args=p.parse_args()
+    try:
+        require(args.timeout>0,"invalid_checkpoint_timeout")
+        print(json.dumps(host_capture(args),sort_keys=True))
+    except (RecoveryError,IntegrityError,OSError,ValueError,TypeError,KeyError,
+            subprocess.SubprocessError,ET.ParseError) as exc:
+        print(json.dumps({"state":"blocked","reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError))
+                          else type(exc).__name__,"activationAllowed":False,"sourceDeletionAllowed":False}))
+        return 1
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
