@@ -341,8 +341,11 @@ def seal_fixture_checkpoint(root,server,repo):
             "unreplicated_candidate_changed_anchor")
     divergent=root/"divergent.git"
     stage_rebuild(str(rebuilt),divergent,before["refs"],60)
-    run("git","--git-dir",str(divergent),"update-ref","refs/heads/main",
-        candidate["refs"]["refs/heads/gtm-tenant"])
+    from anchored_git import git as isolated_git
+    divergent_head=isolated_git(divergent,"commit-tree",
+        isolated_git(divergent,"rev-parse","refs/heads/main^{tree}").decode().strip(),
+        "-p",before["refs"]["refs/heads/main"],"-m","unrelated divergent main").decode().strip()
+    run("git","--git-dir",str(divergent),"update-ref","refs/heads/main",divergent_head)
     reject("checkpoint_replica_diverged",lambda:replicate_candidate(
            repo,divergent,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
     replicated=replicate_candidate(repo,rebuilt,api,public,tenant,
