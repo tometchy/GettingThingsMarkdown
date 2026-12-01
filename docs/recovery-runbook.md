@@ -172,7 +172,20 @@ Nie uruchamiaj nowego indeksu na pustym home i nie usuwaj markerów ani
 tombstone. Kontrola bajtów nie dowodzi poprawności semantycznej DB ani
 bezpiecznego zatrzymania źródła. Nie jest autoryzacją cutover.
 
-## 8. Gdzie szukać w kodzie
+## 8. Odtworzenie checkpointu w stagingu
+
+W istniejącym poleceniu stage_runner.py po zapisanym receipt dodaj
+`--sync-inventory "$SYNC_INVENTORY" --sync-age-key "$AGE_KEY" --sync-engine-version "$ENGINE_VERSION"`.
+Wymagane wszystkie trzy argumenty, zaufany host i przypięty binarny
+Syncthing w tej samej wersji. Wynik sync_checkpoint_prepared oznacza
+wyłącznie gotowy stan w izolowanym sync-state, nie zezwolenie na start.
+Nie przenoś samodzielnie plików do aktywnego PVC. Jeżeli katalog istnieje
+bez zgodnego ready.json, zachowaj go i rozpocznij nową autoryzowaną próbę.
+Nie nadpisuj go. Błąd sync_checkpoint_repair_state_changed oznacza
+zmianę witness podczas operacji; sprawdź stan i nie używaj wyniku.
+Brak checkpointu nie może prowadzić do odtworzenia samej tożsamości.
+
+## 9. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
@@ -182,6 +195,7 @@ bezpiecznego zatrzymania źródła. Nie jest autoryzacją cutover.
 | Techniczna konfiguracja | server/integrity/tenant_config.py |
 | Natywny checkpoint | server/integrity/sync_checkpoint.py |
 | Walidacja odtworzonego checkpointu przed startem | server/integrity/sync_checkpoint_state.py |
+| Odtwarzanie izolowanego stanu z checkpointu | server/integrity/sync_state.py |
 | Odtwarzanie Gitea | server/integrity/history_metadata_rebuild.py |
 | Końcowe zatwierdzenie już zreplikowanego stanu | server/integrity/frozen_anchor.py |
 | Stan implementacji/testów | docs/mvp-acceptance.md |
@@ -194,7 +208,7 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 9. Granice obecnej implementacji
+## 10. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
 domyślnie nie sprawdza working tree; jawne zachowanie bajtów nie dowodzi ich poprawności ani zgodności natywnego indeksu. Nie wykonuje transferu bez jawnej opcji staging, nie

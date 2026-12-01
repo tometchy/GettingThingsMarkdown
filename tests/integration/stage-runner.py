@@ -216,20 +216,37 @@ class Tests(unittest.TestCase):
         def call(value):
             if value["action"]=="status":
                 result=original(value)
-                result["writerFence"]={"phase":"frozen"}
-                result["repair"].update(ticket=ticket,receipt=receipt)
+                anchor={"schema":1,"kind":"generation","tenant":self.identity["tenant"],
+                        "generation":self.identity["generation"],"previousDigest":"a"*64,
+                        "refsDigest":c.digest(ticket["refs"]),"committedUnix":1}
+                result["writerFence"]={"phase":"frozen","freeze":{"proofs":{"sync":{},"history":{}}}}
+                result["anchor"]=c.sign(anchor,self.keys["witness"][0])
+                result["anchorDigest"]=c.digest(anchor)
+                result["refs"]=ticket["refs"]
+                result["repair"].update(ticket=ticket,receipt=dict(receipt),anchorDigest=result["anchorDigest"])
                 return result
             return original(value)
         self.api.call=call
         cfg={"deviceId":"unused-in-mock"}
-        with patch("sync_state.prepare",return_value={"state":"sync_state_prepared","activationAllowed":False}) as prepare:
-            self.assertEqual(self.run_stage(sync_config=cfg,sync_age_key="test-only")["state"],"sync_state_prepared")
+        with patch("sync_state.prepare_checkpoint",return_value={"state":"sync_checkpoint_prepared","activationAllowed":False}) as prepare:
+            with self.assertRaisesRegex(c.RecoveryError,"invalid_sync_state_request"):
+                self.run_stage(sync_config=cfg,sync_age_key="test-only")
+            self.assertEqual(self.run_stage(sync_config=cfg,sync_age_key="test-only",
+                                            sync_engine_version="v2.1.7")["state"],"sync_checkpoint_prepared")
             self.assertEqual(prepare.call_count,1)
             self.assertEqual(prepare.call_args.args[2],ticket["refs"])
+            def changed(*args):
+                receipt["refsVerified"]+=1
+                return {"state":"sync_checkpoint_prepared","activationAllowed":False}
+            prepare.side_effect=changed
+            with self.assertRaisesRegex(c.RecoveryError,"sync_checkpoint_repair_state_changed"):
+                self.run_stage(sync_config=cfg,sync_age_key="test-only",sync_engine_version="v2.1.7")
+            self.assertEqual(prepare.call_count,2)
+            receipt["refsVerified"]-=1
             receipt["ticketSha256"]="0"*64
             with self.assertRaisesRegex(c.RecoveryError,"sync_state_receipt_mismatch"):
-                self.run_stage(sync_config=cfg,sync_age_key="test-only")
-            self.assertEqual(prepare.call_count,1)
+                self.run_stage(sync_config=cfg,sync_age_key="test-only",sync_engine_version="v2.1.7")
+            self.assertEqual(prepare.call_count,2)
 
     def test_mismatch_and_unverified_mount(self):
         self.identity["target_pvc_uid"]="wrong"

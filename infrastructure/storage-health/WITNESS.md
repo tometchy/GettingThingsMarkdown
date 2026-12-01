@@ -919,3 +919,5 @@ actual binary version, same exact state, raw Git (root marker separately
 verified), mounts and permit. Old record or later-generation stale
 checkpoint fails closed. No extraction/capture, semantic index approval,
 production activation or enrollment; native regression CI pending.
+
+PR #48 CI 46662151779 7/7, merged. Existing stage_runner now requires the current signed repair anchor, both stop proofs and exact checkpoint for optional Sync state restoration. It uses shared bounded parser, native Git checkout, explicit safe archive member writes, fsync and verified ready marker; rechecks witness and mount before reporting. No activation, no promotion of staging to separate live PVC. Real native reconnect uses the same restoration function; CI pending.

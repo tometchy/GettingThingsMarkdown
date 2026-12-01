@@ -267,6 +267,23 @@ class Tests(unittest.TestCase):
             freeze(cfg["anchor"],self.manifest)
             recovered=cp.load(data/"git",api,pub,tenant,version,second)
             cfg["checkpoint"]=describe_archive(recovered,version)
+            # Restore again from the exact anchored Git/age record through
+            # the repair-side function, without copying local native state.
+            attempt=self.root/"native-repair"
+            attempt.mkdir()
+            replica=attempt/"repository.git"
+            stage_rebuild(str(data/"git"),replica,self.manifest,60)
+            dest=attempt/"sync-state"
+            args=(replica,dest,self.manifest,self.cfg,second,cfg["anchor"]["payload"],version,60)
+            prepared=s.prepare_checkpoint(*args)
+            self.assertEqual(prepared["state"],"sync_checkpoint_prepared")
+            self.assertFalse(prepared["activationAllowed"])
+            self.assertEqual(s.prepare_checkpoint(*args),prepared)
+            self.assertEqual((dest/"files"/"data"/"opaque name").read_bytes(),self.data)
+            (dest/"syncthing"/"index-v2"/"main.db").unlink()
+            with self.assertRaisesRegex(RecoveryError,"checkpoint_home_mismatch"):
+                s.prepare_checkpoint(*args)
+            self.assertFalse((dest/"syncthing"/"index-v2"/"main.db").exists())
             save()
             result=preflight()
             self.assertEqual(result["files"],2)
