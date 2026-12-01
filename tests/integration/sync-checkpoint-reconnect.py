@@ -312,7 +312,13 @@ def open_fixture_checkpoint(root,payload):
             require(parts and parts[0] in ("home","marker","metadata.json")
                     and not Path(member.name).is_absolute() and ".." not in parts
                     and (member.isdir() or member.isfile()),"unsafe_fixture_archive")
+        # data filter deliberately normalizes modes, especially directories.
+        # This fixture has already passed the bounded archive validator;
+        # restore exact ordinary mode bits on its safe regular members.
+        # Never restore ownership, special bits, symlinks or device nodes.
         tar.extractall(dest,filter="data")
+        for member in reversed(tar.getmembers()):
+            (dest/member.name).chmod(member.mode&0o777)
     require({p.name for p in dest.iterdir()}=={"home","marker","metadata.json"},
             "fixture_checkpoint_contents_mismatch")
     metadata={k:tuple(v) for k,v in json.loads((dest/"metadata.json").read_bytes()).items()}
@@ -349,6 +355,9 @@ def restore(root,server):
         from sync_checkpoint_state import describe_archive, verify_for_startup, engine_version
         from recovery_crypto import RecoveryError
         expected=describe_archive(payload,engine_version())
+        # Distinguish an inconsistent archive from a bad restore. No
+        # relaxed comparison, even if an extraction tool changes modes.
+        verify_for_startup(original_home,original_files,expected,60)
         checkpoint,restored_metadata=open_fixture_checkpoint(root,payload)
         require(restored_metadata==metadata,"checkpoint_metadata_mismatch")
         metadata=restored_metadata
@@ -376,7 +385,27 @@ def restore(root,server):
     if encrypted:
         # The production-side read-only checker, with the real v2 native
         # home from the encrypted archive, is now exercised before reconnect.
-        verify_for_startup(server.home,server.files,expected,60)
+        try:
+            verify_for_startup(server.home,server.files,expected,60)
+        except RecoveryError:
+            # Synthetic fixture only: report mismatch categories, not
+            # native file names, contents, device identity or hashes.
+            def compare_trees(left,right):
+                lhs={p.relative_to(left).as_posix():p for p in left.rglob("*")}
+                rhs={p.relative_to(right).as_posix():p for p in right.rglob("*")}
+                common=lhs.keys()&rhs.keys()
+                return {"missing":len(lhs.keys()-rhs.keys()),"extra":len(rhs.keys()-lhs.keys()),
+                        "modeMismatch":sum(stat.S_IMODE(lhs[n].lstat().st_mode)!=
+                                           stat.S_IMODE(rhs[n].lstat().st_mode) for n in common),
+                        "typeMismatch":sum(lhs[n].is_dir()!=rhs[n].is_dir() for n in common),
+                        "bytesMismatch":sum(lhs[n].is_file() and rhs[n].is_file() and
+                                            hashlib.sha256(lhs[n].read_bytes()).digest()!=
+                                            hashlib.sha256(rhs[n].read_bytes()).digest() for n in common)}
+            print("Synthetic checkpoint restore diagnostics:",
+                  json.dumps({"home":compare_trees(original_home,server.home),
+                              "marker":compare_trees(original_files/".stfolder",server.files/".stfolder")}),
+                  flush=True)
+            raise
         def rejects(reason,fn):
             try:
                 fn()
