@@ -346,6 +346,9 @@ def restore(root,server):
     server.home.rename(original_home)
     server.files.rename(original_files)
     if encrypted:
+        from sync_checkpoint_state import describe_archive, verify_for_startup, engine_version
+        from recovery_crypto import RecoveryError
+        expected=describe_archive(payload,engine_version())
         checkpoint,restored_metadata=open_fixture_checkpoint(root,payload)
         require(restored_metadata==metadata,"checkpoint_metadata_mismatch")
         metadata=restored_metadata
@@ -370,6 +373,46 @@ def restore(root,server):
         p=server.files/name
         p.chmod(mode)
         os.utime(p,ns=(atime,mtime))
+    if encrypted:
+        # The production-side read-only checker, with the real v2 native
+        # home from the encrypted archive, is now exercised before reconnect.
+        verify_for_startup(server.home,server.files,expected,60)
+        def rejects(reason,fn):
+            try:
+                fn()
+            except RecoveryError as exc:
+                require(str(exc)==reason,"unexpected_checkpoint_rejection")
+            else:
+                raise RuntimeError("modified_checkpoint_accepted")
+        db=server.home/"index-v2"/"main.db"
+        saved=root/"saved-main.db"
+        db.rename(saved)
+        try:
+            rejects("checkpoint_home_mismatch",
+                    lambda:verify_for_startup(server.home,server.files,expected,60))
+        finally:
+            saved.rename(db)
+        marker_file=server.files/".stfolder"/"unexpected-marker"
+        marker_file.write_bytes(b"unexpected")
+        try:
+            rejects("checkpoint_marker_mismatch",
+                    lambda:verify_for_startup(server.home,server.files,expected,60))
+        finally:
+            marker_file.unlink()
+        name=next(n for n,v in metadata.items() if not v[0])
+        file=server.files/name
+        st=file.stat()
+        os.utime(file,ns=(st.st_atime_ns,st.st_mtime_ns+1000000000))
+        try:
+            rejects("checkpoint_files_metadata_mismatch",
+                    lambda:verify_for_startup(server.home,server.files,expected,60))
+        finally:
+            os.utime(file,ns=(st.st_atime_ns,st.st_mtime_ns))
+        rejects("checkpoint_engine_version_mismatch",
+                lambda:verify_for_startup(server.home,server.files,
+                                          {**expected,"engineVersion":"wrong"},60))
+        verify_for_startup(server.home,server.files,expected,60)
+        print("PASS: real checkpoint startup verifier rejects missing native DB, changed marker, mtime and engine version",flush=True)
     return metadata
 
 

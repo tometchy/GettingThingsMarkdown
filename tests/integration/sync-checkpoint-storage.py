@@ -95,6 +95,18 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError,"checkpoint_binding_mismatch"):
             self.load(version="2.2.0")
 
+    def test_internal_read_checks_exact_current_anchor_and_manifest(self):
+        out=self.publish()
+        anchor=self.api.state["anchor"]["payload"]
+        self.assertEqual(cp.read_at_anchor(self.other,anchor,out["refs"],self.api.tenant,
+                                          self.version,self.keys[1]),self.payload)
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_anchor_manifest_mismatch"):
+            cp.read_at_anchor(self.other,self.base["anchor"]["payload"],out["refs"],
+                              self.api.tenant,self.version,self.keys[1])
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_binding_mismatch"):
+            cp.read_at_anchor(self.other,{**anchor,"generation":3},out["refs"],
+                              self.api.tenant,self.version,self.keys[1])
+
     def test_crash_before_anchor_blocks_and_does_not_overwrite_candidate(self):
         out=self.stage()
         with self.assertRaisesRegex(RecoveryError,"recovery_refs_not_current_anchor"):
