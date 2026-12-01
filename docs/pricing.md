@@ -147,3 +147,5 @@ RAM, large index limits, metadata size and scan duration in recovery RTO
 before production. No change to plan pricing.
 
 Checkpoint restore uses the existing temporary repair allocation and native Git checkout; conservatively budgets expanded native archive plus working-tree bytes and entries. No extra permanent storage or changed prices. Peak RAM, temporary capacity and RTO still need production-size measurements.
+
+Stopped native checkpoint capture uses the existing temporary candidate and in-memory bounded TAR/gzip, not an extra permanent store or second copy of user ciphertext. Count additional raw verification passes, bounded memory, age ciphertext growth, full plan utilization and downtime when measuring RTO. Existing 32 MiB/128 MiB/20k/4 MiB development limits remain; no plan price changes.

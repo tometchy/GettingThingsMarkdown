@@ -226,10 +226,11 @@ def main():
     p.add_argument("--recipient",action="append",required=True)
     p.add_argument("--timeout",type=int,default=86400)
     args=p.parse_args()
+    from kube_client import ApiError
     try:
         require(args.timeout>0,"invalid_checkpoint_timeout")
         print(json.dumps(host_capture(args),sort_keys=True))
-    except (RecoveryError,IntegrityError,OSError,ValueError,TypeError,KeyError,
+    except (RecoveryError,IntegrityError,ApiError,OSError,ValueError,TypeError,KeyError,
             subprocess.SubprocessError,ET.ParseError) as exc:
         print(json.dumps({"state":"blocked","reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError))
                           else type(exc).__name__,"activationAllowed":False,"sourceDeletionAllowed":False}))

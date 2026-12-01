@@ -185,7 +185,43 @@ Nie nadpisuj go. Błąd sync_checkpoint_repair_state_changed oznacza
 zmianę witness podczas operacji; sprawdź stan i nie używaj wyniku.
 Brak checkpointu nie może prowadzić do odtworzenia samej tożsamości.
 
-## 9. Gdzie szukać w kodzie
+## 9. Utworzenie checkpointu zatrzymanego Sync (development)
+
+Po potwierdzeniu obu stop proofs i dokładnej bieżącej generacji (bez
+repair/handoff) jednorazowo na zaufanym hoście można utworzyć kandydata
+w izolowanej aktualnie zakotwiczonej kopii bare Git. Stary Sync musi
+pozostać zatrzymany. Operator zapewnia pełne źródłowe mounty RO w
+katalogach według PVC UID z niezależnego inventory, LV RO z activationSkip.
+Skrypt nie aktywuje, nie montuje ani nie zmienia LVM; nie używaj
+zapisywalnego montowania i nie omijaj bariery admission. Weryfikuj
+identyfikator PVC data niezależnie, nie zgaduj z nazw katalogów.
+
+```bash
+PYTHONPATH=server/integrity:server/storage-controller \
+  python3 server/integrity/sync_checkpoint.py \
+    --source-inventory "$LVM_INVENTORY" --mount-root "$SOURCE_ROOT" \
+    --data-pvc-uid "$SYNC_DATA_PVC_UID" --repository "$ISOLATED_GIT" \
+    --device-id "$DEVICE_ID" --folder-id "$FOLDER_ID" \
+    --engine-version "$ENGINE_VERSION" \
+    --recipient "$AGE_RECIPIENT_A" --recipient "$AGE_RECIPIENT_B" \
+    --endpoint "$WITNESS_ENDPOINT" --ca "$WITNESS_CA" --cert "$WITNESS_CERT" \
+    --key "$WITNESS_KEY" --public-key "$WITNESS_PUBLIC" \
+    --kube-endpoint "$KUBE_ENDPOINT" --kube-ca "$KUBE_CA" --kube-token "$KUBE_TOKEN"
+```
+
+Wymaga roota, zaufanych plików, przypiętej wersji Syncthing i niezależnej
+kontroli dwóch LV. checkpoint_candidate_staged nie oznacza zatwierdzenia:
+zachowaj źródło i obie kopie, dopiero odrębne scan proofs i frozen anchor
+mogą zatwierdzić nową generację. Nie resetuj refów po niejednoznacznym
+wyniku CAS. Błędy checkpoint_source_lvm_not_read_only,
+checkpoint_source_mount_mismatch, checkpoint_source_binding_changed
+oznaczają zatrzymanie operacji. Sprawdź findmnt, lvs i inventory.
+checkpoint_capture_changed lub checkpoint_home_mismatch oznacza
+niezgodność natywnego stanu, nie uruchamiaj go. Nie omijaj limitów
+archiwum; brak jeszcze pełnej produkcyjnej procedury remount/capture
+po nieczystym wyłączeniu.
+
+## 10. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
@@ -208,7 +244,7 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 10. Granice obecnej implementacji
+## 11. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
 domyślnie nie sprawdza working tree; jawne zachowanie bajtów nie dowodzi ich poprawności ani zgodności natywnego indeksu. Nie wykonuje transferu bez jawnej opcji staging, nie

@@ -161,6 +161,8 @@ def main():
                          stage_cfg,stage_identity,"ci-op",backend,cfg["machineId"])
             actual=verify_stage()
             assert actual["filesystem"]=="ext4"
+            reject(lambda:binding.verify_capture_mount(mount,backend.inspect(cfg,pvc),
+                        Path("/proc/self/mountinfo").read_text()),"checkpoint_source_lvm_not_read_only")
             assert stage_runner.validate_mount(mount,actual["device"])==mount
             entries=sync_startup.mount_entries(Path("/proc/self/mountinfo").read_text())
             assert sync_startup.check_mount(mount,entries,actual["device"])["filesystem"]=="ext4"
@@ -219,6 +221,18 @@ def main():
                 raise AssertionError("isolated LV accepted raw write")
             run("mount", "-o", "ro,noload", str(dev), str(mount))
             assert (mount/"preserve").read_bytes() == b"encrypted-test-fixture"
+            captured=binding.verify_capture_mount(mount,backend.inspect(cfg,pvc),
+                                                 Path("/proc/self/mountinfo").read_text())
+            assert captured["filesystem"]=="ext4" and "ro" in captured["super"]
+            # Even a read-only alias of the same volume must block capture.
+            alias=root/"alias"
+            alias.mkdir()
+            run("mount","--bind",str(mount),str(alias))
+            try:
+                reject(lambda:binding.verify_capture_mount(mount,backend.inspect(cfg,pvc),
+                            Path("/proc/self/mountinfo").read_text()),"checkpoint_source_mount_mismatch")
+            finally:
+                run("umount",str(alias))
             run("umount", str(mount))
             lvm("lvchange", "-an", vg+"/"+name)
             assert f.isolated(backend.inspect(cfg, pvc))

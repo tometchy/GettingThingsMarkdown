@@ -1,5 +1,8 @@
 """Real Git, age and signatures; simulated independently current witness."""
 import os
+import sqlite3
+import time
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +13,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 import sync_checkpoint as cp
 from git_integrity import refs
 from recovery_crypto import RecoveryError, digest, sign
+from sync_checkpoint_state import capture_archive, describe_archive, verify_state
+from git_integrity import IntegrityError
 
 
 def run(*args,data=None):
@@ -124,6 +129,76 @@ class Tests(unittest.TestCase):
         self.anchor(3,self.api.state["anchorDigest"],out["refs"])
         with self.assertRaisesRegex(RecoveryError,"checkpoint_binding_mismatch"):
             self.load()
+
+    def stopped_source(self):
+        home=self.root/"home"
+        home.mkdir()
+        (home/"index-v2").mkdir()
+        for name in ("config.xml","cert.pem","key.pem"):
+            (home/name).write_bytes(b"synthetic technical identity")
+            (home/name).chmod(0o600)
+        for name in ("main.db","folder.0001-fixture.db"):
+            db=sqlite3.connect(home/"index-v2"/name)
+            try:
+                db.execute("CREATE TABLE fixture(id INTEGER PRIMARY KEY)")
+                db.commit()
+            finally:
+                db.close()
+        files=self.root/"files"
+        files.mkdir()
+        (files/".stfolder").mkdir()
+        (files/".stfolder"/"fixture").write_bytes(b"native marker")
+        (files/"empty"/"nested").mkdir(parents=True)
+        return home,files
+
+    def test_capture_is_bounded_and_read_only(self):
+        home,files=self.stopped_source()
+        version=cp.engine_version()
+        payload,expected=capture_archive(home,files,version,time.monotonic()+60)
+        self.assertEqual(expected,describe_archive(payload,version))
+        verify_state(home,files,expected,60)
+        self.assertEqual(refs(self.repo),self.base["refs"])
+        with patch("sync_checkpoint_state.MAX_ARCHIVE",1024):
+            with self.assertRaisesRegex(RecoveryError,"checkpoint_native_state_limit|checkpoint_archive_expansion_limit"):
+                capture_archive(home,files,version,time.monotonic()+60)
+        (home/"unsafe").symlink_to(self.root)
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_unsafe_local_state"):
+            capture_archive(home,files,version,time.monotonic()+60)
+        (home/"unsafe").unlink()
+        os.link(home/"key.pem",home/"alias")
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_unsafe_local_state"):
+            capture_archive(home,files,version,time.monotonic()+60)
+        (home/"alias").unlink()
+        (files/".stignore").write_bytes(b"unexpected")
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_invalid_file_metadata"):
+            capture_archive(home,files,version,time.monotonic()+60)
+
+    def test_stopped_candidate_rejects_source_or_witness_change(self):
+        home,files=self.stopped_source()
+        version=cp.engine_version()
+        before=refs(self.repo)
+        def stage(guard):
+            return cp.stage_stopped(self.repo,self.api,self.pub,self.api.tenant,
+                                    version,self.recipients,home,files,guard,60)
+        (files/"uncommitted").write_bytes(b"ciphertext")
+        with self.assertRaisesRegex(IntegrityError,"unexpected_worktree_file"):
+            stage(lambda:{"mountId":1})
+        (files/"uncommitted").unlink()
+        samples=iter(({"mountId":1},{"mountId":2}))
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_source_binding_changed"):
+            stage(lambda:next(samples))
+        self.assertEqual(refs(self.repo),before)
+        calls=0
+        def mutated():
+            nonlocal calls
+            calls+=1
+            if calls==2:
+                (home/"index-v2"/"main.db").write_bytes(b"changed")
+            return {"mountId":1}
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_home_mismatch"):
+            stage(mutated)
+        self.assertEqual(refs(self.repo),before)
+        self.assertEqual((home/"index-v2"/"main.db").read_bytes(),b"changed")
 
     def test_unfrozen_and_divergent_main_rejected(self):
         self.api.state["writerFence"]["phase"]="open"

@@ -161,10 +161,6 @@ def main():
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def verify_capture_mount(path,state,raw):
     """A previously fenced source can only be inspected on a whole RO LV.
 
@@ -181,3 +177,8 @@ def verify_capture_mount(path,state,raw):
             "checkpoint_source_mount_mismatch")
     reject_nested(path,entries)
     return m
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

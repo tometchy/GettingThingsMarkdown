@@ -920,4 +920,13 @@ verified), mounts and permit. Old record or later-generation stale
 checkpoint fails closed. No extraction/capture, semantic index approval,
 production activation or enrollment; native regression CI pending.
 
-PR #48 CI 46662151779 7/7, merged. Existing stage_runner now requires the current signed repair anchor, both stop proofs and exact checkpoint for optional Sync state restoration. It uses shared bounded parser, native Git checkout, explicit safe archive member writes, fsync and verified ready marker; rechecks witness and mount before reporting. No activation, no promotion of staging to separate live PVC. Real native reconnect uses the same restoration function; CI pending.
+PR #48 CI 46662151779 7/7, merged. Existing stage_runner now requires the current signed repair anchor, both stop proofs and exact checkpoint for optional Sync state restoration. It uses shared bounded parser, native Git checkout, explicit safe archive member writes, fsync and verified ready marker; rechecks witness and mount before reporting. No activation, no promotion of staging to separate live PVC. Real native reconnect uses the same restoration function; PR #49 CI 46695526358 7/7, merged.
+
+Stopped capture uses sync_checkpoint.py on the trusted source host with old
+Sync LVM inventory, signed current freeze + namespace marker and two stop
+proofs. Source RO full ext4/XFS on RO LVs, activation skip preserved, no
+alias/nested mounts, pinned FD. Shared bounded archive capture (home,
+marker, metadata only), exact raw Git tree, repeat source/witness checks
+before local CAS and after. No production remount orchestration, no push,
+acknowledgment, activation or deletion. Real native fixture uses same code
+with synthetic stop guard; actual LVM and capture regression CI pending.
