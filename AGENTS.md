@@ -65,6 +65,18 @@ in the same PR; use focused commits within that PR for reviewability.
   If CI is still running or failing, keep working in the same PR and
   report the real state. Do not leave conflict resolution to the owner.
 
+## Session handoff (owner workflow reminder, 2026-12-01)
+
+Keep work in substantial coherent PRs, but do not rely on an indefinitely
+long chat. When a session becomes large or context compression is likely,
+provide a copy-ready continuation prompt with repo, authoritative docs,
+exact current main/open PR and CI, completed work, unresolved risks and
+next prioritized step. Recheck all current GitHub facts in the new session.
+Warn around 50% context if an actual reliable meter is exposed; otherwise
+state that the percentage is unavailable and proactively hand off at a
+coherent checkpoint rather than inventing a number. The new session must
+inherit these repo rules, not only a transient chat summary.
+
 ## Maintainability without AI (owner decision, 2026-11-30)
 
 The owner must be able to understand, operate and debug GTMD without an

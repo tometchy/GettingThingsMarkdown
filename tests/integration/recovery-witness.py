@@ -313,7 +313,13 @@ class Tests(unittest.TestCase):
         result=final_anchor.finalize(self.w,TENANT,ch,a,b)
         self.assertTrue(result["refsChanged"])
         self.assertEqual(self.w.status(TENANT),before)
-        result=final_anchor.finalize(self.w,TENANT,ch,a,b,apply=True)
+        from witness_api import dispatch
+        with self.assertRaisesRegex(crypto.RecoveryError,"final_anchor_review_changed"):
+            dispatch(self.w,{"action":"frozen-anchor-commit","tenant":TENANT,"challenge":ch,
+                             "sync":a,"history":b,"expectedRefsDigest":"0"*64})
+        self.assertEqual(self.w.status(TENANT),before)
+        result=dispatch(self.w,{"action":"frozen-anchor-commit","tenant":TENANT,"challenge":ch,
+                                "sync":a,"history":b,"expectedRefsDigest":crypto.digest(a["payload"]["refs"])})
         after=self.w.status(TENANT)
         self.assertEqual(result["generation"],2)
         self.assertEqual(after["generation"],2)

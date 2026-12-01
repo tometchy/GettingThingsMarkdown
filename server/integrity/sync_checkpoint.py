@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
@@ -138,6 +139,7 @@ def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,tim
         require(guard()==binding,"checkpoint_source_binding_changed")
         require(current(api,public,tenant)==(anchor,snap),"checkpoint_state_changed")
         verify_state(home,files,expected,deadline-time.monotonic())
+        verify_worktree(repo,files,manifest[MAIN],deadline-time.monotonic(),sync_marker=True)
         require(guard()==binding and current(api,public,tenant)==(anchor,snap),
                 "checkpoint_source_or_witness_changed")
         return True
@@ -279,7 +281,36 @@ def host_capture(args):
                              args.recipient,home,files,guard,args.timeout)
 
 
+def replication_main(argv):
+    from startup_mounts import trusted_file
+    from witness_client import Client
+    p=argparse.ArgumentParser(description="Replicate a checkpoint between isolated stopped bare copies (development)")
+    for name in ("source","target","tenant","expected-refs-digest","engine-version","age-key",
+                 "endpoint","ca","cert","key","public-key"):
+        p.add_argument("--"+name,required=True)
+    p.add_argument("--timeout",type=int,default=86400)
+    p.add_argument("--apply-development",action="store_true",required=True)
+    a=p.parse_args(argv)
+    try:
+        require(os.geteuid()==0,"trusted_host_root_required")
+        for path in (a.ca,a.cert,a.key,a.public_key,a.age_key):
+            trusted_file(path)
+        for path in (a.key,a.age_key):
+            require(not Path(path).stat().st_mode&0o077,"insecure_host_credential")
+        require(a.timeout>0,"invalid_checkpoint_timeout")
+        api=Client(a.endpoint,a.ca,a.cert,a.key)
+        print(json.dumps(replicate_candidate(a.source,a.target,api,a.public_key,a.tenant,
+                         a.expected_refs_digest,a.engine_version,a.age_key,a.timeout),sort_keys=True))
+    except (RecoveryError,IntegrityError,OSError,ValueError,TypeError,KeyError) as exc:
+        print(json.dumps({"state":"blocked","reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError))
+                          else type(exc).__name__,"activationAllowed":False,"sourceDeletionAllowed":False}))
+        return 1
+    return 0
+
+
 def main():
+    if sys.argv[1:2]==["replicate"]:
+        return replication_main(sys.argv[2:])
     p=argparse.ArgumentParser(description="Stage a stopped native Sync checkpoint (development, no activation)")
     for name in ("source-inventory","mount-root","data-pvc-uid","repository","device-id","folder-id",
                  "engine-version","endpoint","ca","cert","key","public-key",

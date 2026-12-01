@@ -221,7 +221,45 @@ niezgodność natywnego stanu, nie uruchamiaj go. Nie omijaj limitów
 archiwum; brak jeszcze pełnej produkcyjnej procedury remount/capture
 po nieczystym wyłączeniu.
 
-## 10. Gdzie szukać w kodzie
+## 10. Replikacja i zatwierdzenie checkpointu (development)
+
+Dwie odizolowane kopie bare Git, obie na zatrzymanym, zweryfikowanym
+storage. Nie wskazuj aktywnych repozytoriów. Zapisany checkpoint musi być
+jedyną zmianą bezpośrednio względem bieżącego anchor.
+Digest oczekiwanego pełnego zestawu refs pochodzi z wyniku capture
+(oblicz przez recovery_crypto.digest na polu refs), nie z ręcznie
+wybranego commitu. Na zaufanym hoście:
+
+```bash
+PYTHONPATH=server/integrity python3 server/integrity/sync_checkpoint.py replicate \
+  --source "$ISOLATED_A" --target "$ISOLATED_B" --tenant "$TENANT" \
+  --expected-refs-digest "$REVIEWED_REFS_DIGEST" \
+  --engine-version "$ENGINE_VERSION" --age-key "$AGE_KEY" \
+  --endpoint "$WITNESS_ENDPOINT" --ca "$WITNESS_CA" --cert "$WITNESS_CERT" \
+  --key "$WITNESS_KEY" --public-key "$WITNESS_PUBLIC" --apply-development
+```
+
+checkpoint_candidate_replicated nie oznacza zatwierdzenia. Porównaj
+refsDigest z wynikiem capture. checkpoint_replica_diverged oznacza
+zachowanie obu kopii i diagnozę, nigdy reset lub force push. W razie
+przerwy powtórz dokładnie ten sam transfer; jeśli anchor już się zmienił,
+sprawdź status zamiast powtarzać CAS.
+
+Istniejące prywatne mTLS API:
+- frozen-anchor-challenge (tenant, action): pobierz podpisany challenge.
+- Na każdym niezależnym hoście użyj istniejącego replica_evidence.py
+  attest z tym samym challenge, osobnym kluczem i właściwym repo/role/cloud.
+- frozen-anchor-commit (tenant, action, challenge, sync, history,
+  expectedRefsDigest): zatwierdza tylko zgodne podpisane skany i dokładny
+  przeglądnięty digest w bieżącym frozen witness. W razie niejednoznacznej
+  odpowiedzi odczytaj status, sprawdź generację, previousDigest i refsDigest.
+  Nie wysyłaj nowego challenge w celu ślepego powtórzenia tej samej generacji.
+
+Stan nadal frozen; nie ma zezwolenia na start ani usunięcie źródła.
+Lokalna ścieżka replikacji nie zastępuje niezależnego physical binding
+obu providerów; zdalna orkiestracja i próba produkcyjna są otwarte.
+
+## 11. Gdzie szukać w kodzie
 
 | Obszar | Plik |
 | --- | --- |
@@ -244,7 +282,7 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
-## 11. Granice obecnej implementacji
+## 12. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
 domyślnie nie sprawdza working tree; jawne zachowanie bajtów nie dowodzi ich poprawności ani zgodności natywnego indeksu. Nie wykonuje transferu bez jawnej opcji staging, nie

@@ -930,3 +930,5 @@ marker, metadata only), exact raw Git tree, repeat source/witness checks
 before local CAS and after. No production remount orchestration, no push,
 acknowledgment, activation or deletion. Real native fixture uses same code
 with synthetic stop guard; actual LVM and capture regression CI pending.
+
+PR #50 merged with CI 46723913508 6/7: new native capture and RO LVM tests passed, unrelated optional LFS smoke failed. Reviewed checkpoint replication is a one-shot operation between already isolated bare copies, requires current frozen witness and exact reviewed refs, single direct tenant child and only checkpoint blob change. Fetch object without refs, CAS then full scan and decrypt comparison, no acknowledgment. Coordinator mTLS exposes frozen-anchor-challenge and frozen-anchor-commit (explicit expectedRefsDigest) via existing frozen anchor transaction and two independently signed scan proofs. Retention and fence unchanged. Native fixture uses actual witness transaction and real Git/keys, synthetic physical stop evidence. CI pending; no remote physical binding or activation.

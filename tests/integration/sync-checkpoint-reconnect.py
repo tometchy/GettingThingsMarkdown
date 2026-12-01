@@ -237,9 +237,9 @@ def verify_scaffolding_contract(root):
 def seal_fixture_checkpoint(root,server,repo):
     # The same bounded capture primitive as the trusted host. The fixture
     # supplies a stopped process guard rather than real PVC/LVM bindings.
-    from sync_checkpoint import stage_stopped, load
+    from sync_checkpoint import stage_stopped, load, replicate_candidate
     from sync_checkpoint_state import describe_archive, engine_version
-    from recovery_crypto import digest, sign
+    from recovery_crypto import digest, sign, verify, RecoveryError
     def guard():
         require(server.process is None,"checkpoint_requires_stopped_engine")
         return {"stopped":True}
@@ -247,31 +247,62 @@ def seal_fixture_checkpoint(root,server,repo):
     for key in keys:
         run("age-keygen","-o",str(key))
     recipients=[run("age-keygen","-y",str(key)).decode().strip() for key in keys]
-    key,public=root/"witness.key",root/"witness.pub"
-    run("openssl","genpkey","-algorithm","ED25519","-out",str(key))
-    run("openssl","pkey","-in",str(key),"-pubout","-out",str(public))
+    from recovery_witness import Witness, config
+    from witness_api import dispatch
+    from replica_evidence import attest
+    import writer_fence as fence
+    signing,public_keys={},{}
+    for role in ("witness","sync","history"):
+        signing[role],public_keys[role]=root/(role+".key"),root/(role+".pub")
+        run("openssl","genpkey","-algorithm","ED25519","-out",str(signing[role]))
+        run("openssl","pkey","-in",str(signing[role]),"-pubout","-out",str(public_keys[role]))
+    public=public_keys["witness"]
     tenant="gtm-"+"a"*32
-    class Witness:
+    config_path=root/"witness-config.json"
+    config_path.write_text(json.dumps({"tenants":{tenant:{
+        role:{"cloud":role+"-cloud","sourceUrl":"https://"+role+".example.invalid/repo.git",
+              "publicKey":str(public_keys[role])} for role in ("sync","history")}}}))
+    now=[int(time.time())]
+    witness=Witness(root/"witness-state",config(config_path,signing["witness"]),
+                    signing["witness"],lambda:now[0])
+    witness.initialize(tenant)
+    class Client:
         def call(self,request):
-            require(request=={"action":"status","tenant":tenant},"unexpected_witness_request")
-            return self.state
-        def anchor(self,generation,previous,manifest):
-            body={"schema":1,"kind":"generation","tenant":tenant,
-                  "generation":generation,"previousDigest":previous,
-                  "refsDigest":digest(manifest),"committedUnix":int(time.time())}
-            self.state={"generation":generation,"anchor":sign(body,key),
-                        "anchorDigest":digest(body),"refs":manifest,"trustDigest":"f"*64,"retentionDigest":"d"*64,
-                        "repair":None,"challenge":None,
-                        "writerFence":{"phase":"frozen","epoch":1,
-                                       "freeze":{"plan":None,"proofs":{"sync":{},"history":{}}}}}
-    api=Witness()
-    api.anchor(1,None,refs(repo))
-    # Start from an empty committed main and recover bytes that were never
-    # committed by the stopped encrypted receiver, using the same operator CLI primitive.
+            return dispatch(witness,request)
+    api=Client()
+    def call(action,**fields):
+        return api.call({"action":action,"tenant":tenant,**fields})
+    def scan_pair(ch,a,b):
+        return tuple(attest(p,ch,public,signing[role],tenant,role,role+"-cloud",
+                            clock=lambda:now[0],timeout=60)
+                     for p,role in ((a,"sync"),(b,"history")))
     from diagnose_replicas import diagnose, stage_candidate
     old=refs(repo)
     history=root/"old-history.git"
     stage_rebuild(str(repo),history,old,60)
+    ch=call("challenge",kind="anchor",targetRole=None,targetPvcUid=None)
+    first,second=scan_pair(ch,repo,history)
+    call("anchor",sync=first,history=second)
+    fence.enroll(witness,tenant,{
+        "sync":{"podUid":"sync-pod","nodeUid":"sync-node","pvcUids":["sync-data","sync-live"]},
+        "history":{"podUid":"history-pod","nodeUid":"history-node","pvcUids":["history-data"]}})
+    freeze=verify(call("freeze-writers",incident="ci-native-checkpoint"),public)
+    now[0]=freeze["notBeforeUnix"]
+    for role in ("sync","history"):
+        proof={"schema":1,"kind":"writer_stopped","tenant":tenant,"role":role,
+               "challengeDigest":digest(freeze),"identity":freeze["writers"][role],
+               "epoch":freeze["epoch"],"processesStopped":True,"writeAccessRevoked":True,
+               "oldVolumesIsolated":True,"method":"trusted_host_runtime",
+               "evidenceDigest":"a"*64,"verifiedUnix":now[0]}
+        call("confirm-writer-stop",role=role,evidence=sign(proof,signing[role]))
+    def finalize(a,b,manifest):
+        ch=call("frozen-anchor-challenge")
+        first,second=scan_pair(ch,a,b)
+        return call("frozen-anchor-commit",challenge=ch,sync=first,history=second,
+                    expectedRefsDigest=digest(manifest))
+    # Actual witness transactions, actual independent Git scans and distinct
+    # keys. Physical stop proofs remain fixture assertions, not provider proof.
+    # Preserve uncommitted ciphertext using the same operator CLI primitive.
     plan=diagnose(repo,history,api,public,tenant)
     staged=root/"preserved-sync.git"
     result=stage_candidate(repo,history,api,public,tenant,staged,
@@ -281,7 +312,8 @@ def seal_fixture_checkpoint(root,server,repo):
     confirmed=root/"preserved-history.git"
     stage_rebuild(str(staged),confirmed,refs(staged),60)
     require(refs(staged)==refs(confirmed),"preserved_replica_mismatch")
-    api.anchor(2,api.state["anchorDigest"],refs(staged))
+    require(finalize(staged,confirmed,refs(staged))["generation"]==2,
+            "preservation_anchor_failed")
     repo=staged
     print("PASS: stopped native receiver's uncommitted ciphertext preserved in isolated Git",flush=True)
     engine=engine_version()
@@ -290,9 +322,47 @@ def seal_fixture_checkpoint(root,server,repo):
     require(candidate["state"]=="checkpoint_candidate_staged"
             and candidate["acknowledged"] is False
             and candidate["activationAllowed"] is False,"unexpected_checkpoint_authority")
-    rebuilt=root/"rebuilt.git"
-    stage_rebuild(str(repo),rebuilt,candidate["refs"],60)
-    api.anchor(3,api.state["anchorDigest"],candidate["refs"])
+    rebuilt=confirmed
+    before=call("status")
+    ch=call("frozen-anchor-challenge")
+    first,second=scan_pair(ch,repo,rebuilt)
+    def reject(reason,fn):
+        try:
+            fn()
+        except RecoveryError as exc:
+            require(str(exc)==reason,"unexpected_rejection_"+str(exc))
+        else:
+            raise RuntimeError("expected_rejection_"+reason)
+    reject("replicas_disagree",lambda:call("frozen-anchor-commit",challenge=ch,
+           sync=first,history=second,expectedRefsDigest=digest(candidate["refs"])))
+    reject("checkpoint_candidate_review_changed",lambda:replicate_candidate(
+           repo,rebuilt,api,public,tenant,"0"*64,engine,keys[1],60))
+    require(call("status")==before and refs(rebuilt)==before["refs"],
+            "unreplicated_candidate_changed_anchor")
+    divergent=root/"divergent.git"
+    stage_rebuild(str(rebuilt),divergent,before["refs"],60)
+    run("git","--git-dir",str(divergent),"update-ref","refs/heads/main",
+        candidate["refs"]["refs/heads/gtm-tenant"])
+    reject("checkpoint_replica_diverged",lambda:replicate_candidate(
+           repo,divergent,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+    replicated=replicate_candidate(repo,rebuilt,api,public,tenant,
+                                   digest(candidate["refs"]),engine,keys[1],60)
+    require(replicated["acknowledged"] is False and call("status")==before,
+            "replication_must_not_anchor")
+    require(replicate_candidate(repo,rebuilt,api,public,tenant,
+                                digest(candidate["refs"]),engine,keys[1],60)==replicated,
+            "replication_retry_mismatch")
+    ch=call("frozen-anchor-challenge")
+    first,second=scan_pair(ch,repo,rebuilt)
+    reject("final_anchor_review_changed",lambda:call("frozen-anchor-commit",challenge=ch,
+           sync=first,history=second,expectedRefsDigest="0"*64))
+    committed=call("frozen-anchor-commit",challenge=ch,sync=first,history=second,
+                   expectedRefsDigest=digest(candidate["refs"]))
+    require(committed["generation"]==3 and committed["activationAllowed"] is False
+            and call("status")["writerFence"]==before["writerFence"],
+            "checkpoint_anchor_failed")
+    reject("final_anchor_challenge_stale",lambda:call("frozen-anchor-commit",challenge=ch,
+           sync=first,history=second,expectedRefsDigest=digest(candidate["refs"])))
     first=load(repo,api,public,tenant,engine,keys[0])
     second=load(rebuilt,api,public,tenant,engine,keys[1])
     require(first==second and describe_archive(second,engine)==candidate["checkpoint"],
