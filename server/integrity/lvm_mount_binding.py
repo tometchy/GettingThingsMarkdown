@@ -161,5 +161,24 @@ def main():
     return 0
 
 
+def verify_capture_mount(path,state,raw):
+    """A previously fenced source can only be inspected on a whole RO LV.
+
+    Neither a read-only bind of a writable filesystem nor an ordinary
+    writable LV is a valid source. Do not mount or alter LVM here.
+    """
+    require(state["active"] and state["readOnly"] and state["activationSkip"]
+            and state["device"],"checkpoint_source_lvm_not_read_only")
+    entries=mount_entries(raw)
+    m=check_mount(path,entries,readonly=True)
+    require(m["root"]=="/" and m["filesystem"] in ("ext4","xfs")
+            and m["device"]==state["device"] and "ro" in m["super"]
+            and sum(e["device"]==m["device"] for e in entries)==1,
+            "checkpoint_source_mount_mismatch")
+    reject_nested(path,entries)
+    return m
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
+

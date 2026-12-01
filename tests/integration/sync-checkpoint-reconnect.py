@@ -234,22 +234,15 @@ def verify_scaffolding_contract(root):
         raise RuntimeError("missing_ciphertext_accepted")
 
 
-def seal_fixture_checkpoint(root,server,repo,metadata):
-    # Synthetic fixture only: no live DB, no plaintext archive on disk.
-    # In production archive paths, capacity, capture fencing and extraction
-    # need their own independently verified contract.
-    from sync_checkpoint import stage, load
+def seal_fixture_checkpoint(root,server,repo):
+    # The same bounded capture primitive as the trusted host. The fixture
+    # supplies a stopped process guard rather than real PVC/LVM bindings.
+    from sync_checkpoint import stage_stopped, load
+    from sync_checkpoint_state import describe_archive, engine_version
     from recovery_crypto import digest, sign
-    require(server.process is None,"checkpoint_requires_stopped_engine")
-    archive=io.BytesIO()
-    with tarfile.open(fileobj=archive,mode="w:gz") as tar:
-        tar.add(server.home,arcname="home")
-        tar.add(server.files/".stfolder",arcname="marker")
-        raw=json.dumps(metadata,sort_keys=True).encode()
-        member=tarfile.TarInfo("metadata.json")
-        member.size=len(raw)
-        member.mode=0o600
-        tar.addfile(member,io.BytesIO(raw))
+    def guard():
+        require(server.process is None,"checkpoint_requires_stopped_engine")
+        return {"stopped":True}
     keys=[root/"age-a",root/"age-b"]
     for key in keys:
         run("age-keygen","-o",str(key))
@@ -291,14 +284,19 @@ def seal_fixture_checkpoint(root,server,repo,metadata):
     api.anchor(2,api.state["anchorDigest"],refs(staged))
     repo=staged
     print("PASS: stopped native receiver's uncommitted ciphertext preserved in isolated Git",flush=True)
-    engine=run("syncthing","--version").decode().split()[1]
-    candidate=stage(repo,api,public,tenant,engine,recipients,archive.getvalue())
+    engine=engine_version()
+    candidate=stage_stopped(repo,api,public,tenant,engine,recipients,
+                            server.home,server.files,guard,60)
+    require(candidate["state"]=="checkpoint_candidate_staged"
+            and candidate["acknowledged"] is False
+            and candidate["activationAllowed"] is False,"unexpected_checkpoint_authority")
     rebuilt=root/"rebuilt.git"
     stage_rebuild(str(repo),rebuilt,candidate["refs"],60)
     api.anchor(3,api.state["anchorDigest"],candidate["refs"])
     first=load(repo,api,public,tenant,engine,keys[0])
     second=load(rebuilt,api,public,tenant,engine,keys[1])
-    require(first==second==archive.getvalue(),"dual_checkpoint_payload_mismatch")
+    require(first==second and describe_archive(second,engine)==candidate["checkpoint"],
+            "dual_checkpoint_payload_mismatch")
     print("PASS: real stopped native home and metadata recovered through dual encrypted Git",flush=True)
     return rebuilt,second
 
@@ -320,7 +318,7 @@ def restore(root,server):
     for branch in ("gtm-tenant","gtm-vault","gtm-mail"):
         run(*args,"branch",branch)
     if encrypted:
-        rebuilt,payload=seal_fixture_checkpoint(root,server,repo,metadata)
+        rebuilt,payload=seal_fixture_checkpoint(root,server,repo)
     else:
         manifest=refs(repo)
         stage_rebuild(str(repo),rebuilt,manifest,60)
