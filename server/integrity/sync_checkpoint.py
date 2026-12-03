@@ -13,11 +13,12 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 
-from git_integrity import IntegrityError, refs
+from git_integrity import IntegrityError, refs, scan, git as transfer_git
 from recovery_crypto import RecoveryError, canonical, decode, digest, read
 from sync_checkpoint_state import capture_archive, verify_state, engine_version
 from worktree_integrity import verify as verify_worktree
@@ -138,6 +139,7 @@ def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,tim
         require(guard()==binding,"checkpoint_source_binding_changed")
         require(current(api,public,tenant)==(anchor,snap),"checkpoint_state_changed")
         verify_state(home,files,expected,deadline-time.monotonic())
+        verify_worktree(repo,files,manifest[MAIN],deadline-time.monotonic(),sync_marker=True)
         require(guard()==binding and current(api,public,tenant)==(anchor,snap),
                 "checkpoint_source_or_witness_changed")
         return True
@@ -146,6 +148,68 @@ def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,tim
             "checkpoint_source_or_witness_changed")
     return {**result,"state":"checkpoint_candidate_staged","checkpoint":expected,
             "acknowledged":False,"sourceDeletionAllowed":False}
+
+
+def replicate_candidate(source,target,api,public,tenant,expected_digest,version,age_key,timeout=86400):
+    """Replicate exactly one reviewed checkpoint commit into a stopped bare copy.
+
+    Both paths must already be isolated by the trusted operator. This helper
+    does not establish physical independence, mount ownership or a fence.
+    Fetch objects without refs, then use one native all-ref CAS. Never
+    overwrite a divergent target, remove a ref, or push to a live writer.
+    """
+    source,target=Path(source),Path(target)
+    require(all(p.is_absolute() and p.resolve(strict=True)==p and p.is_dir()
+                for p in (source,target))
+            and not source.samefile(target) and source not in target.parents
+            and target not in source.parents,"checkpoint_replica_path_invalid")
+    require(all(git(p,"rev-parse","--is-bare-repository").strip()==b"true"
+                for p in (source,target)),"checkpoint_replica_must_be_bare")
+    anchor,snap=current(api,public,tenant)
+    base=snap["refs"]
+    candidate=refs(source)
+    require(digest(candidate)==expected_digest,"checkpoint_candidate_review_changed")
+    require(set(candidate)==set(base) and candidate[TENANT]!=base[TENANT]
+            and all(candidate[k]==base[k] for k in base if k!=TENANT),
+            "checkpoint_candidate_refs_invalid")
+    head=candidate[TENANT]
+    require(git(source,"rev-list","--parents","-n","1",head).decode().split()
+            ==[head,base[TENANT]],"checkpoint_candidate_parent_invalid")
+    require(git(source,"diff-tree","--no-commit-id","--name-only","-r","-z",
+                base[TENANT],head)==BLOB.encode()+b"\0","checkpoint_candidate_tree_invalid")
+    scan(source,candidate,timeout)
+    prospective={"tenant":tenant,"generation":anchor["generation"]+1,
+                 "previousDigest":digest(anchor),"refsDigest":digest(candidate)}
+    # Decrypt/validate the exact prospective binding, not merely an age header.
+    payload=read_at_anchor(source,prospective,candidate,tenant,version,age_key)
+    from sync_checkpoint_state import describe_archive
+    expected=describe_archive(payload,version)
+    before=refs(target)
+    require(before in (base,candidate),"checkpoint_replica_diverged")
+    scan(target,before,timeout)
+    def check():
+        require(current(api,public,tenant)==(anchor,snap) and refs(source)==candidate,
+                "checkpoint_replication_state_changed")
+    check()
+    if before==base:
+        # Exact object transfer only; no refspec destination or FETCH_HEAD.
+        transfer_git(target,"-c","fetch.fsckObjects=true","fetch","--no-tags",
+                     "--no-write-fetch-head","--",str(source),head,timeout=timeout)
+        require(refs(target)==base,"checkpoint_replica_changed")
+        require(git(target,"rev-parse",head+"^{commit}").decode().strip()==head,
+                "checkpoint_replica_object_missing")
+        check()
+        txn=["start"]+["verify "+name+" "+oid for name,oid in sorted(base.items()) if name!=TENANT]
+        txn+=["update "+TENANT+" "+head+" "+base[TENANT],"prepare","commit"]
+        git(target,"update-ref","--stdin",data=("\n".join(txn)+"\n").encode())
+    scan(target,candidate,timeout)
+    require(read_at_anchor(target,prospective,candidate,tenant,version,age_key)==payload,
+            "checkpoint_replica_payload_mismatch")
+    check()
+    require(refs(target)==candidate,"checkpoint_replica_changed")
+    return {"state":"checkpoint_candidate_replicated","generation":prospective["generation"],
+            "refsDigest":digest(candidate),"checkpoint":expected,"acknowledged":False,
+            "activationAllowed":False,"sourceDeletionAllowed":False}
 
 
 def host_capture(args):
@@ -217,7 +281,36 @@ def host_capture(args):
                              args.recipient,home,files,guard,args.timeout)
 
 
+def replication_main(argv):
+    from startup_mounts import trusted_file
+    from witness_client import Client
+    p=argparse.ArgumentParser(description="Replicate a checkpoint between isolated stopped bare copies (development)")
+    for name in ("source","target","tenant","expected-refs-digest","engine-version","age-key",
+                 "endpoint","ca","cert","key","public-key"):
+        p.add_argument("--"+name,required=True)
+    p.add_argument("--timeout",type=int,default=86400)
+    p.add_argument("--apply-development",action="store_true",required=True)
+    a=p.parse_args(argv)
+    try:
+        require(os.geteuid()==0,"trusted_host_root_required")
+        for path in (a.ca,a.cert,a.key,a.public_key,a.age_key):
+            trusted_file(path)
+        for path in (a.key,a.age_key):
+            require(not Path(path).stat().st_mode&0o077,"insecure_host_credential")
+        require(a.timeout>0,"invalid_checkpoint_timeout")
+        api=Client(a.endpoint,a.ca,a.cert,a.key)
+        print(json.dumps(replicate_candidate(a.source,a.target,api,a.public_key,a.tenant,
+                         a.expected_refs_digest,a.engine_version,a.age_key,a.timeout),sort_keys=True))
+    except (RecoveryError,IntegrityError,OSError,ValueError,TypeError,KeyError) as exc:
+        print(json.dumps({"state":"blocked","reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError))
+                          else type(exc).__name__,"activationAllowed":False,"sourceDeletionAllowed":False}))
+        return 1
+    return 0
+
+
 def main():
+    if sys.argv[1:2]==["replicate"]:
+        return replication_main(sys.argv[2:])
     p=argparse.ArgumentParser(description="Stage a stopped native Sync checkpoint (development, no activation)")
     for name in ("source-inventory","mount-root","data-pvc-uid","repository","device-id","folder-id",
                  "engine-version","endpoint","ca","cert","key","public-key",

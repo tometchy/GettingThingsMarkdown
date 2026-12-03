@@ -33,7 +33,7 @@ def challenge(w,tenant):
                      "targetRole":None,"targetPvcUid":None},w.key)
 
 
-def finalize(w,tenant,envelope,sync,history,*,apply=False):
+def finalize(w,tenant,envelope,sync,history,*,apply=False,expected_refs_digest=None):
     ch=verify(envelope,w.key,private=True)
     require(isinstance(ch,dict) and set(ch)=={"schema","kind","purpose","tenant","nonce",
             "generation","anchorDigest","previousRefs","trustDigest","epoch","freezeDigest",
@@ -58,6 +58,8 @@ def finalize(w,tenant,envelope,sync,history,*,apply=False):
         a=w.evidence(scan_state,"sync",sync)
         b=w.evidence(scan_state,"history",history)
         require(a==b,"replicas_disagree")
+        if expected_refs_digest is not None:
+            require(digest(a)==expected_refs_digest,"final_anchor_review_changed")
         require(all(now-e["payload"]["verifiedUnix"]<=EVIDENCE_AGE
                     for e in (sync,history)),"final_anchor_evidence_stale")
         # Identical checks and retention confirmation as normal anchor.

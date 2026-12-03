@@ -28,7 +28,10 @@ def dispatch(witness, data):
     operation = data.get("action")
     base = {"tenant", "action"}
     fields = {"status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
-              "anchor": {"sync", "history"}, "start-repair": {"evidence"},
+              "anchor": {"sync", "history"},
+              "frozen-anchor-challenge": set(),
+              "frozen-anchor-commit": {"challenge","sync","history","expectedRefsDigest"},
+              "start-repair": {"evidence"},
               "ticket": {"operation"}, "receipt": {"operation", "evidence"},
               "retire-attempt": {"operation", "evidence"},
               "abort": {"operation"}, "writer-permit": {"role","evidence"},
@@ -95,6 +98,16 @@ def dispatch(witness, data):
                 "anchorDigest": s["anchorDigest"], "anchor": s.get("anchor"), "repair": s["repair"],
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}
+    if operation == "frozen-anchor-challenge":
+        from frozen_anchor import challenge
+        return challenge(witness,tenant)
+    if operation == "frozen-anchor-commit":
+        from frozen_anchor import finalize
+        expected=data["expectedRefsDigest"]
+        require(isinstance(expected,str) and re.fullmatch(r"[a-f0-9]{64}",expected),
+                "invalid_final_anchor_review_digest")
+        return finalize(witness,tenant,data["challenge"],data["sync"],data["history"],
+                        apply=True,expected_refs_digest=expected)
     if operation == "challenge":
         return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"])
     if operation == "anchor":

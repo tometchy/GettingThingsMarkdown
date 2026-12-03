@@ -128,9 +128,17 @@ class Tests(unittest.TestCase):
         result=c.call({"tenant":TENANT,"action":"retention-intent-status",
                        "holdId":"b"*32,"pathDigest":"a"*64})
         self.assertFalse(result["purgeAllowed"])
-        for action in ("status","writer-permit","freeze-writers","anchor","ticket","reserve-retention"):
+        for action in ("status","writer-permit","freeze-writers","anchor","ticket","reserve-retention",
+                       "frozen-anchor-challenge","frozen-anchor-commit"):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 c.call({"tenant":TENANT,"action":action})
+
+    def test_frozen_anchor_commit_requires_explicit_review_digest(self):
+        c=self.connect("coordinator")
+        for value in (None,"bad","0"*63):
+            with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
+                c.call({"tenant":TENANT,"action":"frozen-anchor-commit",
+                        "challenge":{},"sync":{},"history":{},"expectedRefsDigest":value})
 
     def test_no_remote_genesis_or_activation(self):
         c=self.connect("coordinator")
