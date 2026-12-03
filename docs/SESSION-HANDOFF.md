@@ -18,6 +18,8 @@ Sprawdź aktualny main, wszystkie otwarte PR-y, ich dokładne head SHA, konflikt
 
 ## 2. Aktualny stan prac — punkt kontrolny 2026-12-03
 
+- Aktualny main przed dokumentacyjnym PR: 3b8cdb6b45eaae0d6236fb2ddabe949446c68a02. PR #55 został już scalony, ale końcowe CI [47112122671](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47112122671) zakończyło się 6/7; test SIGKILL w images nadal FAIL. Pierwszy priorytet implementacji: odczytać logi końcowego head dbf432b5d78d10fdcb5c6bf728a2ef7471ccdb58 i naprawić regresję. Nie traktować #55 jako potwierdzonego crash recovery. PR dokumentacyjny zapisuje wyłącznie obowiązek podawania gotowego promptu przy każdej rekomendacji nowej sesji.
+
 - Main przed kolejnym PR: 39d939a2f11ba40699e1d6b9ee00daca73f8b994. PR #54 scalony, head 8e2f754d7074ee654a590ccbe60631a24f4f00b4, CI [47109292507](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47109292507) 7/7. Poprawiona regresja #53 (6/7) — natywny lock dopiero w chwili update-ref, oba mieszane manifesty blokowane, fsck bez zmian, bezpieczne wyjątki Git.
 - Aktywny przyrost `mvp/native-crash-checkpoint`: osobny prawdziwy SIGKILL Syncthing po idle i zatrzymaniu peerów, zachowanie starego home, pełny encrypted dual Git/witness/restore i stale reconnect; rzeczywisty SQLite WAL po nagłym wyjściu procesu i odczyt commitowanego rekordu na izolowanej kopii; parser blokuje osierocone lub nieprawidłowe sidecars. Jawne nativeIndexVerified=false w capture, replicate i przygotowaniu staging. PR #55 pierwszy head c1b165fcdf550c1d2fa6c9633d030a45a3453600, CI [47111614510](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47111614510): storage Git/age i SQLite WAL PASS, clean reconnect PASS, SIGKILL capture/dual Git/restore PASS do sprawdzenia starego home, potem FAIL original_native_home_changed_during_restore. Podejrzenie niezabitego workera po SIGKILL monitora; przyczyna niepotwierdzona. Drugi commit izoluje grupę procesów, zabija całą grupę, sprawdza brak żywych członków przez /proc i nie osłabia kontroli digest. Nowy head wymaga ponownego pełnego CI; sprawdź dokładny head i wyniki przed merge. Nie zmieniono cen, usług, formatu checkpointu ani zasad bezpieczeństwa.
 - #53–54: --preserve-uncommitted na dotychczasowej ścieżce capture RO; wspólny CAS main i checkpointu, replikacja obu bez pośredniego anchor, zachowanie źródeł. Brak gwarancji atomowości po utracie zasilania. #48–52: Git/age, RO LVM, native reconnect, świadectwa Witness (stop proofs w fixture syntetyczne), generation binding, startup record, frozen anchor, niezależne podpisy, pełne refs. #51 i #52 7/7.
@@ -70,6 +72,21 @@ Pilnuj długości kontekstu. Jeżeli masz wiarygodny licznik, alarmuj już przy 
 
 Przed przekazaniem pracy **zaktualizuj ten dokument w tym samym aktywnym PR**: zastąp sekcję 2 bieżącym stanem main, otwartych PR-ów i ich head SHA, wynikami CI, zakończonymi pracami, ryzykami i blokerami; uzgodnij sekcję 3 z aktualną specyfikacją. Zachowuj stałe zasady, nie doklejaj kolejnych kopii całego promptu. Nie zapisuj sekretów. Jeśli ostatnie wyniki CI pojawią się po zapisaniu stanu, nowa sesja musi sprawdzić je bezpośrednio w GitHub.
 
-Podaj użytkownikowi krótki prompt odwołujący się do tego dokumentu oraz ewentualnie otwartego PR-u, jeśli aktualizacja dokumentu nie jest jeszcze na main. Nie wymagaj kopiowania całej historii rozmowy.
+**Obowiązkowa decyzja właściciela (2026-12-03): zawsze, gdy rekomendujesz rozpoczęcie nowej sesji, w tej samej odpowiedzi podaj od razu kompletny prompt gotowy do skopiowania.** Nie odsyłaj do wcześniejszego promptu i nie czekaj na dodatkową prośbę. Najpierw zaktualizuj stan w tym dokumencie, a w prompcie wskaż otwarty PR, jeśli najnowsza wersja nie jest jeszcze na main. Prompt ma zachować wszystkie dotychczasowe zasady, w tym obowiązek podawania kolejnego promptu. Nie wymagaj kopiowania całej historii rozmowy.
+
+### Gotowy wzorzec promptu
+
+```text
+Kontynuuj implementację GettingThingsMarkdown:
+https://github.com/tometchy/GettingThingsMarkdown
+
+Przeczytaj w całości AGENTS.md oraz docs/SESSION-HANDOFF.md i wykonuj wszystkie zawarte w nich instrukcje. Sprawdź również otwarte PR-y, ponieważ najnowsza wersja dokumentu może znajdować się jeszcze w niescalonym PR-ze.
+
+Pracuj bezpośrednio w repozytorium. Kontynuuj implementację zgodnie z aktualnym stanem prac i wszystkimi zapisanymi zasadami.
+
+Pilnuj długości kontekstu. Przed przejściem do kolejnej sesji zaktualizuj docs/SESSION-HANDOFF.md. Zawsze, gdy rekomendujesz rozpoczęcie nowej sesji, w tej samej odpowiedzi podaj kompletny prompt gotowy do skopiowania, umożliwiający płynną kontynuację prac z zachowaniem wszystkich dotychczasowych ustaleń.
+```
+
+Uzupełnij wzorzec o bieżący PR, jeśli istnieje. Nie zmieniaj stałych zasad.
 
 **Kontynuuj implementację.**
