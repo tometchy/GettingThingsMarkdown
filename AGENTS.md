@@ -84,6 +84,16 @@ state that the percentage is unavailable and proactively hand off at a
 coherent checkpoint rather than inventing a number. The new session must
 inherit these repo rules, not only a transient chat summary.
 
+**Mandatory owner instruction (2026-12-03):** Every time you recommend
+starting a new session, include the complete, ready-to-copy continuation
+prompt in that very same user-facing response. Do not merely refer to a
+previous prompt or tell the owner to reuse it. The prompt must identify
+this repository, require reading AGENTS.md and docs/SESSION-HANDOFF.md,
+checking open PRs for the newest handoff, working directly in the repo,
+and preserving all repository rules, including this mandatory prompt
+requirement. Update the handoff first; include the active PR reference
+when applicable. No additional request from the owner is needed.
+
 ## Maintainability without AI (owner decision, 2026-11-30)
 
 The owner must be able to understand, operate and debug GTMD without an
