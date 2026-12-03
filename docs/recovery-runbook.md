@@ -237,7 +237,9 @@ może pominąć WAL. Próba natywnego odzyskania tylko na odizolowanej
 kopii, bez uruchomienia produkcyjnej synchronizacji. `nativeIndexVerified=false`
 pozostaje jawne nawet przy prawidłowych hashach. Test deweloperski SIGKILL
 jest uruchamiany w CI w izolacji `--network none`, oba peery zatrzymane
-przed awarią; nie dowodzi bezpieczeństwa podczas aktywnego zapisu.
+przed awarią; test zabija całą prywatną grupę procesów Syncthing i sprawdza
+brak żywych procesów w /proc. Samo zakończenie monitora nie dowodzi
+zatrzymania silnika. To test fixture, nie produkcyjny fencing; nie dowodzi bezpieczeństwa podczas aktywnego zapisu.
 
 ## 10. Replikacja i zatwierdzenie checkpointu (development)
 

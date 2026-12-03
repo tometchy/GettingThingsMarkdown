@@ -48,6 +48,29 @@ def isolated():
     require({name for _,name in socket.if_nameindex()}=={"lo"},"network_none_required")
 
 
+def live_group_members(group):
+    # /proc/<pid>/stat: after the final ')' the fields are state, ppid,
+    # pgrp, session. Ignore zombies: they cannot write or hold sockets.
+    members=[]
+    for path in Path("/proc").iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            fields=(path/"stat").read_text().rsplit(")",1)[1].split()
+        except (FileNotFoundError,ProcessLookupError):
+            continue
+        if int(fields[2])==group and fields[0] not in ("Z","X"):
+            members.append(int(path.name))
+    return members
+
+
+def wait_group_stopped(group, timeout=30):
+    deadline=time.monotonic()+timeout
+    while live_group_members(group):
+        require(time.monotonic()<deadline,"native_process_group_not_stopped")
+        time.sleep(0.05)
+
+
 class Device:
     def __init__(self, root, name, port):
         self.name=name
@@ -112,7 +135,7 @@ class Device:
             self.process=subprocess.Popen(["syncthing","serve","--home="+str(self.home),
                  "--no-browser","--no-restart","--no-upgrade","--no-port-probing",
                  "--gui-address=http://127.0.0.1:"+str(self.gui),"--gui-apikey="+self.key],
-                 stdin=subprocess.DEVNULL,stdout=log,stderr=log)
+                 stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
         wait("device_start_"+self.name,
              lambda:self.api("system/status")["myID"]==self.id,[self],60)
 
@@ -123,6 +146,7 @@ class Device:
         require(child.poll() is None,"device_exited_before_checkpoint")
         self.api("system/shutdown",post=True)
         require(child.wait(timeout=30)==0,"unclean_device_shutdown")
+        wait_group_stopped(child.pid)
         self.process=None
 
     def crash(self):
@@ -130,15 +154,25 @@ class Device:
         # concurrent process with this Device ID. No graceful shutdown.
         child=self.process
         require(child is not None and child.poll() is None,"device_not_running_for_crash")
-        child.kill()
+        require(os.getpgid(child.pid)==child.pid,"invalid_native_process_group")
+        require(child.pid in live_group_members(child.pid),"native_process_group_missing")
+        # Syncthing can have a monitor and a worker even with --no-restart.
+        # Kill the whole private fixture group, not just the Popen leader.
+        os.killpg(child.pid,signal.SIGKILL)
         require(child.wait(timeout=30)==-signal.SIGKILL,"device_not_killed")
+        wait_group_stopped(child.pid)
         self.process=None
 
     def cleanup(self):
         if self.process is not None:
-            if self.process.poll() is None:
-                self.process.kill()
-            self.process.wait(timeout=10)
+            child=self.process
+            if live_group_members(child.pid):
+                try:
+                    os.killpg(child.pid,signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            child.wait(timeout=10)
+            wait_group_stopped(child.pid,10)
             self.process=None
 
     def local(self,name):
@@ -612,7 +646,7 @@ def experiment(root,devices):
         require(os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1",
                 "crash_requires_encrypted_checkpoint")
         server.crash()
-        print("PASS: native receiver killed with SIGKILL after deletion, both peers stopped",flush=True)
+        print("PASS: entire native receiver process group killed with SIGKILL, both peers stopped",flush=True)
     else:
         server.stop()
     print("PASS: original encrypted index contains a live version and deletion tombstone; stale device stopped",flush=True)
