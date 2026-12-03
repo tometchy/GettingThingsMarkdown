@@ -120,6 +120,14 @@ def parse_archive(payload, version):
                 and "index-v2/main.db" in databases
                 and any(re.fullmatch(r"index-v2/folder\.[^/]+\.db",name) for name in databases),
                 "checkpoint_native_index_missing")
+        # A stopped crash image may legitimately include SQLite sidecars.
+        # Preserve them byte-for-byte; never open the source database or
+        # silently discard a WAL. An orphan or directory sidecar is not a
+        # valid complete image. This is structural, not semantic validation.
+        for name,row in groups["home"].items():
+            if name.startswith("index-v2/") and name.endswith((".db-wal",".db-shm",".db-journal")):
+                require(row[0] is False and name.rsplit("-",1)[0] in databases,
+                        "checkpoint_orphan_or_invalid_sqlite_sidecar")
         expected=description({"engineVersion":version,"homeDigest":digest(groups["home"]),
                               "markerDigest":digest(groups["marker"]),
                               "filesDigest":digest(metadata)})

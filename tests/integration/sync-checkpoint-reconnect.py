@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import shutil
 import socket
 import stat
@@ -122,6 +123,15 @@ class Device:
         require(child.poll() is None,"device_exited_before_checkpoint")
         self.api("system/shutdown",post=True)
         require(child.wait(timeout=30)==0,"unclean_device_shutdown")
+        self.process=None
+
+    def crash(self):
+        # The fixture has no external network, no live tenant and no
+        # concurrent process with this Device ID. No graceful shutdown.
+        child=self.process
+        require(child is not None and child.poll() is None,"device_not_running_for_crash")
+        child.kill()
+        require(child.wait(timeout=30)==-signal.SIGKILL,"device_not_killed")
         self.process=None
 
     def cleanup(self):
@@ -597,10 +607,22 @@ def experiment(root,devices):
          not server.connected(active) and not server.connected(stale) and server.idle(),[server])
     baseline={name:server.local(name) for name in (live,gone)}
     require(valid(baseline[live]) and valid(baseline[gone],True),"invalid_checkpoint_baseline")
-    server.stop()
+    crash=os.environ.get("GTMD_TEST_CRASH_CHECKPOINT")=="1"
+    if crash:
+        require(os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1",
+                "crash_requires_encrypted_checkpoint")
+        server.crash()
+        print("PASS: native receiver killed with SIGKILL after deletion, both peers stopped",flush=True)
+    else:
+        server.stop()
     print("PASS: original encrypted index contains a live version and deletion tombstone; stale device stopped",flush=True)
-
+    # Pin the complete native home, including any WAL/SHM/journal, before
+    # capturing. No write-capable SQLite connection to the original.
+    from sync_checkpoint_state import tree_digest
+    original=tree_digest(server.home,time.monotonic()+60)
     metadata=restore(root,server)
+    require(tree_digest(root/"old-server-home",time.monotonic()+60)==original,
+            "original_native_home_changed_during_restore")
     # The only instance of this Device ID is the restored one.
     server.start()
     wait("restored_index_idle",server.idle,[server])
@@ -622,8 +644,10 @@ def experiment(root,devices):
     require({name:server.local(name) for name in (live,gone)}==baseline,
             "stale_peer_changed_anchored_index")
     verify_bytes(server.files,metadata,after_scan=True)
+    require(tree_digest(root/"old-server-home",time.monotonic()+60)==original,
+            "original_native_home_changed_during_reconnect")
     isolated()
-    print(json.dumps({"state":"checkpoint_reconnect_verified","liveVersions":1,
+    print(json.dumps({"state":"checkpoint_reconnect_verified","shutdown":"sigkill" if crash else "clean","liveVersions":1,
          "deletionTombstones":1,"stalePeersReconnected":1,"activationAllowed":False}),flush=True)
 
 

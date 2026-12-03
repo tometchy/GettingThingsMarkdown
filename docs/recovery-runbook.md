@@ -229,7 +229,15 @@ oznaczają zatrzymanie operacji. Sprawdź findmnt, lvs i inventory.
 checkpoint_capture_changed lub checkpoint_home_mismatch oznacza
 niezgodność natywnego stanu, nie uruchamiaj go. Nie omijaj limitów
 archiwum; brak jeszcze pełnej produkcyjnej procedury remount/capture
-po nieczystym wyłączeniu.
+po nieczystym wyłączeniu. Po awarii zachowaj cały native home, w tym
+SQLite .db-wal, .db-shm i .db-journal. `checkpoint_orphan_or_invalid_sqlite_sidecar`
+oznacza niekompletny lub nieprawidłowy zestaw — nie usuwaj plików dla
+przejścia walidacji. Nie używaj SQLite immutable=1 na brudnej bazie;
+może pominąć WAL. Próba natywnego odzyskania tylko na odizolowanej
+kopii, bez uruchomienia produkcyjnej synchronizacji. `nativeIndexVerified=false`
+pozostaje jawne nawet przy prawidłowych hashach. Test deweloperski SIGKILL
+jest uruchamiany w CI w izolacji `--network none`, oba peery zatrzymane
+przed awarią; nie dowodzi bezpieczeństwa podczas aktywnego zapisu.
 
 ## 10. Replikacja i zatwierdzenie checkpointu (development)
 

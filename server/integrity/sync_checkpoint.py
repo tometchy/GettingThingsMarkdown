@@ -69,7 +69,7 @@ def stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check,
                                   "Encrypted native Sync checkpoint candidate",check,
                                   main_candidate=main_candidate)
     return {"generation":anchor["generation"]+1,"refs":expected,
-            "checkpointCommit":commit,"activationAllowed":False}
+            "checkpointCommit":commit,"nativeIndexVerified":False,"activationAllowed":False}
 
 
 def load(repo, api, public, tenant, version, age_key):
@@ -224,6 +224,7 @@ def replicate_candidate(source,target,api,public,tenant,expected_digest,version,
     require(refs(target)==candidate,"checkpoint_replica_changed")
     return {"state":"checkpoint_candidate_replicated","generation":prospective["generation"],
             "refsDigest":digest(candidate),"checkpoint":expected,"acknowledged":False,
+            "nativeIndexVerified":False,
             "activationAllowed":False,"sourceDeletionAllowed":False}
 
 
