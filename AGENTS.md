@@ -67,6 +67,13 @@ in the same PR; use focused commits within that PR for reviewability.
 
 ## Session handoff (owner workflow reminder, 2026-12-01)
 
+The copy-ready continuation instructions and latest session checkpoint live in
+[docs/SESSION-HANDOFF.md](docs/SESSION-HANDOFF.md). Read this file when starting
+a continuation session and update its checkpoint in the same active PR before
+handing work to a new session. Keep the durable rules; replace stale status,
+exact heads, CI evidence, blockers and next steps rather than accumulating
+old prompts. Always verify the actual repository after reading it.
+
 Keep work in substantial coherent PRs, but do not rely on an indefinitely
 long chat. When a session becomes large or context compression is likely,
 provide a copy-ready continuation prompt with repo, authoritative docs,
