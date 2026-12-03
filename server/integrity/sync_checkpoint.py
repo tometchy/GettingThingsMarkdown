@@ -25,7 +25,8 @@ from worktree_integrity import verify as verify_worktree
 from diagnose_replicas import prepare_worktree_commit
 from recovery_witness import require
 
-from anchored_git import MAIN, TENANT, command, git, current, anchored_manifest, encrypt, stage_blob
+from anchored_git import (MAIN, TENANT, command, git, current, anchored_manifest,
+                          encrypt, stage_blob, publish_existing_refs)
 BLOB = "sync-checkpoint.v1.age"
 # Development limit; production needs measured, bounded streaming chunks.
 MAX_PAYLOAD = 32 * 1024 * 1024
@@ -215,12 +216,7 @@ def replicate_candidate(source,target,api,public,tenant,expected_digest,version,
         require(all(git(target,"rev-parse",oid+"^{commit}").decode().strip()==oid
                     for oid in changed.values()),"checkpoint_replica_object_missing")
         check()
-        txn=["start"]
-        for name,oid in sorted(base.items()):
-            txn.append("update "+name+" "+changed[name]+" "+oid
-                       if name in changed else "verify "+name+" "+oid)
-        txn+=["prepare","commit"]
-        git(target,"update-ref","--stdin",data=("\n".join(txn)+"\n").encode())
+        publish_existing_refs(target,base,candidate)
     scan(target,candidate,timeout)
     require(read_at_anchor(target,prospective,candidate,tenant,version,age_key)==payload,
             "checkpoint_replica_payload_mismatch")

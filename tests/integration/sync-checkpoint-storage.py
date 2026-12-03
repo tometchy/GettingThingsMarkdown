@@ -200,6 +200,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(refs(self.repo),before)
         self.assertEqual((home/"index-v2"/"main.db").read_bytes(),b"changed")
 
+    def test_strict_checkpoint_replication_preserves_main(self):
+        from git_integrity import stage_rebuild
+        home,files=self.stopped_source()
+        version=cp.engine_version()
+        before=refs(self.repo)
+        target=self.root/"strict-target.git"
+        stage_rebuild(str(self.repo),target,before,60)
+        out=cp.stage_stopped(self.repo,self.api,self.pub,self.api.tenant,
+                            version,self.recipients,home,files,lambda:{"mountId":1},60)
+        self.assertFalse(out["mainChanged"])
+        self.assertEqual(out["refs"][cp.MAIN],before[cp.MAIN])
+        reviewed=digest(out["refs"])
+        cp.replicate_candidate(self.repo,target,self.api,self.pub,self.api.tenant,
+                               reviewed,version,self.keys[1],60)
+        self.assertEqual(refs(target),out["refs"])
+        self.assertEqual(self.api.state,self.base)
+        self.anchor(2,self.base["anchorDigest"],out["refs"])
+        self.assertEqual(self.load(target,self.keys[1],version),
+                         self.load(self.repo,self.keys[0],version))
+
     def test_unfrozen_and_divergent_main_rejected(self):
         self.api.state["writerFence"]["phase"]="open"
         with self.assertRaisesRegex(RecoveryError,"migration_requires_frozen_anchor"):

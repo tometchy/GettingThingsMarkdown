@@ -327,6 +327,21 @@ def seal_fixture_checkpoint(root,server,repo):
     else:
         raise RuntimeError("changed_guard_not_rejected")
     require(refs(staged)==old,"failed_combined_capture_published_refs")
+    # Native Git lock failure during prepare must not publish either ref.
+    lock=staged/"refs/heads/gtm-tenant.lock"
+    lock.parent.mkdir(parents=True,exist_ok=True)
+    lock.touch(exist_ok=False)
+    try:
+        try:
+            stage_stopped(staged,api,public,tenant,engine,recipients,
+                          server.home,server.files,guard,60,preserve_uncommitted=True)
+        except RecoveryError as exc:
+            require(str(exc)=="git_update_ref_exit_128","unexpected_source_lock_error")
+        else:
+            raise RuntimeError("locked_source_ref_was_published")
+        require(refs(staged)==old,"source_lock_partial_publication")
+    finally:
+        lock.unlink()
     candidate=stage_stopped(staged,api,public,tenant,engine,recipients,
                             server.home,server.files,guard,60,preserve_uncommitted=True)
     require(candidate["state"]=="checkpoint_candidate_staged"
@@ -362,6 +377,16 @@ def seal_fixture_checkpoint(root,server,repo):
     run("git","--git-dir",str(divergent),"update-ref","refs/heads/main",divergent_head)
     reject("checkpoint_replica_diverged",lambda:replicate_candidate(
            repo,divergent,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+    lock=rebuilt/"refs/heads/gtm-tenant.lock"
+    lock.parent.mkdir(parents=True,exist_ok=True)
+    lock.touch(exist_ok=False)
+    try:
+        reject("git_update_ref_exit_128",lambda:replicate_candidate(
+               repo,rebuilt,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+        require(refs(rebuilt)==before["refs"] and call("status")==before,
+                "target_lock_partial_publication")
+    finally:
+        lock.unlink()
     replicated=replicate_candidate(repo,rebuilt,api,public,tenant,
                                    digest(candidate["refs"]),engine,keys[1],60)
     require(replicated["acknowledged"] is False and call("status")==before,

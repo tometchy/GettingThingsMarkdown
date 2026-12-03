@@ -237,7 +237,13 @@ Dwie odizolowane kopie bare Git, obie na zatrzymanym, zweryfikowanym
 storage. Nie wskazuj aktywnych repozytoriów. Zapisany checkpoint musi być jedyną zmianą gtm-tenant bezpośrednio
 względem bieżącego anchor; main może również mieć dokładnie jednego
 bezpośredniego potomka z jawnego zachowania ciphertext. Pozostałe
-refs muszą być identyczne. Oba zmienione refs replikują się atomowo.
+refs muszą być identyczne. Oba zmienione refs używają jednej natywnej transakcji Git. Nie jest to
+gwarancja atomowości po utracie zasilania w trakcie commit ani dla
+równoległych czytelników. Przy `git_update_ref_exit_128` sprawdź blokady
+na izolowanym repo, zatrzymanie procesów, pełne refs i witness.
+Nie usuwaj blokady bez potwierdzenia jej pochodzenia i braku procesu.
+Po niejednoznacznym przerwaniu zachowaj źródła, diagnozuj wszystkie refs;
+nie uruchamiaj usług ani nie resetuj repo.
 Digest oczekiwanego pełnego zestawu refs pochodzi z wyniku capture
 (oblicz przez recovery_crypto.digest na polu refs), nie z ręcznie
 wybranego commitu. Na zaufanym hoście:
