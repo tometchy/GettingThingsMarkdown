@@ -71,6 +71,80 @@ def wait_group_stopped(group, timeout=30):
         time.sleep(0.05)
 
 
+def processes_with_home(home):
+    # Independent of the process group: an escaped monitor/worker must
+    # not be mistaken for a stopped fixture. Never print its command line.
+    arg=os.fsencode("--home="+str(home))
+    result=[]
+    for path in Path("/proc").iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            args=(path/"cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError,ProcessLookupError):
+            continue
+        if arg in args:
+            result.append(int(path.name))
+    return result
+
+
+def require_free_port(port):
+    # Match the native TCP listener's reuse-address behavior (TIME_WAIT
+    # alone is not a running writer). Do not use SO_REUSEPORT.
+    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        try:
+            listener.bind(("127.0.0.1",port))
+            listener.listen(1)
+        except OSError:
+            raise RuntimeError("native_fixture_port_not_released_"+str(port)) from None
+
+
+def home_change_counts(before,after):
+    # Fixture-only diagnostics: categories and counts, never names or hashes.
+    result={}
+    for name in before.keys()|after.keys():
+        if before.get(name)==after.get(name):
+            continue
+        kind=next((suffix for suffix in ("-wal","-shm","-journal",".db")
+                   if name.endswith(suffix)),"other")
+        change=("added" if name not in before else "missing" if name not in after
+                else "changed")
+        key=kind+":"+change
+        result[key]=result.get(key,0)+1
+    return result
+
+
+def verify_fixture_guards(root):
+    # A real child in a new session, carrying only a synthetic home argument,
+    # must be observed even without using its process group.
+    home=root/"guard-test-home"
+    child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)",
+                            "--home="+str(home)],start_new_session=True)
+    try:
+        require(child.pid in processes_with_home(home),"fixture_process_probe_missed_child")
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+    require(not processes_with_home(home),"fixture_process_probe_stale")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1",0))
+        listener.listen(1)
+        port=listener.getsockname()[1]
+        try:
+            require_free_port(port)
+        except RuntimeError as exc:
+            require(str(exc)=="native_fixture_port_not_released_"+str(port),
+                    "unexpected_fixture_port_error")
+        else:
+            raise RuntimeError("fixture_port_probe_missed_listener")
+    require_free_port(port)
+    require(home_change_counts({"index/a.db-wal":[1],"index/a.db":[2]},
+                               {"index/a.db-wal":[3],"config.xml":[4]})==
+            {"-wal:changed":1,".db:missing":1,"other:added":1},
+            "fixture_home_diagnostic_mismatch")
+
+
 class Device:
     def __init__(self, root, name, port):
         self.name=name
@@ -81,6 +155,7 @@ class Device:
         self.gui=port+1000
         self.key=secrets.token_hex(32)
         self.process=None
+        self.direct_worker=(name=="server" and os.environ.get("GTMD_TEST_CRASH_CHECKPOINT")=="1")
         self.log=root/(name+".log")
         run("syncthing","generate","--home="+str(self.home),"--no-port-probing")
         self.id=run("syncthing","device-id","--home="+str(self.home)).decode().strip()
@@ -128,14 +203,28 @@ class Device:
             raw=response.read(4*1024*1024)
         return json.loads(raw) if raw else None
 
-    def start(self):
+    def assert_stopped(self):
         require(self.process is None,"duplicate_device_process")
+        require(not processes_with_home(self.home),"native_fixture_home_process_survived")
+        require_free_port(self.port)
+        require_free_port(self.gui)
+
+    def start(self):
         isolated()
+        self.assert_stopped()
+        env=os.environ.copy()
+        # Pinned Syncthing v2.1.7: STMONITORED selects syncthingMain
+        # rather than monitorMain. Only the crash receiver uses it; clean
+        # fixtures retain the ordinary monitor path.
+        if self.direct_worker:
+            env["STMONITORED"]="yes"
+        else:
+            env.pop("STMONITORED",None)
         with self.log.open("ab") as log:
             self.process=subprocess.Popen(["syncthing","serve","--home="+str(self.home),
                  "--no-browser","--no-restart","--no-upgrade","--no-port-probing",
                  "--gui-address=http://127.0.0.1:"+str(self.gui),"--gui-apikey="+self.key],
-                 stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+                 stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True,env=env)
         wait("device_start_"+self.name,
              lambda:self.api("system/status")["myID"]==self.id,[self],60)
 
@@ -148,6 +237,7 @@ class Device:
         require(child.wait(timeout=30)==0,"unclean_device_shutdown")
         wait_group_stopped(child.pid)
         self.process=None
+        self.assert_stopped()
 
     def crash(self):
         # The fixture has no external network, no live tenant and no
@@ -155,13 +245,16 @@ class Device:
         child=self.process
         require(child is not None and child.poll() is None,"device_not_running_for_crash")
         require(os.getpgid(child.pid)==child.pid,"invalid_native_process_group")
-        require(child.pid in live_group_members(child.pid),"native_process_group_missing")
-        # Syncthing can have a monitor and a worker even with --no-restart.
-        # Kill the whole private fixture group, not just the Popen leader.
+        require(self.direct_worker and set(live_group_members(child.pid))=={child.pid}
+                and set(processes_with_home(self.home))=={child.pid},
+                "native_crash_worker_not_single_process")
+        # The receiver is the verified direct worker. Kill its private group
+        # as well, never a process outside this disposable fixture.
         os.killpg(child.pid,signal.SIGKILL)
         require(child.wait(timeout=30)==-signal.SIGKILL,"device_not_killed")
         wait_group_stopped(child.pid)
         self.process=None
+        self.assert_stopped()
 
     def cleanup(self):
         if self.process is not None:
@@ -286,7 +379,7 @@ def seal_fixture_checkpoint(root,server,repo):
     from sync_checkpoint_state import describe_archive, engine_version
     from recovery_crypto import digest, sign, verify, RecoveryError
     def guard():
-        require(server.process is None,"checkpoint_requires_stopped_engine")
+        server.assert_stopped()
         return {"stopped":True}
     keys=[root/"age-a",root/"age-b"]
     for key in keys:
@@ -652,11 +745,28 @@ def experiment(root,devices):
     print("PASS: original encrypted index contains a live version and deletion tombstone; stale device stopped",flush=True)
     # Pin the complete native home, including any WAL/SHM/journal, before
     # capturing. No write-capable SQLite connection to the original.
-    from sync_checkpoint_state import tree_digest
-    original=tree_digest(server.home,time.monotonic()+60)
-    metadata=restore(root,server)
-    require(tree_digest(root/"old-server-home",time.monotonic()+60)==original,
-            "original_native_home_changed_during_restore")
+    from sync_checkpoint_state import tree_digest, tree_rows
+    from recovery_crypto import digest
+    original_rows=tree_rows(server.home,time.monotonic()+60)
+    original=digest(original_rows)
+    try:
+        metadata=restore(root,server)
+        require(tree_digest(root/"old-server-home",time.monotonic()+60)==original,
+                "original_native_home_changed_during_restore")
+    except Exception:
+        # The original may already have been renamed by restore. Compare
+        # only the preserved image, never the restarted copy.
+        old=root/"old-server-home"
+        source=old if old.is_dir() else server.home
+        try:
+            observed=tree_rows(source,time.monotonic()+60)
+            print("Synthetic native home changes:",
+                  json.dumps(home_change_counts(original_rows,observed),sort_keys=True),
+                  flush=True)
+        except Exception as diagnostic_error:
+            print("Synthetic native home diagnostics unavailable:",
+                  type(diagnostic_error).__name__,flush=True)
+        raise
     # The only instance of this Device ID is the restored one.
     server.start()
     wait("restored_index_idle",server.idle,[server])
@@ -690,6 +800,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gtmd-checkpoint-") as directory:
         root=Path(directory)
         verify_scaffolding_contract(root)
+        verify_fixture_guards(root)
         devices=[]
         try:
             for name,port in (("server",22000),("active",22001),("stale",22002)):
