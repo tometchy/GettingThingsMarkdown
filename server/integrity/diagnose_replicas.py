@@ -93,11 +93,11 @@ def diagnose(sync, history, api, public, tenant):
     return inspect(sync, history, api, public, tenant)[0]
 
 
-def capture_worktree(repo, worktree, expected):
-    """Append observed ciphertext in a NEW staging repo, not in the source.
+def prepare_worktree_commit(repo, worktree, expected):
+    """Create an append-only candidate object without publishing any ref.
 
-    A stopped filesystem is a prerequisite. Exact raw-byte comparison is
-    not native index validation or proof that changes are legitimate.
+    Only on a new isolated staging repository and a stopped filesystem.
+    The caller must verify the raw tree before relying on the candidate.
     """
     deadline = time.monotonic() + 120
     # Refuse special files, symlinks and unexpected Git/Syncthing control
@@ -116,8 +116,17 @@ def capture_worktree(repo, worktree, expected):
         if tree != old_tree:
             head = git(repo, "commit-tree", tree, "-p", old, "-m",
                        "Preserve observed stopped Sync ciphertext").decode().strip()
-            git(repo, "update-ref", "refs/heads/main", head, old)
-    result = verify_worktree(repo, worktree, head, 120, sync_marker=True)
+    return head
+
+
+def capture_worktree(repo, worktree, expected):
+    """Preserve observed ciphertext in a new staging repo, never the source."""
+    old = expected["refs/heads/main"]
+    head = prepare_worktree_commit(repo, worktree, expected)
+    result = verify_worktree(repo, worktree, old, 120, sync_marker=True,
+                             candidate_main=head)
+    if head != old:
+        git(repo, "update-ref", "refs/heads/main", head, old)
     require(refs(repo) == {**expected, "refs/heads/main": head},
             "candidate_staged_refs_changed")
     return {"mainChanged": head != old, "filesVerified": result["files"],

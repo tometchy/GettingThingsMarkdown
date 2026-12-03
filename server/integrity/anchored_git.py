@@ -89,7 +89,8 @@ def anchored_manifest(repo, snapshot):
     return manifest
 
 
-def stage_blob(repo, manifest, filename, encrypted, message, check_current):
+def stage_blob(repo, manifest, filename, encrypted, message, check_current,
+               *, main_candidate=None):
     """Preserve the tenant tree and publish one local append-only CAS candidate."""
     require(filename in {"tenant.json.age", "sync-checkpoint.v1.age"}
             and encrypted.startswith(b"age-encryption.org/v1"), "invalid_recovery_blob")
@@ -103,10 +104,19 @@ def stage_blob(repo, manifest, filename, encrypted, message, check_current):
         candidate = git(repo, "commit-tree", tree, "-p", old, "-m", message).decode().strip()
     require(OID.fullmatch(candidate) and refs(repo) == manifest and check_current(),
             "recovery_state_changed")
-    txn = ["start"] + ["verify " + name + " " + value for name, value in sorted(manifest.items())
-                       if name != TENANT]
-    txn += ["update " + TENANT + " " + candidate + " " + old, "prepare", "commit"]
+    updates = {TENANT: candidate}
+    if main_candidate is not None and main_candidate != manifest[MAIN]:
+        require(filename == "sync-checkpoint.v1.age"
+                and OID.fullmatch(main_candidate)
+                and git(repo, "rev-list", "--parents", "-n", "1", main_candidate).decode().split()
+                    == [main_candidate, manifest[MAIN]], "checkpoint_candidate_main_invalid")
+        updates[MAIN] = main_candidate
+    txn = ["start"]
+    for name, value in sorted(manifest.items()):
+        txn.append("update " + name + " " + updates[name] + " " + value
+                   if name in updates else "verify " + name + " " + value)
+    txn += ["prepare", "commit"]
     git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
-    expected = dict(manifest, **{TENANT: candidate})
+    expected = {**manifest, **updates}
     scan(repo, expected, 120)
     return candidate, expected

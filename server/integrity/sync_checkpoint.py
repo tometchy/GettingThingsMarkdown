@@ -22,6 +22,7 @@ from git_integrity import IntegrityError, refs, scan, git as transfer_git
 from recovery_crypto import RecoveryError, canonical, decode, digest, read
 from sync_checkpoint_state import capture_archive, verify_state, engine_version
 from worktree_integrity import verify as verify_worktree
+from diagnose_replicas import prepare_worktree_commit
 from recovery_witness import require
 
 from anchored_git import MAIN, TENANT, command, git, current, anchored_manifest, encrypt, stage_blob
@@ -59,10 +60,13 @@ def stage(repo, api, public, tenant, version, recipients, payload):
                          lambda: current(api,public,tenant)==(anchor,snap))
 
 
-def stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check):
-    encrypted = encode(payload,tenant,anchor,manifest,version,recipients)
+def stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check,
+                  *, main_candidate=None):
+    bound = {**manifest, MAIN: main_candidate} if main_candidate is not None else manifest
+    encrypted = encode(payload,tenant,anchor,bound,version,recipients)
     commit, expected = stage_blob(repo, manifest, BLOB, encrypted,
-                                  "Encrypted native Sync checkpoint candidate",check)
+                                  "Encrypted native Sync checkpoint candidate",check,
+                                  main_candidate=main_candidate)
     return {"generation":anchor["generation"]+1,"refs":expected,
             "checkpointCommit":commit,"activationAllowed":False}
 
@@ -113,7 +117,8 @@ def read_at_anchor(repo, anchor, manifest, tenant, version, age_key):
     return payload
 
 
-def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,timeout=86400):
+def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,timeout=86400,
+                  *, preserve_uncommitted=False):
     """Capture a guarded stopped source into an isolated current Git candidate.
 
     The guard is provided by the trusted host (or disposable test fixture).
@@ -133,20 +138,26 @@ def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,tim
     anchor,snap=current(api,public,tenant)
     manifest=anchored_manifest(repo,snap)
     deadline=time.monotonic()+timeout
-    verify_worktree(repo,files,manifest[MAIN],timeout,sync_marker=True)
+    main = (prepare_worktree_commit(repo,files,manifest)
+            if preserve_uncommitted else manifest[MAIN])
+    verify_worktree(repo,files,manifest[MAIN],deadline-time.monotonic(),
+                    sync_marker=True,candidate_main=main)
     payload,expected=capture_archive(home,files,version,deadline)
     def check():
         require(guard()==binding,"checkpoint_source_binding_changed")
         require(current(api,public,tenant)==(anchor,snap),"checkpoint_state_changed")
         verify_state(home,files,expected,deadline-time.monotonic())
-        verify_worktree(repo,files,manifest[MAIN],deadline-time.monotonic(),sync_marker=True)
+        verify_worktree(repo,files,manifest[MAIN],deadline-time.monotonic(),
+                        sync_marker=True,candidate_main=main)
         require(guard()==binding and current(api,public,tenant)==(anchor,snap),
                 "checkpoint_source_or_witness_changed")
         return True
-    result=stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check)
+    result=stage_payload(repo,anchor,manifest,tenant,version,recipients,payload,check,
+                         main_candidate=main)
     require(guard()==binding and current(api,public,tenant)==(anchor,snap),
             "checkpoint_source_or_witness_changed")
     return {**result,"state":"checkpoint_candidate_staged","checkpoint":expected,
+            "mainChanged":main!=manifest[MAIN],
             "acknowledged":False,"sourceDeletionAllowed":False}
 
 
@@ -170,8 +181,11 @@ def replicate_candidate(source,target,api,public,tenant,expected_digest,version,
     candidate=refs(source)
     require(digest(candidate)==expected_digest,"checkpoint_candidate_review_changed")
     require(set(candidate)==set(base) and candidate[TENANT]!=base[TENANT]
-            and all(candidate[k]==base[k] for k in base if k!=TENANT),
+            and all(candidate[k]==base[k] for k in base if k not in (MAIN,TENANT)),
             "checkpoint_candidate_refs_invalid")
+    if candidate[MAIN]!=base[MAIN]:
+        require(git(source,"rev-list","--parents","-n","1",candidate[MAIN]).decode().split()
+                ==[candidate[MAIN],base[MAIN]],"checkpoint_candidate_main_invalid")
     head=candidate[TENANT]
     require(git(source,"rev-list","--parents","-n","1",head).decode().split()
             ==[head,base[TENANT]],"checkpoint_candidate_parent_invalid")
@@ -193,14 +207,19 @@ def replicate_candidate(source,target,api,public,tenant,expected_digest,version,
     check()
     if before==base:
         # Exact object transfer only; no refspec destination or FETCH_HEAD.
+        changed={name:oid for name,oid in candidate.items() if oid!=base[name]}
         transfer_git(target,"-c","fetch.fsckObjects=true","fetch","--no-tags",
-                     "--no-write-fetch-head","--",str(source),head,timeout=timeout)
+                     "--no-write-fetch-head","--",str(source),*sorted(set(changed.values())),
+                     timeout=timeout)
         require(refs(target)==base,"checkpoint_replica_changed")
-        require(git(target,"rev-parse",head+"^{commit}").decode().strip()==head,
-                "checkpoint_replica_object_missing")
+        require(all(git(target,"rev-parse",oid+"^{commit}").decode().strip()==oid
+                    for oid in changed.values()),"checkpoint_replica_object_missing")
         check()
-        txn=["start"]+["verify "+name+" "+oid for name,oid in sorted(base.items()) if name!=TENANT]
-        txn+=["update "+TENANT+" "+head+" "+base[TENANT],"prepare","commit"]
+        txn=["start"]
+        for name,oid in sorted(base.items()):
+            txn.append("update "+name+" "+changed[name]+" "+oid
+                       if name in changed else "verify "+name+" "+oid)
+        txn+=["prepare","commit"]
         git(target,"update-ref","--stdin",data=("\n".join(txn)+"\n").encode())
     scan(target,candidate,timeout)
     require(read_at_anchor(target,prospective,candidate,tenant,version,age_key)==payload,
@@ -278,7 +297,8 @@ def host_capture(args):
         validate_config(read(home/"config.xml"),identity)
         verify_device(home,identity)
         return stage_stopped(repo,api,args.public_key,cfg["tenant"],args.engine_version,
-                             args.recipient,home,files,guard,args.timeout)
+                             args.recipient,home,files,guard,args.timeout,
+                             preserve_uncommitted=args.preserve_uncommitted)
 
 
 def replication_main(argv):
@@ -317,6 +337,8 @@ def main():
                  "kube-endpoint","kube-ca","kube-token"):
         p.add_argument("--"+name,required=True)
     p.add_argument("--recipient",action="append",required=True)
+    p.add_argument("--preserve-uncommitted",action="store_true",
+                   help="Explicitly stage observed stopped ciphertext with the checkpoint")
     p.add_argument("--timeout",type=int,default=86400)
     args=p.parse_args()
     from kube_client import ApiError

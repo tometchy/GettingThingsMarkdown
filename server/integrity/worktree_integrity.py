@@ -101,7 +101,13 @@ def regular_files(root, deadline, *, sync_marker=False):
             yield path, os.path.relpath(path, root_bytes)
 
 
-def verify(repo, worktree, expected_main, timeout=86400, *, sync_marker=False):
+def verify(repo, worktree, expected_main, timeout=86400, *, sync_marker=False,
+           candidate_main=None):
+    # A caller preparing an unpublished recovery commit still pins the
+    # actual main ref to the independent base throughout verification.
+    tree_main = expected_main if candidate_main is None else candidate_main
+    if not isinstance(tree_main, str) or not OID.fullmatch(tree_main):
+        raise IntegrityError("invalid_candidate_main")
     if not isinstance(expected_main, str) or not OID.fullmatch(expected_main):
         raise IntegrityError("invalid_expected_main")
     repo, root = Path(repo).resolve(strict=True), Path(worktree).resolve(strict=True)
@@ -128,7 +134,7 @@ def verify(repo, worktree, expected_main, timeout=86400, *, sync_marker=False):
         try:
             db.execute("CREATE TABLE expected(path BLOB PRIMARY KEY, oid TEXT NOT NULL)")
             with tempfile.TemporaryFile() as listing:
-                git(repo, "ls-tree", "-r", "-z", "--full-tree", expected_main,
+                git(repo, "ls-tree", "-r", "-z", "--full-tree", tree_main,
                     timeout=remaining(), output=listing)
                 listing.seek(0)
                 for entry in rows(listing):
