@@ -242,6 +242,14 @@ gwarancja atomowości po utracie zasilania w trakcie commit ani dla
 równoległych czytelników. Przy `git_update_ref_exit_128` sprawdź blokady
 na izolowanym repo, zatrzymanie procesów, pełne refs i witness.
 Nie usuwaj blokady bez potwierdzenia jej pochodzenia i braku procesu.
+`git_fsck_failed` także może wystąpić przed próbą zapisu, np. przy
+nieoczekiwanym pliku blokady. Nie omijaj fsck. Na zaufanym hoście
+sprawdź pełny fsck i wszystkie refs według sekcji 5; surowy wynik
+pozostaje prywatny. Mieszany manifest main/gtm-tenant (jeden nowy,
+drugi stary) nie odpowiada ani bazie, ani kompletnemu kandydatowi:
+`checkpoint_replica_diverged` blokuje replikację, a
+`recovery_refs_not_current_anchor` blokuje odczyt. Zachowaj kopie;
+nie naprawiaj ich przez ręczne przestawienie ref.
 Po niejednoznacznym przerwaniu zachowaj źródła, diagnozuj wszystkie refs;
 nie uruchamiaj usług ani nie resetuj repo.
 Digest oczekiwanego pełnego zestawu refs pochodzi z wyniku capture

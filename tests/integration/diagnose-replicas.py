@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/integrity"))
@@ -13,6 +14,18 @@ from diagnose_replicas import diagnose, stage_candidate
 
 
 class Tests(unittest.TestCase):
+    def test_git_failure_traceback_omits_private_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            private=Path(directory)/"private-fixture-repo"
+            try:
+                read_git(private,"fsck","--full","--strict")
+            except IntegrityError as exc:
+                self.assertEqual(str(exc),"git_fsck_failed")
+                self.assertNotIn(str(private),traceback.format_exc())
+                self.assertTrue(exc.__suppress_context__)
+            else:
+                self.fail("missing repository unexpectedly passed")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

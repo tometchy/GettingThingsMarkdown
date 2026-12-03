@@ -44,9 +44,10 @@ def git(repo, *args, timeout=DAY, capture=False, output=None):
             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else output if output is not None else subprocess.DEVNULL,
             timeout=timeout, check=True)
-    except (subprocess.SubprocessError, OSError) as exc:
-        # Do not expose Git diagnostics (paths, refs, credentials) to logs.
-        raise IntegrityError("git_" + args[0] + "_failed") from exc
+    except (subprocess.SubprocessError, OSError):
+        # A chained CalledProcessError includes the complete command and
+        # can expose private repository paths or transport arguments.
+        raise IntegrityError("git_" + args[0] + "_failed") from None
     return result.stdout.decode("utf-8", errors="strict") if capture else None
 
 
