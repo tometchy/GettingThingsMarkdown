@@ -107,7 +107,8 @@ def verify_identity(home, bundle, cfg, deadline):
     validate_config(bundle["config.xml"], cfg)
     verify_device(home, cfg, min(30, remaining(deadline)))
 
-def check_tree_capacity(repo, parent, main, deadline, identity_bytes, extra_entries=0):
+def check_tree_capacity(repo, parent, main, deadline, identity_bytes, extra_entries=0,
+                        *, capacity_error="insufficient_sync_staging_capacity"):
     # One streamed tree traversal before checkout: reject unsafe entries
     # and conservatively budget filesystem blocks/inodes. Shared ancestors
     # may be counted repeatedly; fail closed instead of risking ENOSPC.
@@ -116,27 +117,29 @@ def check_tree_capacity(repo, parent, main, deadline, identity_bytes, extra_entr
     require(block > 0, "invalid_staging_filesystem")
     blocks = (identity_bytes+block-1)//block + 32 + extra_entries
     inodes = 16 + extra_entries
-    with tempfile.TemporaryFile() as listing:
-        git(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", main, output=listing,
-            timeout=remaining(deadline))
-        listing.seek(0)
-        for entry in rows(listing):
-            remaining(deadline)
-            meta, sep, path = entry.partition(b"\t")
-            bits = meta.split()
-            parts = path.lower().split(b"/")
-            require(sep and len(bits) == 4 and bits[0] in (b"100644", b"100755")
-                    and bits[1] == b"blob" and bits[3].isdigit()
-                    and all(p not in (b"", b".", b"..", b".git",
-                    b".stfolder", b".stversions", b".stignore") and not p.startswith(b".syncthing.")
-                    for p in parts), "unsafe_sync_tree_entry")
-            blocks += max(1,(int(bits[3])+block-1)//block) + len(parts)
-            inodes += len(parts)
+    # A native-home-only volume has no Git checkout to budget.
+    if main is not None:
+        with tempfile.TemporaryFile() as listing:
+            git(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", main, output=listing,
+                timeout=remaining(deadline))
+            listing.seek(0)
+            for entry in rows(listing):
+                remaining(deadline)
+                meta, sep, path = entry.partition(b"\t")
+                bits = meta.split()
+                parts = path.lower().split(b"/")
+                require(sep and len(bits) == 4 and bits[0] in (b"100644", b"100755")
+                        and bits[1] == b"blob" and bits[3].isdigit()
+                        and all(p not in (b"", b".", b"..", b".git",
+                        b".stfolder", b".stversions", b".stignore") and not p.startswith(b".syncthing.")
+                        for p in parts), "unsafe_sync_tree_entry")
+                blocks += max(1,(int(bits[3])+block-1)//block) + len(parts)
+                inodes += len(parts)
     # Small additional reserve for metadata and the ready marker; this
     # estimate is not a substitute for actual quota enforcement.
     reserve = max((16*1024*1024+block-1)//block, blocks//20)
     require(blocks+reserve <= fs.f_bavail and (not fs.f_files or inodes <= fs.f_favail),
-            "insufficient_sync_staging_capacity")
+            capacity_error)
 
 
 def restore_files(repo, files, main, deadline):
@@ -222,18 +225,46 @@ def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
     Native Git supplies user ciphertext; the archive supplies only native
     home, marker and metadata. No extractall, chown, special modes or links.
     Failed writes stay in isolation, never automatically removed or reused.
+    Separate parents must be distinct filesystems. The caller must pin and
+    authenticate both target mounts before/after this primitive; no physical
+    PVC identity, authorization or activation is inferred from st_dev.
     """
     raw, metadata, expected=parsed
+    repo=Path(repo).resolve(strict=True)
     home,files=Path(home),Path(files)
     require(home.is_absolute() and files.is_absolute() and home!=files
-            and home.parent==files.parent and home.parent.resolve(strict=True)==home.parent
-            and not home.exists() and not home.is_symlink()
-            and not files.exists() and not files.is_symlink(),
+            and home not in files.parents and files not in home.parents
+            and all(path.parent.resolve(strict=True)==path.parent
+                    and path.parent.is_dir() and repo not in path.parents
+                    and path!=repo and path not in repo.parents
+                    and not path.exists() and not path.is_symlink()
+                    for path in (home,files)),
             "checkpoint_restore_requires_new_paths")
+    split=home.parent!=files.parent
+    if split:
+        # Distinct filesystem devices, not merely two directories on one
+        # disk. This is a layout check, NOT independent PVC/LV enrollment.
+        require(home.parent not in files.parent.parents
+                and files.parent not in home.parent.parents
+                and home.parent.stat().st_dev!=files.parent.stat().st_dev,
+                "checkpoint_restore_split_volumes_required")
     with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as archive:
         members=[m for m in archive if "/" in m.name]
-    check_tree_capacity(repo,home.parent,main,deadline,len(raw),
-                        len(metadata)+len(members))
+    if split:
+        native=[m for m in members if m.name.startswith("home/")]
+        marker_members=[m for m in members if m.name.startswith("marker/")]
+        # Both independent budgets must pass BEFORE creating either tree.
+        # Per-entry block reserve accounts for rounding, dirs and metadata.
+        check_tree_capacity(repo,home.parent,None,deadline,
+                            sum(m.size for m in native),len(native),
+                            capacity_error="insufficient_sync_home_capacity")
+        check_tree_capacity(repo,files.parent,main,deadline,
+                            sum(m.size for m in marker_members),
+                            len(metadata)+len(marker_members),
+                            capacity_error="insufficient_sync_live_capacity")
+    else:
+        check_tree_capacity(repo,home.parent,main,deadline,len(raw),
+                            len(metadata)+len(members))
     restore_files(repo,files,main,deadline)
     home.mkdir(mode=0o700)
     marker=files/".stfolder"
@@ -293,7 +324,7 @@ def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
             os.fsync(fd)
         finally:
             os.close(fd)
-    for path in (home,marker,files,home.parent):
+    for path in dict.fromkeys((home,marker,files,home.parent,files.parent)):
         fsync_directory(path)
     verify_state(home,files,expected,remaining(deadline))
     return checked

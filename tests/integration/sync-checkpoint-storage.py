@@ -173,6 +173,34 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError,"checkpoint_invalid_file_metadata"):
             capture_archive(home,files,version,time.monotonic()+60)
 
+    def test_restore_refuses_unrelated_or_same_device_destinations(self):
+        from sync_checkpoint_state import parse_archive
+        from sync_state import restore_checkpoint_tree
+        home,files=self.stopped_source()
+        version=cp.engine_version()
+        payload,expected=capture_archive(home,files,version,time.monotonic()+60)
+        parsed=parse_archive(payload,version)
+        first=self.root/"first"
+        second=self.root/"second"
+        first.mkdir()
+        second.mkdir()
+        manifest=refs(self.repo)
+        def restore(a,b):
+            return restore_checkpoint_tree(self.repo,a,b,manifest[cp.MAIN],
+                                           parsed,time.monotonic()+60)
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_restore_split_volumes_required"):
+            restore(first/"home",second/"files")
+        self.assertEqual(list(first.iterdir()),[])
+        self.assertEqual(list(second.iterdir()),[])
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_restore_requires_new_paths"):
+            restore(self.repo/"home",self.repo/"files")
+        (first/"occupied").mkdir()
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_restore_requires_new_paths"):
+            restore(first/"occupied",first/"files")
+        self.assertFalse((first/"files").exists())
+        self.assertEqual(refs(self.repo),manifest)
+        verify_state(home,files,expected,60)
+
     def test_real_sqlite_crash_wal_roundtrip_and_orphan_refusal(self):
         from sync_checkpoint_state import parse_archive, tree_digest
         from sync_state import restore_checkpoint_tree
