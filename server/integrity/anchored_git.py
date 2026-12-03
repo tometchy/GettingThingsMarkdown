@@ -89,7 +89,26 @@ def anchored_manifest(repo, snapshot):
     return manifest
 
 
-def stage_blob(repo, manifest, filename, encrypted, message, check_current):
+def publish_existing_refs(repo, before, after):
+    """Native compare-and-swap of an exact existing ref set in isolated Git.
+
+    Git prepares all locks before committing. This is not a guarantee of
+    all-ref visibility to concurrent readers or crash/power-loss atomicity.
+    A failed or uncertain outcome must be diagnosed, never reset.
+    """
+    require(set(before)==set(after) and refs(repo)==before,
+            "recovery_refs_changed")
+    txn = ["start"]
+    for name, old in sorted(before.items()):
+        txn.append("update " + name + " " + after[name] + " " + old
+                   if after[name]!=old else "verify " + name + " " + old)
+    txn += ["prepare", "commit"]
+    git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
+    require(refs(repo)==after, "recovery_refs_changed")
+
+
+def stage_blob(repo, manifest, filename, encrypted, message, check_current,
+               *, main_candidate=None):
     """Preserve the tenant tree and publish one local append-only CAS candidate."""
     require(filename in {"tenant.json.age", "sync-checkpoint.v1.age"}
             and encrypted.startswith(b"age-encryption.org/v1"), "invalid_recovery_blob")
@@ -101,12 +120,16 @@ def stage_blob(repo, manifest, filename, encrypted, message, check_current):
         git(repo, "update-index", "--add", "--cacheinfo", "100644," + oid + "," + filename, index=index)
         tree = git(repo, "write-tree", index=index).decode().strip()
         candidate = git(repo, "commit-tree", tree, "-p", old, "-m", message).decode().strip()
+    updates = {TENANT: candidate}
+    if main_candidate is not None and main_candidate != manifest[MAIN]:
+        require(filename == "sync-checkpoint.v1.age"
+                and OID.fullmatch(main_candidate)
+                and git(repo, "rev-list", "--parents", "-n", "1", main_candidate).decode().split()
+                    == [main_candidate, manifest[MAIN]], "checkpoint_candidate_main_invalid")
+        updates[MAIN] = main_candidate
     require(OID.fullmatch(candidate) and refs(repo) == manifest and check_current(),
             "recovery_state_changed")
-    txn = ["start"] + ["verify " + name + " " + value for name, value in sorted(manifest.items())
-                       if name != TENANT]
-    txn += ["update " + TENANT + " " + candidate + " " + old, "prepare", "commit"]
-    git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
-    expected = dict(manifest, **{TENANT: candidate})
+    expected = {**manifest, **updates}
+    publish_existing_refs(repo,manifest,expected)
     scan(repo, expected, 120)
     return candidate, expected

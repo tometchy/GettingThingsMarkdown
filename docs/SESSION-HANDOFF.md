@@ -16,17 +16,12 @@ Ten dokument jest trwałym promptem do kolejnej sesji. Przeczytaj go w całości
 
 Sprawdź aktualny main, wszystkie otwarte PR-y, ich dokładne head SHA, konflikty i rzeczywiste wyniki CI. Nie zakładaj, że stan repozytorium nie zmienił się od ostatniej sesji. Pracuj bezpośrednio w repozytorium GitHub, twórz rzeczywiste commity, testy i pull requesty. Nie ograniczaj się do proponowania kodu w rozmowie.
 
-## 2. Aktualny stan prac — zweryfikowany punkt odniesienia 2026-12-03
+## 2. Aktualny stan prac — punkt kontrolny 2026-12-03
 
-- PR #47–49 scalone po pełnym 7/7 CI.
-- PR #50 scalony, CI [46723913508](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/46723913508) 6/7. Testy tworzenia i odtwarzania checkpointu oraz rzeczywistego LVM przeszły; dotychczasowy test LFS nie przeszedł.
-- PR [#51](https://github.com/tometchy/GettingThingsMarkdown/pull/51) scalony. Head implementacji: c8f956f962c3254ecc07cb82de787afd961d7a4c.
-- CI [46727078365](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/46727078365) zakończone, **7/7 success**, w tym native checkpoint/reconnect i LFS smoke. Poprawka pipefail/grep -q polega na odczytaniu całego strumienia; poprawny rerun nie dowodzi jednoznacznie pierwotnej przyczyny.
-- Main przed zapisem tego dokumentu: 016fe261d383e6aabb8910737f68e6abca0892e6. W tym momencie nie było otwartego PR-u. Następna sesja obowiązkowo sprawdza aktualny stan, w tym PR zapisujący ten dokument.
-- #51: replikacja dokładnego checkpointu między odizolowanymi bare Git za pomocą natywnego transferu obiektu i CAS; blokowanie rozbieżności, jawny digest pełnych refs, weryfikacja odszyfrowanego payloadu i bezpieczne ponowienie. Istniejące mTLS API udostępnia frozen-anchor-challenge/commit z dwiema niezależnymi podpisanymi atestacjami, bez wydawania zezwolenia na aktywację.
-- Test rzeczywistego Syncthing wykorzystuje rzeczywistą transakcję Witness, niezależne Git i klucze podpisujące; fizyczne stop proofs nadal syntetyczne. Replikacja pomiędzy lokalnymi izolowanymi kopiami nie jest dowodem fizycznej niezależności dostawców ani produkcyjnego transferu między hostami.
-- #48–50: weryfikacja, odtworzenie i tworzenie native checkpointu wspólnymi funkcjami; root-owned startup record, exact generation binding, prawdziwy Git/age, RO LVM, native reconnect. Nie ma jeszcze pełnej automatyzacji remount/capture i odzyskiwania po nieczystym wyłączeniu. Limity deweloperskie 32 MiB compressed, 128 MiB expanded, 20 tys. wpisów, 4 MiB metadanych.
-- Odtwarzanie Gitea i konfiguracji technicznej, zachowanie ostatnich niecommitowanych bajtów oraz pomiar logical history istnieją jako sprawdzone prymitywy development; nie oznaczają kompletnej procedury produkcyjnej.
+- Main przed tym PR: c6feee97ce61d23229b76fed6156f44ed6636536. PR #51 i #52 scalone; #51 CI 46727078365 7/7, #52 CI 47103573309 7/7. Na początku sesji nie było otwartego PR.
+- Aktywny przyrost na gałęzi `mvp/combined-stopped-checkpoint`: jawne --preserve-uncommitted na dotychczasowej ścieżce capture RO; wspólny commit main i checkpoint w jednym CAS, replikacja obu bez pośredniego anchor, zachowanie źródeł. Test native reconnect rozszerzony o odrzucenie domyślne i zmianę guard przed CAS. PR #53, pierwszy head fd0e8bfc0d5eb200d646cdd398afe90f78f89bed, CI [47106890647](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47106890647): 6/7 zakończonych success, encrypted native reconnect PASS, images nadal w toku w chwili tego checkpointu. Drugi commit współdzieli natywny CAS, dodaje realne testy blokad obu kopii i replikacji bez zmian main, wyraźnie odróżnia błąd prepare od przerwania zasilania. Nowy head wymaga ponownego pełnego CI. Sprawdź aktualny dokładny SHA (własnego SHA commitu nie da się wpisać do niego) i rzeczywiste CI przed merge. Lokalnie zweryfikowano jedynie zachowanie natywnego Git przy blokadzie, brak możliwości uruchomienia całego repo (DNS).
+- #48–51: realny Git/age, RO LVM, native reconnect, świadectwa Witness (stop proofs w fixture syntetyczne), generation binding, startup record, frozen anchor, niezależne podpisy, pełne refs. Nadal nie dowodzą fizycznej niezależności dostawców ani pełnego crash recovery.
+- Limity deweloperskie checkpointu: 32 MiB compressed, 128 MiB expanded, 20 tys. wpisów, 4 MiB metadanych. Brak produkcyjnego remount/capture, weryfikacji semantycznej natywnej bazy po crash, mountów docelowych i cutover. Gitea i konfiguracja techniczna oraz logical history pozostają sprawdzonymi prymitywami development.
 
 ## 3. Następne priorytety
 

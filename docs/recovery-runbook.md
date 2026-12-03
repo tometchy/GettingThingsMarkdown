@@ -210,7 +210,17 @@ PYTHONPATH=server/integrity:server/storage-controller \
 ```
 
 Wymaga roota, zaufanych plików, przypiętej wersji Syncthing i niezależnej
-kontroli dwóch LV. checkpoint_candidate_staged nie oznacza zatwierdzenia:
+kontroli dwóch LV. Jeśli źródło ma ostatnie niecommitowane zaszyfrowane pliki, a obie kopie
+Git odpowiadają aktualnemu anchor, po ich diagnozie dodaj jawnie
+`--preserve-uncommitted` do powyższego polecenia. Wspólny Git CAS
+publikuje main i checkpoint razem; `mainChanged` informuje o zmianie.
+Bez tej flagi niezgodność plików blokuje capture. W razie zmiany mounta
+lub witness przed CAS oba refs pozostają na bazie; mogą pozostać
+nieosiągalne obiekty w staging. Nie resetuj i nie kasuj źródła.
+Wynik nie dowodzi semantycznej spójności indeksu po awarii ani
+zamierzonego charakteru usunięć. Jeśli Git wyprzedza anchor lub kopie
+się różnią, wróć do diagnozy z sekcji 2–4.
+checkpoint_candidate_staged nie oznacza zatwierdzenia:
 zachowaj źródło i obie kopie, dopiero odrębne scan proofs i frozen anchor
 mogą zatwierdzić nową generację. Nie resetuj refów po niejednoznacznym
 wyniku CAS. Błędy checkpoint_source_lvm_not_read_only,
@@ -224,8 +234,16 @@ po nieczystym wyłączeniu.
 ## 10. Replikacja i zatwierdzenie checkpointu (development)
 
 Dwie odizolowane kopie bare Git, obie na zatrzymanym, zweryfikowanym
-storage. Nie wskazuj aktywnych repozytoriów. Zapisany checkpoint musi być
-jedyną zmianą bezpośrednio względem bieżącego anchor.
+storage. Nie wskazuj aktywnych repozytoriów. Zapisany checkpoint musi być jedyną zmianą gtm-tenant bezpośrednio
+względem bieżącego anchor; main może również mieć dokładnie jednego
+bezpośredniego potomka z jawnego zachowania ciphertext. Pozostałe
+refs muszą być identyczne. Oba zmienione refs używają jednej natywnej transakcji Git. Nie jest to
+gwarancja atomowości po utracie zasilania w trakcie commit ani dla
+równoległych czytelników. Przy `git_update_ref_exit_128` sprawdź blokady
+na izolowanym repo, zatrzymanie procesów, pełne refs i witness.
+Nie usuwaj blokady bez potwierdzenia jej pochodzenia i braku procesu.
+Po niejednoznacznym przerwaniu zachowaj źródła, diagnozuj wszystkie refs;
+nie uruchamiaj usług ani nie resetuj repo.
 Digest oczekiwanego pełnego zestawu refs pochodzi z wyniku capture
 (oblicz przez recovery_crypto.digest na polu refs), nie z ręcznie
 wybranego commitu. Na zaufanym hoście:

@@ -151,3 +151,5 @@ Checkpoint restore uses the existing temporary repair allocation and native Git 
 Stopped native checkpoint capture uses the existing temporary candidate and in-memory bounded TAR/gzip, not an extra permanent store or second copy of user ciphertext. Count additional raw verification passes, bounded memory, age ciphertext growth, full plan utilization and downtime when measuring RTO. Existing 32 MiB/128 MiB/20k/4 MiB development limits remain; no plan price changes.
 
 Reviewed checkpoint replication fetches only the new objects into the existing isolated candidate replica; no additional permanent copies or storage provider. Both copies are independently scanned before frozen anchor, so account for scan duration and age decryption in RTO. Full remote transfer and production capacity/limits remain unverified. No pricing changes.
+
+Combined stopped capture reuses the same temporary Git staging and bounded archive, removes an intermediate full anchor/replication round, and may add new opaque blobs to main. Measure actual saved scans/transfer and added capture CPU, temporary space and retention; no pricing or permanent storage changes.

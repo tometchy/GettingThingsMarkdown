@@ -276,7 +276,6 @@ def seal_fixture_checkpoint(root,server,repo):
         return tuple(attest(p,ch,public,signing[role],tenant,role,role+"-cloud",
                             clock=lambda:now[0],timeout=60)
                      for p,role in ((a,"sync"),(b,"history")))
-    from diagnose_replicas import diagnose, stage_candidate
     old=refs(repo)
     history=root/"old-history.git"
     stage_rebuild(str(repo),history,old,60)
@@ -302,27 +301,57 @@ def seal_fixture_checkpoint(root,server,repo):
                     expectedRefsDigest=digest(manifest))
     # Actual witness transactions, actual independent Git scans and distinct
     # keys. Physical stop proofs remain fixture assertions, not provider proof.
-    # Preserve uncommitted ciphertext using the same operator CLI primitive.
-    plan=diagnose(repo,history,api,public,tenant)
+    # One reviewed candidate binds the previously uncommitted ciphertext
+    # and native index in the same generation. The original copies survive.
+    from git_integrity import IntegrityError
     staged=root/"preserved-sync.git"
-    result=stage_candidate(repo,history,api,public,tenant,staged,
-                           plan["syncPreservationDigest"],worktree=server.files)
-    require(result["mainChanged"] and not result["nativeIndexVerified"]
-            and refs(repo)==refs(history)==old,"uncommitted_ciphertext_preservation_failed")
-    confirmed=root/"preserved-history.git"
-    stage_rebuild(str(staged),confirmed,refs(staged),60)
-    require(refs(staged)==refs(confirmed),"preserved_replica_mismatch")
-    require(finalize(staged,confirmed,refs(staged))["generation"]==2,
-            "preservation_anchor_failed")
-    repo=staged
-    print("PASS: stopped native receiver's uncommitted ciphertext preserved in isolated Git",flush=True)
+    stage_rebuild(str(repo),staged,old,60)
     engine=engine_version()
-    candidate=stage_stopped(repo,api,public,tenant,engine,recipients,
-                            server.home,server.files,guard,60)
+    try:
+        stage_stopped(staged,api,public,tenant,engine,recipients,
+                      server.home,server.files,guard,60)
+    except IntegrityError as exc:
+        require(str(exc)=="unexpected_worktree_file","unexpected_dirty_capture_error")
+    else:
+        raise RuntimeError("dirty_capture_requires_explicit_opt_in")
+    require(refs(staged)==old,"strict_capture_changed_refs")
+    calls=[0]
+    def changed_guard():
+        calls[0]+=1
+        return {"stopped":True,"changed":calls[0]>1}
+    try:
+        stage_stopped(staged,api,public,tenant,engine,recipients,
+                      server.home,server.files,changed_guard,60,preserve_uncommitted=True)
+    except RecoveryError as exc:
+        require(str(exc)=="checkpoint_source_binding_changed","unexpected_guard_error")
+    else:
+        raise RuntimeError("changed_guard_not_rejected")
+    require(refs(staged)==old,"failed_combined_capture_published_refs")
+    # Native Git lock failure during prepare must not publish either ref.
+    lock=staged/"refs/heads/gtm-tenant.lock"
+    lock.parent.mkdir(parents=True,exist_ok=True)
+    lock.touch(exist_ok=False)
+    try:
+        try:
+            stage_stopped(staged,api,public,tenant,engine,recipients,
+                          server.home,server.files,guard,60,preserve_uncommitted=True)
+        except RecoveryError as exc:
+            require(str(exc)=="git_update_ref_exit_128","unexpected_source_lock_error")
+        else:
+            raise RuntimeError("locked_source_ref_was_published")
+        require(refs(staged)==old,"source_lock_partial_publication")
+    finally:
+        lock.unlink()
+    candidate=stage_stopped(staged,api,public,tenant,engine,recipients,
+                            server.home,server.files,guard,60,preserve_uncommitted=True)
     require(candidate["state"]=="checkpoint_candidate_staged"
+            and candidate["mainChanged"]
             and candidate["acknowledged"] is False
-            and candidate["activationAllowed"] is False,"unexpected_checkpoint_authority")
-    rebuilt=confirmed
+            and candidate["activationAllowed"] is False
+            and refs(repo)==refs(history)==old,"unexpected_checkpoint_authority")
+    rebuilt=root/"preserved-history.git"
+    stage_rebuild(str(history),rebuilt,old,60)
+    repo=staged
     before=call("status")
     ch=call("frozen-anchor-challenge")
     first,second=scan_pair(ch,repo,rebuilt)
@@ -348,6 +377,16 @@ def seal_fixture_checkpoint(root,server,repo):
     run("git","--git-dir",str(divergent),"update-ref","refs/heads/main",divergent_head)
     reject("checkpoint_replica_diverged",lambda:replicate_candidate(
            repo,divergent,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+    lock=rebuilt/"refs/heads/gtm-tenant.lock"
+    lock.parent.mkdir(parents=True,exist_ok=True)
+    lock.touch(exist_ok=False)
+    try:
+        reject("git_update_ref_exit_128",lambda:replicate_candidate(
+               repo,rebuilt,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+        require(refs(rebuilt)==before["refs"] and call("status")==before,
+                "target_lock_partial_publication")
+    finally:
+        lock.unlink()
     replicated=replicate_candidate(repo,rebuilt,api,public,tenant,
                                    digest(candidate["refs"]),engine,keys[1],60)
     require(replicated["acknowledged"] is False and call("status")==before,
@@ -361,7 +400,7 @@ def seal_fixture_checkpoint(root,server,repo):
            sync=first,history=second,expectedRefsDigest="0"*64))
     committed=call("frozen-anchor-commit",challenge=ch,sync=first,history=second,
                    expectedRefsDigest=digest(candidate["refs"]))
-    require(committed["generation"]==3 and committed["activationAllowed"] is False
+    require(committed["generation"]==2 and committed["activationAllowed"] is False
             and call("status")["writerFence"]==before["writerFence"],
             "checkpoint_anchor_failed")
     reject("final_anchor_challenge_stale",lambda:call("frozen-anchor-commit",challenge=ch,
@@ -370,7 +409,7 @@ def seal_fixture_checkpoint(root,server,repo):
     second=load(rebuilt,api,public,tenant,engine,keys[1])
     require(first==second and describe_archive(second,engine)==candidate["checkpoint"],
             "dual_checkpoint_payload_mismatch")
-    print("PASS: real stopped native home and metadata recovered through dual encrypted Git",flush=True)
+    print("PASS: uncommitted ciphertext and native checkpoint jointly anchored through dual Git",flush=True)
     return rebuilt,second
 
 
