@@ -173,6 +173,48 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError,"checkpoint_invalid_file_metadata"):
             capture_archive(home,files,version,time.monotonic()+60)
 
+    def test_real_sqlite_crash_wal_roundtrip_and_orphan_refusal(self):
+        from sync_checkpoint_state import parse_archive, tree_digest
+        from sync_state import restore_checkpoint_tree
+        home,files=self.stopped_source()
+        db=home/"index-v2"/"main.db"
+        # Real SQLite child commits a row to WAL then exits without closing
+        # the connection. No journal deletion, checkpoint or live copy.
+        script=("import os,sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                "c.execute('PRAGMA journal_mode=WAL'); "
+                "c.execute('PRAGMA wal_autocheckpoint=0'); "
+                "c.execute('INSERT INTO fixture VALUES (42)'); c.commit(); os._exit(0)")
+        run(sys.executable,"-c",script,str(db))
+        wal=Path(str(db)+"-wal")
+        self.assertGreater(wal.stat().st_size,0)
+        version=cp.engine_version()
+        original=tree_digest(home,time.monotonic()+60)
+        payload,expected=capture_archive(home,files,version,time.monotonic()+60)
+        stage=self.root/"restored"
+        stage.mkdir()
+        restore_checkpoint_tree(self.repo,stage/"home",stage/"files",
+                                refs(self.repo)[cp.MAIN],parse_archive(payload,version),
+                                time.monotonic()+60)
+        restored=stage/"home"/"index-v2"/"main.db"
+        self.assertEqual(Path(str(restored)+"-wal").read_bytes(),wal.read_bytes())
+        verify_state(stage/"home",stage/"files",expected,60)
+        # Native SQLite may recover/checkpoint only on the disposable copy.
+        # Never use immutable=1 to bypass a dirty WAL.
+        conn=sqlite3.connect(restored)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchall(),[("ok",)])
+            self.assertEqual(conn.execute("SELECT id FROM fixture").fetchall(),[(42,)])
+        finally:
+            conn.close()
+        self.assertEqual(tree_digest(home,time.monotonic()+60),original)
+        (home/"index-v2"/"missing.db-wal").write_bytes(b"orphan")
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_orphan_or_invalid_sqlite_sidecar"):
+            capture_archive(home,files,version,time.monotonic()+60)
+        (home/"index-v2"/"missing.db-wal").unlink()
+        (home/"index-v2"/"main.db-journal").mkdir()
+        with self.assertRaisesRegex(RecoveryError,"checkpoint_orphan_or_invalid_sqlite_sidecar"):
+            capture_archive(home,files,version,time.monotonic()+60)
+
     def test_stopped_candidate_rejects_source_or_witness_change(self):
         home,files=self.stopped_source()
         version=cp.engine_version()

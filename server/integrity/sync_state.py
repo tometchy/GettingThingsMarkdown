@@ -345,4 +345,4 @@ def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout
         fsync_directory(dest.parent)
     return {"state":"sync_checkpoint_prepared","files":checked["files"],
             "verifiedBytes":checked["verifiedBytes"],"deviceIdVerified":True,
-            "checkpointBytesVerified":True,"activationAllowed":False}
+            "checkpointBytesVerified":True,"nativeIndexVerified":False,"activationAllowed":False}

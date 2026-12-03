@@ -153,3 +153,5 @@ Stopped native checkpoint capture uses the existing temporary candidate and in-m
 Reviewed checkpoint replication fetches only the new objects into the existing isolated candidate replica; no additional permanent copies or storage provider. Both copies are independently scanned before frozen anchor, so account for scan duration and age decryption in RTO. Full remote transfer and production capacity/limits remain unverified. No pricing changes.
 
 Combined stopped capture reuses the same temporary Git staging and bounded archive, removes an intermediate full anchor/replication round, and may add new opaque blobs to main. Measure actual saved scans/transfer and added capture CPU, temporary space and retention; no pricing or permanent storage changes.
+
+Crash regression uses existing bounded archive/temporary staging; preserve WAL/SHM/journal within existing limits. No extra permanent store, no plan change. Measure native recovery time and transient sidecar growth before production admission.
