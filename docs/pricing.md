@@ -155,3 +155,5 @@ Reviewed checkpoint replication fetches only the new objects into the existing i
 Combined stopped capture reuses the same temporary Git staging and bounded archive, removes an intermediate full anchor/replication round, and may add new opaque blobs to main. Measure actual saved scans/transfer and added capture CPU, temporary space and retention; no pricing or permanent storage changes.
 
 Crash regression uses existing bounded archive/temporary staging; preserve WAL/SHM/journal within existing limits. No extra permanent store, no plan change. Measure native recovery time and transient sidecar growth before production admission.
+
+Split native restore reuses the same temporary staging and existing Git source; separate home/live filesystem capacity budgets include the existing conservative 16 MiB/5% reserve per target and entry overhead. No additional permanent copy or service, no plan change. Actual per-volume sizing, shared capacity, transient overlap and measured RTO remain required before production.

@@ -142,7 +142,7 @@ jobs:
       - name: Native Syncthing reconnect through encrypted generation-bound Git checkpoint
         run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --workdir / -e HOME=/tmp -e GTMD_TEST_ENCRYPTED_CHECKPOINT=1 --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-reconnect.py
       - name: Native Syncthing recovery after SIGKILL through encrypted Git checkpoint
-        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --workdir / -e HOME=/tmp -e GTMD_TEST_ENCRYPTED_CHECKPOINT=1 -e GTMD_TEST_CRASH_CHECKPOINT=1 --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-reconnect.py
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --workdir / -e HOME=/tmp -e GTMD_TEST_ENCRYPTED_CHECKPOINT=1 -e GTMD_TEST_CRASH_CHECKPOINT=1 -e GTMD_TEST_SPLIT_LIVE_MOUNT=/sync-live --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 --tmpfs /sync-live:rw,nosuid,nodev,size=256m,mode=1777 -v "$PWD:/src:ro" --entrypoint python3 gtm/sync:ci -B /src/tests/integration/sync-checkpoint-reconnect.py
       - name: Rebuild technical History metadata with real isolated Gitea
         run: docker run --rm --network none --workdir / -v "$PWD:/src:ro" --entrypoint python3 gtm/history:ci -B /src/tests/integration/history-metadata-rebuild.py
       - name: Build Control Plane image

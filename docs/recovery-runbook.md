@@ -185,6 +185,17 @@ Nie nadpisuj go. Błąd sync_checkpoint_repair_state_changed oznacza
 zmianę witness podczas operacji; sprawdź stan i nie używaj wyniku.
 Brak checkpointu nie może prowadzić do odtworzenia samej tożsamości.
 
+Wspólna funkcja restore_checkpoint_tree potrafi przygotować dwa nowe
+katalogi na odrębnych systemach plików. `checkpoint_restore_split_volumes_required`
+blokuje pozorny rozdział na jednym urządzeniu lub zagnieżdżone cele.
+`insufficient_sync_home_capacity` / `insufficient_sync_live_capacity` wskazują
+konkretną stronę, przed utworzeniem któregokolwiek drzewa. Sprawdź `findmnt`,
+`df -h` i `df -i` obu mountów; zachowaj istniejący stan, nie omijaj rezerwy.
+CI używa dwóch tmpfs w network-none crash fixture; nie jest to dowód LVM/PVC.
+Stage runner nadal ma jeden autoryzowany mount. Nie wywołuj prymitywu ręcznie
+na wolumenach tenantów; przypięcie i autoryzacja obu docelowych PVC/LV oraz
+integracja stage runner pozostają otwarte.
+
 ## 9. Utworzenie checkpointu zatrzymanego Sync (development)
 
 Po potwierdzeniu obu stop proofs i dokładnej bieżącej generacji (bez

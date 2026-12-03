@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from unittest.mock import patch
+from contextlib import ExitStack
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
@@ -146,10 +147,10 @@ def verify_fixture_guards(root):
 
 
 class Device:
-    def __init__(self, root, name, port):
+    def __init__(self, root, name, port, files_root=None):
         self.name=name
         self.home=root/(name+"-home")
-        self.files=root/(name+"-files")
+        self.files=(files_root or root)/(name+"-files")
         self.files.mkdir()
         self.port=port
         self.gui=port+1000
@@ -601,7 +602,7 @@ def restore(root,server):
         stage_rebuild(str(repo),rebuilt,manifest,60)
     archive=None if encrypted else run("git","--git-dir="+str(rebuilt),"archive","main")
     original_home=root/"old-server-home"
-    original_files=root/"old-server-files"
+    original_files=server.files.with_name("old-server-files")
     server.home.rename(original_home)
     server.files.rename(original_files)
     if encrypted:
@@ -612,9 +613,44 @@ def restore(root,server):
         expected=parsed[2]
         verify_for_startup(original_home,original_files,expected,60)
         # Exact same safe restoration primitive used by the repair runner.
+        main=refs(rebuilt)["refs/heads/main"]
+        split=server.home.parent!=server.files.parent
+        if split:
+            require(server.home.parent.stat().st_dev!=server.files.parent.stat().st_dev,
+                    "fixture_requires_distinct_filesystems")
+            # Exercise each independent capacity refusal before either
+            # destination exists. Only capacity observations are injected;
+            # actual subsequent checkout, writes and scans use both mounts.
+            real_statvfs=os.statvfs
+            for parent,reason in ((server.home.parent,"insufficient_sync_home_capacity"),
+                                  (server.files.parent,"insufficient_sync_live_capacity")):
+                def full_volume(path):
+                    fs=real_statvfs(path)
+                    if Path(path)==parent:
+                        values=list(fs)
+                        values[4]=0  # f_bavail
+                        return os.statvfs_result(values)
+                    return fs
+                with patch("sync_state.os.statvfs",side_effect=full_volume):
+                    try:
+                        restore_checkpoint_tree(rebuilt,server.home,server.files,
+                                                main,parsed,time.monotonic()+60)
+                    except RecoveryError as exc:
+                        require(str(exc)==reason,"unexpected_split_capacity_error")
+                    else:
+                        raise RuntimeError("split_capacity_refusal_missing")
+                require(not server.home.exists() and not server.files.exists(),
+                        "split_capacity_refusal_created_state")
+            print("PASS: insufficient native-home or live filesystem capacity blocks before writes",
+                  flush=True)
         restore_checkpoint_tree(rebuilt,server.home,server.files,
-                                refs(rebuilt)["refs/heads/main"],parsed,time.monotonic()+60)
+                                main,parsed,time.monotonic()+60)
         print("PASS: shared native checkpoint restore from isolated replica B",flush=True)
+        if split:
+            require(server.home.stat().st_dev!=server.files.stat().st_dev,
+                    "restored_split_filesystems_missing")
+            print("PASS: restored native home and encrypted working tree on distinct filesystems",
+                  flush=True)
     else:
         shutil.copytree(original_home,server.home)
         marker=original_files/".stfolder"
@@ -749,10 +785,18 @@ def experiment(root,devices):
     from recovery_crypto import digest
     original_rows=tree_rows(server.home,time.monotonic()+60)
     original=digest(original_rows)
+    original_live=tree_digest(server.files,time.monotonic()+60,live=True)
+    original_marker=tree_digest(server.files/".stfolder",time.monotonic()+60)
+    def verify_original_live():
+        old=server.files.with_name("old-server-files")
+        require(tree_digest(old,time.monotonic()+60,live=True)==original_live
+                and tree_digest(old/".stfolder",time.monotonic()+60)==original_marker,
+                "original_live_state_changed")
     try:
         metadata=restore(root,server)
         require(tree_digest(root/"old-server-home",time.monotonic()+60)==original,
                 "original_native_home_changed_during_restore")
+        verify_original_live()
     except Exception:
         # The original may already have been renamed by restore. Compare
         # only the preserved image, never the restarted copy.
@@ -790,6 +834,7 @@ def experiment(root,devices):
     verify_bytes(server.files,metadata,after_scan=True)
     require(tree_digest(root/"old-server-home",time.monotonic()+60)==original,
             "original_native_home_changed_during_reconnect")
+    verify_original_live()
     isolated()
     print(json.dumps({"state":"checkpoint_reconnect_verified","shutdown":"sigkill" if crash else "clean","liveVersions":1,
          "deletionTombstones":1,"stalePeersReconnected":1,"activationAllowed":False}),flush=True)
@@ -797,14 +842,23 @@ def experiment(root,devices):
 
 def main():
     isolated()
-    with tempfile.TemporaryDirectory(prefix="gtmd-checkpoint-") as directory:
-        root=Path(directory)
+    with ExitStack() as stack:
+        root=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gtmd-checkpoint-")))
+        split_mount=os.environ.get("GTMD_TEST_SPLIT_LIVE_MOUNT")
+        live_root=None
+        if split_mount:
+            mount=Path(split_mount)
+            require(os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1"
+                    and mount.is_mount() and mount.stat().st_dev!=root.stat().st_dev,
+                    "fixture_requires_distinct_filesystems")
+            live_root=Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix="gtmd-live-",dir=mount)))
         verify_scaffolding_contract(root)
         verify_fixture_guards(root)
         devices=[]
         try:
             for name,port in (("server",22000),("active",22001),("stale",22002)):
-                devices.append(Device(root,name,port))
+                devices.append(Device(root,name,port,live_root if name=="server" else None))
             experiment(root,devices)
         except Exception:
             # Synthetic fixtures only; logs aid diagnosis, but do not log
