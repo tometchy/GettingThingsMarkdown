@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
@@ -327,21 +328,36 @@ def seal_fixture_checkpoint(root,server,repo):
     else:
         raise RuntimeError("changed_guard_not_rejected")
     require(refs(staged)==old,"failed_combined_capture_published_refs")
-    # Native Git lock failure during prepare must not publish either ref.
-    lock=staged/"refs/heads/gtm-tenant.lock"
-    lock.parent.mkdir(parents=True,exist_ok=True)
-    lock.touch(exist_ok=False)
-    try:
-        try:
-            stage_stopped(staged,api,public,tenant,engine,recipients,
-                          server.home,server.files,guard,60,preserve_uncommitted=True)
-        except RecoveryError as exc:
-            require(str(exc)=="git_update_ref_exit_128","unexpected_source_lock_error")
-        else:
-            raise RuntimeError("locked_source_ref_was_published")
-        require(refs(staged)==old,"source_lock_partial_publication")
-    finally:
-        lock.unlink()
+    # Inject a real filesystem lock only at the native transaction boundary.
+    # An earlier empty .lock may make strict fsck fail on some Git builds;
+    # that is a valid preflight refusal, not a test of transaction prepare.
+    import anchored_git
+    def with_native_lock(target, operation):
+        real_git=anchored_git.git
+        attempts=[]
+        def locked_git(path,*args,**kwargs):
+            if Path(path)==target and args==("update-ref","--stdin"):
+                lock=target/"refs/heads/gtm-tenant.lock"
+                lock.parent.mkdir(parents=True,exist_ok=True)
+                lock.touch(exist_ok=False)
+                attempts.append(True)
+                try:
+                    return real_git(path,*args,**kwargs)
+                finally:
+                    lock.unlink()
+            return real_git(path,*args,**kwargs)
+        with patch.object(anchored_git,"git",side_effect=locked_git):
+            try:
+                operation()
+            except RecoveryError as exc:
+                require(str(exc)=="git_update_ref_exit_128","unexpected_native_lock_error")
+            else:
+                raise RuntimeError("locked_ref_was_published")
+        require(len(attempts)==1,"native_transaction_not_exercised")
+    with_native_lock(staged,lambda:stage_stopped(
+        staged,api,public,tenant,engine,recipients,server.home,server.files,
+        guard,60,preserve_uncommitted=True))
+    require(refs(staged)==old,"source_lock_partial_publication")
     candidate=stage_stopped(staged,api,public,tenant,engine,recipients,
                             server.home,server.files,guard,60,preserve_uncommitted=True)
     require(candidate["state"]=="checkpoint_candidate_staged"
@@ -377,16 +393,28 @@ def seal_fixture_checkpoint(root,server,repo):
     run("git","--git-dir",str(divergent),"update-ref","refs/heads/main",divergent_head)
     reject("checkpoint_replica_diverged",lambda:replicate_candidate(
            repo,divergent,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
-    lock=rebuilt/"refs/heads/gtm-tenant.lock"
-    lock.parent.mkdir(parents=True,exist_ok=True)
-    lock.touch(exist_ok=False)
-    try:
-        reject("git_update_ref_exit_128",lambda:replicate_candidate(
-               repo,rebuilt,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
-        require(refs(rebuilt)==before["refs"] and call("status")==before,
-                "target_lock_partial_publication")
-    finally:
-        lock.unlink()
+    with_native_lock(rebuilt,lambda:replicate_candidate(
+        repo,rebuilt,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+    require(refs(rebuilt)==before["refs"] and call("status")==before,
+            "target_lock_partial_publication")
+    # Simulate both possible mixed manifests after an interrupted multi-ref
+    # commit, not a claim to have reproduced a physical power failure.
+    # Do not silently finish or roll back either one.
+    for role_ref in ("refs/heads/main","refs/heads/gtm-tenant"):
+        partial=root/("partial-"+role_ref.rsplit("/",1)[1]+".git")
+        stage_rebuild(str(repo),partial,candidate["refs"],60)
+        isolated_git(partial,"update-ref",role_ref,before["refs"][role_ref],
+                     candidate["refs"][role_ref])
+        mixed=refs(partial)
+        require(mixed!=before["refs"] and mixed!=candidate["refs"],
+                "partial_manifest_fixture_invalid")
+        reject("checkpoint_replica_diverged",lambda:replicate_candidate(
+               repo,partial,api,public,tenant,digest(candidate["refs"]),engine,keys[1],60))
+        reject("recovery_refs_not_current_anchor",lambda:load(
+               partial,api,public,tenant,engine,keys[1]))
+        require(refs(partial)==mixed and call("status")==before,
+                "partial_manifest_modified")
+    print("PASS: native lock failures and both mixed manifests preserve refs and witness",flush=True)
     replicated=replicate_candidate(repo,rebuilt,api,public,tenant,
                                    digest(candidate["refs"]),engine,keys[1],60)
     require(replicated["acknowledged"] is False and call("status")==before,
