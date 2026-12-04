@@ -208,6 +208,31 @@ def main():
                 reject(verify_pair,"staging_live_mount_alias")
             finally:
                 run("umount",str(alias))
+            # The actual stage runner pins both mount FDs and locks. Use
+            # synthetic recorded receipt/restore boundary, not tenant data.
+            attempt=mount/"ci-op-1"
+            attempt.mkdir()
+            (mount/"preserve").rename(attempt/"preserve")
+            class Recorded:
+                def call(self,request):
+                    assert request["action"]=="status"
+                    state=PairWitness().call(request)
+                    state["repair"]["state"]="staged_verified"
+                    return state
+            def prepare(*args,**kwargs):
+                assert kwargs["live_root"]==live_mount and kwargs["live_pvc_uid"]==live_pvc
+                assert run("umount",str(mount),check=False).returncode!=0
+                assert run("umount",str(live_mount),check=False).returncode!=0
+                return {"state":"fixture_only","activationAllowed":False}
+            try:
+                with patch.object(stage_runner,"prepare_recorded_sync",side_effect=prepare):
+                    result=stage_runner.run(Recorded(),stage_identity,"ci-op",mount,public,key,
+                        60,guard=verify_pair,sync_config={},sync_age_key="fixture",
+                        sync_engine_version="fixture",live_root=live_mount)
+                assert result=={"state":"fixture_only","activationAllowed":False}
+            finally:
+                (attempt/"preserve").rename(mount/"preserve")
+                attempt.rmdir()
             run("umount",str(live_mount))
             reject(verify_pair,"pvc_not_exactly_one_mount")
             print("PASS: real paired LVM mount identity, missing inventory, alias and unmount refusal.",flush=True)

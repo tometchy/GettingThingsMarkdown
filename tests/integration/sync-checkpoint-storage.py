@@ -175,8 +175,7 @@ class Tests(unittest.TestCase):
 
     def test_split_prepare_rechecks_both_trees_and_uid(self):
         from sync_state import prepare_checkpoint
-        from sync_checkpoint_state import parse_archive
-        import os
+        from git_integrity import stage_rebuild
         home,files=self.stopped_source()
         version=cp.engine_version()
         payload,expected=capture_archive(home,files,version,time.monotonic()+60)
@@ -189,7 +188,7 @@ class Tests(unittest.TestCase):
         attempt=self.root/"repair-1-1"
         attempt.mkdir()
         repo=attempt/"repository.git"
-        run("git","clone","--bare",str(self.other),str(repo))
+        stage_rebuild(str(self.other),repo,out["refs"],60)
         with tempfile.TemporaryDirectory(dir="/dev/shm") as other:
             live_root=Path(other).resolve()
             self.assertNotEqual(attempt.stat().st_dev,live_root.stat().st_dev)
