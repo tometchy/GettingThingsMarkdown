@@ -196,6 +196,27 @@ def stage(root,server,api,witness,public,signing,tenant,repo,engine,age_key,stac
             assert result["state"]=="sync_checkpoint_prepared" and result["deviceIdVerified"] is True
             assert result["checkpointBytesVerified"] is True and result["activationAllowed"] is False
             assert stage_runner.run(*args,**kw)==result
+            before=call("status")
+            verified=stage_runner.run(*args,**kw,verify_only=True)
+            assert verified=={**result,"state":"sync_checkpoint_reverified"}
+            assert call("status")==before
+            attempt=before["repair"]["ticket"]["operation"]
+            ready_path=Path(primary["mount"])/attempt/"sync-state"/"ready.json"
+            hidden=ready_path.with_name("ready.test-backup")
+            ready_path.rename(hidden)
+            try:
+                try:
+                    stage_runner.run(*args,**kw,verify_only=True)
+                except RecoveryError as exc:
+                    assert str(exc)=="prepared_sync_checkpoint_required",str(exc)
+                else:
+                    raise AssertionError("verification_recreated_missing_ready")
+                assert not ready_path.exists()
+                assert call("status")==before
+            finally:
+                hidden.rename(ready_path)
+            assert stage_runner.run(*args,**kw,verify_only=True)==verified
+            print("PASS: paired checkpoint verification refuses missing ready without repair or witness mutation",flush=True)
     finally:
         http.shutdown()
         http.server_close()

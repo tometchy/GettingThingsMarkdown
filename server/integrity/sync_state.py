@@ -331,7 +331,7 @@ def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
 
 
 def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout=86400, *,
-                       live_attempt=None,live_pvc_uid=None):
+                       live_attempt=None,live_pvc_uid=None,verify_only=False):
     """Restore a checkpoint from the authenticated repair generation.
 
     Caller must authenticate and recheck current witness and physical
@@ -358,6 +358,10 @@ def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout
                 and dest.parent not in live_attempt.parents,
                 "invalid_sync_live_staging_path")
     files=(live_attempt if split else dest)/"files"
+    if verify_only:
+        require(split and dest.is_dir() and live_attempt.is_dir()
+                and (dest/"ready.json").is_file() and not (dest/"ready.json").is_symlink(),
+                "prepared_sync_checkpoint_required")
     require(refs(repo)==manifest,"sync_manifest_mismatch")
     scrub(repo,remaining(deadline),manifest)
     require(engine_version()==version,"checkpoint_engine_version_mismatch")
@@ -383,6 +387,7 @@ def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout
                     "incomplete_or_conflicting_sync_state")
             local_tree(live_attempt.parent,live_attempt,reason="checkpoint_unsafe_local_state")
     else:
+        require(not verify_only,"prepared_sync_checkpoint_required")
         dest.mkdir(mode=0o700)
         if split:
             live_attempt.mkdir(mode=0o700)
@@ -395,10 +400,13 @@ def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout
     checked=verify(repo,files,main,remaining(deadline),sync_marker=True)
     verify_state(home,files,expected,remaining(deadline))
     require(refs(repo)==manifest,"sync_manifest_changed")
-    if not ready.exists():
+    if verify_only:
+        require(ready.is_file() and not ready.is_symlink() and decode(read(ready))==record,
+                "prepared_sync_checkpoint_changed")
+    elif not ready.exists():
         atomic_json(ready,record)
         fsync_directory(dest)
         fsync_directory(dest.parent)
-    return {"state":"sync_checkpoint_prepared","files":checked["files"],
+    return {"state":"sync_checkpoint_reverified" if verify_only else "sync_checkpoint_prepared","files":checked["files"],
             "verifiedBytes":checked["verifiedBytes"],"deviceIdVerified":True,
             "checkpointBytesVerified":True,"nativeIndexVerified":False,"activationAllowed":False}

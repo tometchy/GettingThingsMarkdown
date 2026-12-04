@@ -72,12 +72,12 @@ def validate_contents(root, operation):
 
 
 def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
-                          witness_public, engine_version, *, live_root=None, live_pvc_uid=None):
+                          witness_public, engine_version, *, live_root=None, live_pvc_uid=None, verify_only=False):
     from sync_state import prepare_checkpoint
     require(identity["target_role"] == "sync", "sync_state_requires_sync_role")
     status = api.call({"action":"status","tenant":identity["tenant"]})
     repair = status["repair"]
-    require(status["generation"] == identity["generation"] and repair["operation"] == operation
+    require(repair is not None and status["generation"] == identity["generation"] and repair["operation"] == operation
             and repair["targetRole"] == "sync" and repair["targetPvcUid"] == identity["target_pvc_uid"]
             and repair["state"] == "staged_verified" and status["writerFence"]["phase"] == "frozen",
             "sync_state_repair_not_verified")
@@ -108,10 +108,10 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
             and status["refs"]==ticket["refs"]
             and set(status["writerFence"]["freeze"]["proofs"])=={"sync","history"},
             "sync_checkpoint_repair_anchor_mismatch")
-    extra={}
+    extra={"verify_only":True} if verify_only else {}
     if live_root is not None:
         extra={"live_attempt":Path(live_root)/ticket["operation"],
-               "live_pvc_uid":live_pvc_uid}
+               "live_pvc_uid":live_pvc_uid,**extra}
     result=prepare_checkpoint(attempt/"repository.git",attempt/"sync-state",
                               ticket["refs"],cfg,age_key,anchor,engine_version,timeout,**extra)
     require(api.call({"action":"status","tenant":identity["tenant"]})==status,
@@ -121,7 +121,7 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
 
 def run(api, identity, operation, root, witness_public, target_key, timeout=86400,
         allow_local_test_source=False, guard=None, sync_config=None, sync_age_key=None,
-        sync_engine_version=None, live_root=None):
+        sync_engine_version=None, live_root=None, verify_only=False):
     require(identifier(operation) and TENANT.fullmatch(identity["tenant"]), "invalid_operation")
     root = Path(root)
     require((sync_config is None and sync_age_key is None and sync_engine_version is None)
@@ -136,6 +136,8 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
     require(live_root is None or (guard is not None and identity["target_role"]=="sync"
             and root!=live_root and root not in live_root.parents and live_root not in root.parents),
             "invalid_live_staging_root")
+    require(not verify_only or (guard is not None and live_root is not None
+            and sync_config is not None), "prepared_sync_pair_verification_required")
     roots=[root]+([live_root] if live_root is not None else [])
     binding=None
     with ExitStack() as stack:
@@ -170,14 +172,25 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
         check()
         # Hold both mount FDs and both locks until the operation ends.
         for path,root_fd in zip(roots,root_fds):
-            fd=os.open(".gtmd-stage.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,
-                       0o600,dir_fd=root_fd)
+            flags=os.O_NOFOLLOW|os.O_CLOEXEC
+            flags |= os.O_RDONLY if verify_only else os.O_CREAT|os.O_RDWR
+            try:
+                fd=os.open(".gtmd-stage.lock",flags,0o600,dir_fd=root_fd)
+            except FileNotFoundError:
+                raise RecoveryError("prepared_sync_stage_lock_missing") from None
             stack.callback(os.close,fd)
             lock=os.fstat(fd)
             require(stat.S_ISREG(lock.st_mode) and lock.st_uid==os.getuid()
                     and not lock.st_mode&0o077, "insecure_stage_lock")
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             validate_contents(path,operation)
+        if verify_only:
+            check()
+            result=prepare_recorded_sync(api,identity,operation,root,sync_config,
+                sync_age_key,timeout,witness_public,sync_engine_version,
+                live_root=live_root,live_pvc_uid=binding["live"]["pvcUid"],verify_only=True)
+            check()
+            return result
         pair = get_ticket(api,identity,operation)
         if pair is None:
             if sync_config is not None:
@@ -238,6 +251,8 @@ def main():
     p.add_argument("--sync-inventory", help="Optional one-shot offline Sync state after recorded Git receipt")
     p.add_argument("--sync-age-key", help="One-shot infrastructure checkpoint decryption key")
     p.add_argument("--sync-engine-version", help="Exact version token of the pinned Syncthing binary")
+    p.add_argument("--verify-prepared-sync",action="store_true",
+                   help="Reverify an existing paired checkpoint; no ticket, restore, receipt or activation")
     p.add_argument("--generation",type=int,required=True)
     p.add_argument("--timeout",type=int,default=86400)
     a=p.parse_args()
@@ -285,7 +300,8 @@ def main():
         result=run(witness,identity,a.operation,Path(host["mount"]),
                    a.witness_public,a.target_key,a.timeout,guard=guard,
                    sync_config=sync_config,sync_age_key=a.sync_age_key,sync_engine_version=a.sync_engine_version,
-                   live_root=Path(live_host["mount"]) if live_host else None)
+                   live_root=Path(live_host["mount"]) if live_host else None,
+                   verify_only=a.verify_prepared_sync)
         print(json.dumps(result,separators=(",",":")))
     except (RecoveryError,IntegrityError,OSError,ValueError,KeyError,TypeError,AttributeError,ImportError,subprocess.SubprocessError,tarfile.TarError,ET.ParseError,EOFError) as exc:
         print(json.dumps({"event":"gtmd_stage_runner","state":"failed",
