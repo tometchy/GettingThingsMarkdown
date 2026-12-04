@@ -163,3 +163,5 @@ Paired repair allocation reserves only the existing required role volumes on one
 Paired physical staging reuses the already reserved volumes; no third copy, new service or price change. Keep the two mount FDs and locks only for the one-shot operation; measure full scan, transient capacity and restore duration before admission.
 
 The integrated native paired-LVM test uses disposable CI loop volumes only, the pinned existing image and a short-lived source fixture. No permanent resources or customer price change; production sizing still requires measured full-scale recovery duration and capacity.
+
+Explicit paired checkpoint re-verification reuses the already prepared volumes and existing scrub/checkpoint scan; count its duration in pre-cutover RTO. No permanent resources or plan-price change.
