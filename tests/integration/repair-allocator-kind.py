@@ -72,7 +72,7 @@ def main():
                                    "disks": [{"id": str(i+1)*24, "mount": "/tmp/gtmd-repair-ci-"+str(i)}]})
     ns = inventory["nodes"]
     cfg = a.inventory(inventory)
-    names = ["ci-repair-old", "ci-repair-small", "ci-repair-fit", "ci-repair-large", "ci-repair-other"]
+    names = ["ci-repair-old", "ci-repair-small", "ci-repair-fit", "ci-repair-large", "ci-repair-other", "ci-repair-old-live"]
 
     def pv(name, i, cap, spare=True):
         n = ns[i]
@@ -119,6 +119,13 @@ def main():
         create(old)
         k("-n", tenant, "wait", "--for=jsonpath={.status.phase}=Bound", "pvc/sync-data", "--timeout=60s")
         old_uid = get("-n",tenant,"get","pvc","sync-data")["metadata"]["uid"]
+        create(pv(names[5],0,"8Gi",False))
+        old_live=json.loads(json.dumps(old))
+        old_live["metadata"]["name"]="sync-live"
+        old_live["spec"].update(volumeName=names[5],resources={"requests":{"storage":"8Gi"}})
+        create(old_live)
+        k("-n",tenant,"wait","--for=jsonpath={.status.phase}=Bound","pvc/sync-live","--timeout=60s")
+        live_uid=get("-n",tenant,"get","pvc","sync-live")["metadata"]["uid"]
         assert k("auth","can-i","patch","pv","--as="+ACTOR,check=False).stdout.strip() == b"no"
         assert k("auth","can-i","create","pvc","-n",tenant,"--as="+ACTOR,check=False).stdout.strip() == b"no"
         assert k("auth","can-i","create","pod","-n",a.NAMESPACE,"--as="+ACTOR,check=False).stdout.strip() == b"no"
@@ -143,7 +150,7 @@ def main():
                 for role in ("sync","history")}}}))
             witness = w.Witness(root/"state",w.config(config,keys["witness"][0]),keys["witness"][0])
             witness.initialize(tenant)
-            writer_fence.enroll(witness,tenant,{"sync":{"podUid":uid(),"nodeUid":ns[0]["uid"],"pvcUids":[old_uid]},
+            writer_fence.enroll(witness,tenant,{"sync":{"podUid":uid(),"nodeUid":ns[0]["uid"],"pvcUids":sorted([old_uid,live_uid])},
                                                 "history":{"podUid":uid(),"nodeUid":ns[2]["uid"],"pvcUids":[uid()]}})
             anchor = witness.challenge(tenant,"anchor")
             def scan(role):
@@ -169,7 +176,8 @@ def main():
             for name,i,cap in [(names[1],1,"9Gi"),(names[2],1,"12Gi"),(names[3],1,"20Gi"),(names[4],2,"10Gi")]:
                 create(pv(name,i,cap))
             k("wait","--for=jsonpath={.status.phase}=Available","pv/"+names[2],"--timeout=60s")
-            assert reconcile(False)["candidatePV"] == names[2]
+            preview=reconcile(False)
+            assert preview["candidatePV"] == names[2] and preview["candidateLivePV"] == names[1]
             # No ordinary claim in tenant can consume the reserved class.
             misuse = json.loads(json.dumps(old))
             misuse["metadata"]["name"]="misuse"
@@ -187,8 +195,9 @@ def main():
             assert initial["state"] in ("waiting_for_binding","allocated")
             name="repair-"+digest(ch)[:32]
             k("-n",a.NAMESPACE,"wait","--for=jsonpath={.status.phase}=Bound","pvc/"+name,"--timeout=60s")
+            k("-n",a.NAMESPACE,"wait","--for=jsonpath={.status.phase}=Bound","pvc/"+name+"-live","--timeout=60s")
             result=reconcile()
-            assert result["state"]=="allocated" and result["targetPV"]==names[2]
+            assert result["state"]=="allocated" and result["targetPV"]==names[2] and result["targetLivePV"]==names[1]
             assert result==reconcile()
             stage_token=root/"stage-token"
             stage_token.write_bytes(k("-n","gtm-system","create","token","gtm-repair-stage","--duration=10m").stdout)
@@ -197,12 +206,14 @@ def main():
                                "ci-incident","sync",apply=False)==result
             f=witness.status(tenant)["writerFence"]
             assert f["freeze"]["challenge"]==ch and f["freeze"]["plan"]["targetPvcUid"]==result["targetPvcUid"]
-            deny(["-n",a.NAMESPACE,"annotate","pvc",name,"gtmd.io/tenant=changed","--overwrite","--dry-run=server"],
+            assert f["freeze"]["plan"]["targetLivePvcUid"]==result["targetLivePvcUid"]
+            deny(["-n",a.NAMESPACE,"annotate","pvc",name+"-live","gtmd.io/tenant=changed","--overwrite","--dry-run=server"],
                  "GTMD recovery claim binding and incident are immutable")
             deny(["-n",a.NAMESPACE,"delete","pvc",name,"--dry-run=server"],"GTMD recovery claims cannot be deleted")
             assert get("-n",tenant,"get","pvc","sync-data")["metadata"]["uid"]==old_uid
+            assert get("-n",tenant,"get","pvc","sync-live")["metadata"]["uid"]==live_uid
             assert get("get","pv",names[3])["status"]["phase"]=="Available"
-            print("PASS: freeze without capacity, native best-fit static binding, one immutable incident target, no pod/ordinary claim escape.")
+            print("PASS: freeze without capacity, native best-fit static binding, immutable paired incident targets, no pod/ordinary claim escape.")
     finally:
         k("delete","validatingadmissionpolicybinding",*POLICIES,"--ignore-not-found",check=False)
         k("delete","validatingadmissionpolicy",*POLICIES,"--ignore-not-found",check=False)

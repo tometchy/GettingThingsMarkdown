@@ -200,6 +200,33 @@ class Tests(unittest.TestCase):
             with self.assertRaises(c.RecoveryError):
                 f.freeze(self.w,TENANT,incident,role,pvc)
 
+    def test_pair_plan_is_atomic_and_immutable(self):
+        anchor=self.w.challenge(TENANT,"anchor")
+        refs={r:"1"*40 for r in w.REQUIRED}
+        def scan(role):
+            return c.sign({"schema":1,"kind":"replica_scan","tenant":TENANT,"role":role,
+                "cloud":role,"challengeDigest":c.digest(anchor["payload"]),"refs":refs,
+                "verifiedUnix":self.now,"appendOnlyVerified":True},self.keys[role][0])
+        self.w.anchor(TENANT,scan("sync"),scan("history"))
+        ch=f.freeze(self.w,TENANT,"pair")
+        req={"tenant":TENANT,"action":"plan-repair","incident":"pair",
+             "targetRole":"sync","targetPvcUid":"new-data","targetLivePvcUid":"new-live"}
+        for extra in ({"targetLivePvcUid":"new-data"},{"targetLivePvcUid":"history-pvc"},
+                      {"targetRole":"history"},{"targetLivePvcUid":None}):
+            with self.assertRaises(c.RecoveryError):
+                api.dispatch(self.w,{**req,**extra})
+        self.assertIsNone(self.w.status(TENANT)["writerFence"]["freeze"]["plan"])
+        self.assertEqual(api.dispatch(self.w,req),ch)
+        self.assertEqual(api.dispatch(self.w,req),ch)
+        plan=self.w.status(TENANT)["writerFence"]["freeze"]["plan"]
+        self.assertEqual(plan["targetLivePvcUid"],"new-live")
+        self.assertEqual(plan["targetPvcUid"],"new-data")
+        for changed in ({**req,"targetLivePvcUid":"other-live"},
+                        {k:v for k,v in req.items() if k!="targetLivePvcUid"}):
+            with self.assertRaises(c.RecoveryError):
+                api.dispatch(self.w,changed)
+        self.assertEqual(self.w.status(TENANT)["writerFence"]["freeze"]["plan"],plan)
+
     def test_orchestrator_collects_stop_proofs_before_allocation(self):
         ch=self.w.challenge(TENANT,"anchor")
         refs={r:"1"*40 for r in w.REQUIRED}

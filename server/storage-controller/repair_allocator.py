@@ -2,8 +2,8 @@
 """One-shot repair allocation using the native static Kubernetes PV binder.
 
 No PV mutation, dynamic provisioning, new database, daemon, pod, deletion,
-or activation. Freeze first; reserve one isolated staging claim per incident.
-The existing witness stores the immutable target UID after binding.
+or activation. Freeze first; reserve the isolated staging claim(s) per incident.
+The existing witness stores the immutable target UID set after binding.
 """
 import argparse
 import json
@@ -61,7 +61,7 @@ def freeze_status(witness, public, tenant, incident, apply):
     return ch, s
 
 
-def source_context(api, config, tenant, role, ch):
+def source_context(api, config, tenant, role, ch, *, live=False):
     classes, nodes = config
     enrolled = ch["writers"][role]
     other = ch["writers"]["history" if role == "sync" else "sync"]
@@ -70,8 +70,9 @@ def source_context(api, config, tenant, role, ch):
     require(len(old_nodes) == len(other_nodes) == 1 and old_nodes[0]["cloud"] != other_nodes[0]["cloud"],
             "replica_cloud_inventory_mismatch")
     old = old_nodes[0]
-    claim = api.get(claim_path(tenant, role + "-data"))
-    require(metadata(claim).get("name") == role + "-data"
+    claim_name = "sync-live" if live else role + "-data"
+    claim = api.get(claim_path(tenant, claim_name))
+    require(metadata(claim).get("name") == claim_name
             and metadata(claim).get("uid") in enrolled["pvcUids"], "original_claim_identity_mismatch")
     pv_name = claim["spec"]["volumeName"]
     require(name(pv_name), "invalid_original_pv")
@@ -128,10 +129,10 @@ def compatible(api, config, repair_class, context, pv, volumes, now, health_cach
     return True
 
 
-def claim_spec(pv, tenant, role, ch, context, repair_class):
+def claim_spec(pv, tenant, role, ch, context, repair_class, *, live=False):
     _, _, capacity, old_uid = context
     return {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-            "metadata": {"name": "repair-" + digest(ch)[:32], "namespace": NAMESPACE,
+            "metadata": {"name": "repair-" + digest(ch)[:32] + ("-live" if live else ""), "namespace": NAMESPACE,
                          "annotations": {PREFIX+"tenant": tenant, PREFIX+"role": role,
                                          PREFIX+"freeze-digest": digest(ch),
                                          PREFIX+"old-pvc-uid": old_uid,
@@ -158,6 +159,26 @@ def validate_claim(actual, expected):
             "repair_claim_identity_mismatch")
 
 
+def validate_target(api, config, repair_class, tenant, role, ch, context,
+                    actual, pv, volumes, now, *, live=False):
+    expected = claim_spec(pv, tenant, role, ch, context, repair_class, live=live)
+    validate_claim(actual, expected)
+    require(compatible(api, config, repair_class, context, pv, volumes, now),
+            "target_volume_no_longer_eligible")
+    uid = metadata(actual)["uid"]
+    ref = pv["spec"].get("claimRef") or {}
+    if ref:
+        require(ref.get("namespace") == NAMESPACE and ref.get("name") == ident(actual)
+                and ref.get("uid") in (None, "", uid), "target_volume_claim_conflict")
+    phase = actual.get("status", {}).get("phase", "Pending")
+    if phase != "Bound" or pv["status"]["phase"] != "Bound":
+        require(phase == "Pending" and pv["status"]["phase"] in ("Available", "Bound"),
+                "repair_binding_failed")
+        return False
+    bound(actual, pv, NAMESPACE)
+    return True
+
+
 def reconcile(api, witness, public, config, repair_class, tenant, incident, role, *,
               apply=False, now=time.time):
     require(isinstance(tenant, str) and TENANT.fullmatch(tenant) and identifier(incident)
@@ -168,80 +189,113 @@ def reconcile(api, witness, public, config, repair_class, tenant, incident, role
     def result(state, **extra):
         return {"state": state, "tenant": tenant, "incident": incident, "role": role,
                 "epoch": ch["epoch"], "activationAllowed": False, **extra}
-    # Freeze even without an anchor. Never allocate without a verified anchor.
     if not status["generation"] or not status["anchorDigest"]:
         return result("waiting_for_anchor")
     require(name(repair_class) and repair_class in config[0], "invalid_repair_storage_class")
     sc = api.get("/apis/storage.k8s.io/v1/storageclasses/" + repair_class)
     require(sc["provisioner"] == "kubernetes.io/no-provisioner"
             and sc.get("volumeBindingMode") == "Immediate", "repair_class_must_be_static_immediate")
-    context = source_context(api, config, tenant, role, ch)
+    enrolled = ch["writers"][role]["pvcUids"]
+    require(len(enrolled) in ((1, 2) if role == "sync" else (1,)), "unexpected_writer_claims")
+    split = role == "sync" and len(enrolled) == 2
+    contexts = [source_context(api, config, tenant, role, ch)]
+    if split:
+        contexts.append(source_context(api, config, tenant, role, ch, live=True))
+    require({c[3] for c in contexts} == set(enrolled), "original_claim_set_mismatch")
     claim_name = "repair-" + digest(ch)[:32]
-    path = claim_path(NAMESPACE, claim_name)
-    actual = get_optional(api, path)
+    names = [claim_name] + ([claim_name+"-live"] if split else [])
+    paths = [claim_path(NAMESPACE, n) for n in names]
+    claims = [get_optional(api, path) for path in paths]
     plan = status["writerFence"]["freeze"].get("plan")
-    if plan:
-        require(actual is not None and plan["targetRole"] == role
-                and plan["targetPvcUid"] == metadata(actual).get("uid"),
+    def targets():
+        return dict(zip(["targetPvcUid","targetLivePvcUid"], [metadata(c)["uid"] for c in claims]))
+    def match_plan(value):
+        require(all(c is not None for c in claims)
+                and value == {"targetRole":role, "generation":status["generation"],
+                              "anchorDigest":status["anchorDigest"], **targets()},
                 "existing_repair_plan_conflict")
+    if plan:
+        match_plan(plan)
+    require(not split or claims[1] is None or claims[0] is not None,
+            "incomplete_repair_claim_pair")
     volumes = list(api.list("/api/v1/persistentvolumes"))
-    if actual is None:
-        candidates = sorted((pv for pv in volumes if reserve_patch(pv)
-                             and pv["spec"].get("storageClassName") == repair_class),
-                            key=lambda v: (size(v["spec"]["capacity"]["storage"]), ident(v)))
-        cache = {}
-        pv = next((v for v in candidates if compatible(api, config, repair_class, context,
-                   v, volumes, now(), cache)), None)
-        if pv is None:
-            return result("waiting_for_capacity")
-        expected = claim_spec(pv, tenant, role, ch, context, repair_class)
-        if not apply:
-            return result("allocation_required", candidatePV=ident(pv))
-        # One deterministic name is the reservation; volumeName prohibits
-        # dynamic fallback or substitution. The native binder arbitrates PV
-        # races. A lost POST reply is recovered by GET on the next invocation.
+    candidates = sorted((pv for pv in volumes if reserve_patch(pv)
+                         and pv["spec"].get("storageClassName") == repair_class),
+                        key=lambda v: (size(v["spec"]["capacity"]["storage"]), ident(v)))
+    cache = {}
+    choices = []
+    for i, (context, actual) in enumerate(zip(contexts, claims)):
+        if actual is not None:
+            pv_name = actual["spec"]["volumeName"]
+            require(name(pv_name), "invalid_repair_pv")
+            pv = api.get("/api/v1/persistentvolumes/" + pv_name)
+            validate_target(api, config, repair_class, tenant, role, ch, context,
+                            actual, pv, volumes, now(), live=i==1)
+            choices.append([pv])
+        else:
+            choices.append([v for v in candidates if compatible(api, config, repair_class, context,
+                            v, volumes, now(), cache)])
+    def pair_ok(a, b):
+        # The same replacement pod needs both volumes on the same node;
+        # separate LVs may intentionally share one physical disk pool.
+        return (metadata(a)["uid"] != metadata(b)["uid"]
+                and mapping(a, config[1])[0] == mapping(b, config[1])[0])
+    if split:
+        chosen = next(([a,b] for a in choices[0] for b in choices[1] if pair_ok(a,b)), None)
+    else:
+        chosen = choices[0][:1] or None
+    if chosen is None:
+        require(not all(c is not None for c in claims), "repair_target_pair_mismatch")
+        return result("waiting_for_capacity")
+    missing = [i for i,c in enumerate(claims) if c is None]
+    if missing and not apply:
+        return result("allocation_required", candidatePV=ident(chosen[0]),
+                      **({"candidateLivePV":ident(chosen[1])} if split else {}))
+    # Deterministic names, primary before live. Never replace a reservation
+    # after a lost reply. No witness plan until both native bindings pass.
+    for i in missing:
+        expected = claim_spec(chosen[i], tenant, role, ch, contexts[i], repair_class, live=i==1)
         try:
             api.request("POST", "/api/v1/namespaces/" + NAMESPACE + "/persistentvolumeclaims", expected)
         except ApiError as exc:
             if exc.code != 409:
                 raise
-        actual = api.get(path)
-    pv_name = actual["spec"]["volumeName"]
-    require(name(pv_name), "invalid_repair_pv")
-    pv = api.get("/api/v1/persistentvolumes/" + pv_name)
-    expected = claim_spec(pv, tenant, role, ch, context, repair_class)
-    validate_claim(actual, expected)
-    require(compatible(api, config, repair_class, context, pv, volumes, now()),
-            "target_volume_no_longer_eligible")
-    ref = pv["spec"].get("claimRef") or {}
-    uid = metadata(actual)["uid"]
-    if ref:
-        require(ref.get("namespace") == NAMESPACE and ref.get("name") == claim_name
-                and ref.get("uid") in (None, "", uid), "target_volume_claim_conflict")
-    phase = actual.get("status", {}).get("phase", "Pending")
-    if phase != "Bound" or pv["status"]["phase"] != "Bound":
-        require(phase == "Pending"
-                and pv["status"]["phase"] in ("Available", "Bound"), "repair_binding_failed")
-        return result("waiting_for_binding", targetPvcUid=uid)
-    bound(actual, pv, NAMESPACE)
-    # Confirm witness incident/epoch again, before attaching immutable target.
-    latest, s = freeze_status(witness, public, tenant, incident, False)
-    require(latest == ch and s["generation"] == status["generation"]
-            and s["anchorDigest"] == status["anchorDigest"], "freeze_changed_during_allocation")
-    existing = s["writerFence"]["freeze"].get("plan")
+        claims[i] = api.get(paths[i])
+        validate_claim(claims[i], expected)
+    # Re-read both objects and all PVs, including any binding/name conflicts.
+    claims = [api.get(path) for path in paths]
+    volumes = list(api.list("/api/v1/persistentvolumes"))
+    actual_pvs = []
+    ready = []
+    for i,c in enumerate(claims):
+        pv_name = c["spec"]["volumeName"]
+        require(name(pv_name), "invalid_repair_pv")
+        pv = api.get("/api/v1/persistentvolumes/" + pv_name)
+        require(metadata(pv)["uid"] == metadata(chosen[i])["uid"], "repair_target_changed")
+        actual_pvs.append(pv)
+        ready.append(validate_target(api, config, repair_class, tenant, role, ch, contexts[i],
+                                     c, pv, volumes, now(), live=i==1))
+    require(not split or (pair_ok(*actual_pvs) and len(set(targets().values()))==2),
+            "repair_target_pair_mismatch")
+    if not all(ready):
+        require(plan is None, "existing_repair_plan_conflict")
+        return result("waiting_for_binding", **targets())
+    latest, state = freeze_status(witness, public, tenant, incident, False)
+    require(latest == ch and state["generation"] == status["generation"]
+            and state["anchorDigest"] == status["anchorDigest"], "freeze_changed_during_allocation")
+    existing = state["writerFence"]["freeze"].get("plan")
     if existing:
-        require(existing["targetRole"] == role and existing["targetPvcUid"] == uid,
-                "existing_repair_plan_conflict")
+        match_plan(existing)
     elif apply:
-        witness.call({"tenant": tenant, "action": "plan-repair", "incident": incident,
-                      "targetRole": role, "targetPvcUid": uid})
-        _, s = freeze_status(witness, public, tenant, incident, False)
-        require(s["writerFence"]["freeze"]["plan"]["targetPvcUid"] == uid
-                and s["writerFence"]["freeze"]["plan"]["targetRole"] == role,
-                "repair_plan_not_persisted")
+        witness.call({"tenant":tenant, "action":"plan-repair", "incident":incident,
+                      "targetRole":role, **targets()})
+        latest, state = freeze_status(witness, public, tenant, incident, False)
+        require(latest == ch, "freeze_changed_during_allocation")
+        match_plan(state["writerFence"]["freeze"]["plan"])
     return result("allocated" if existing or apply else "binding_verified",
-                  targetPvcUid=uid, targetNamespace=NAMESPACE,
-                  targetPV=ident(pv), physicalMountVerified=False)
+                  **targets(), targetNamespace=NAMESPACE, targetPV=ident(actual_pvs[0]),
+                  **({"targetLivePV":ident(actual_pvs[1])} if split else {}),
+                  physicalMountVerified=False)
 
 
 def main():

@@ -192,9 +192,15 @@ blokuje pozorny rozdział na jednym urządzeniu lub zagnieżdżone cele.
 konkretną stronę, przed utworzeniem któregokolwiek drzewa. Sprawdź `findmnt`,
 `df -h` i `df -i` obu mountów; zachowaj istniejący stan, nie omijaj rezerwy.
 CI używa dwóch tmpfs w network-none crash fixture; nie jest to dowód LVM/PVC.
-Stage runner nadal ma jeden autoryzowany mount. Nie wywołuj prymitywu ręcznie
-na wolumenach tenantów; przypięcie i autoryzacja obu docelowych PVC/LV oraz
-integracja stage runner pozostają otwarte.
+Stage runner nadal ma jeden autoryzowany mount. Allocator dla zamrożonego
+Sync z dwoma PVC rezerwuje dwa różne static PV na tym samym zdrowym węźle:
+repair-<digest> i repair-<digest>-live. Sprawdź oba przez `kubectl -n gtm-recovery get pvc`
+i oba odpowiadające PV; plan witness musi zawierać targetPvcUid i targetLivePvcUid
+w tej samej generacji. Przy waiting_for_capacity lub waiting_for_binding nie kasuj
+ani nie zamieniaj częściowej rezerwacji; ponów tę samą operację. Błędy
+original_claim_set_mismatch, repair_target_pair_mismatch, existing_repair_plan_conflict
+wymagają diagnozy tożsamości, nie retarget. Nie wywołuj prymitywu ręcznie na
+wolumenach tenantów; fizyczne przypięcie obu LV i integracja stage runner otwarte.
 
 ## 9. Utworzenie checkpointu zatrzymanego Sync (development)
 

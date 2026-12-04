@@ -41,8 +41,12 @@ def dispatch(witness, data):
               "reserve-retention": {"holdId","generation"}, "retention-status": {"holdId"},
               "retention-intent-open": {"holdId","pathDigest"}, "retention-intent-cancel": {"holdId","pathDigest"},
               "retention-intent-status": {"holdId","pathDigest"}, "retention-incident-extend": {"untilUnix"}}
-    require(isinstance(operation, str) and operation in fields and set(data) == base | fields[operation],
-            "invalid_request_fields")
+    require(isinstance(operation, str) and operation in fields, "invalid_request_fields")
+    expected = base | fields[operation]
+    if operation == "plan-repair" and "targetLivePvcUid" in data:
+        expected = expected | {"targetLivePvcUid"}
+        require(data["targetLivePvcUid"] is not None, "invalid_live_repair_target")
+    require(set(data) == expected, "invalid_request_fields")
     if operation in RETENTION_ACTIONS:
         from retention_protection import open_intent,cancel_intent,intent_status,extend_incident,HOLD_ID,PATH_DIGEST
         if operation=="retention-incident-extend":
@@ -83,7 +87,8 @@ def dispatch(witness, data):
         if operation == "writer-permit":
             return fence.permit(witness,tenant,data["role"],data["evidence"])
         if operation == "plan-repair":
-            return fence.freeze(witness,tenant,data["incident"],data["targetRole"],data["targetPvcUid"])
+            return fence.freeze(witness,tenant,data["incident"],data["targetRole"],data["targetPvcUid"],
+                                data.get("targetLivePvcUid"))
         if operation == "freeze-writers":
             return fence.freeze(witness,tenant,data["incident"])
         if operation == "confirm-writer-stop":
