@@ -101,7 +101,7 @@ class GitMailWriterTests(unittest.TestCase):
             self.assertEqual(first, git("rev-parse", "gtm-vault"))
             self.assertEqual(first, subprocess.check_output(["git", "--git-dir", str(remote),
                 "rev-parse", "gtm-vault"]).strip())
-            self.assertEqual(git("show", "gtm-vault:vault.enc"), raw)
+            self.assertEqual(subprocess.check_output(["git", "show", "gtm-vault:vault.enc"], env=env), raw)
             self.assertEqual(git("rev-parse", "main"), main)
             self.assertEqual(list(work.iterdir()), [])
             with self.assertRaises(writer.VaultConflict): writer.store_vault(other)

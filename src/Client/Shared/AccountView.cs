@@ -51,7 +51,7 @@ public sealed class AccountView : UserControl
     private readonly CheckBox _newKeyAcknowledged = new();
     private readonly Button _recovery = new();
     private readonly TextBox _recoveryImport = new() { PasswordChar = '●',
-        PlaceholderText = "Paste recovery secret from your trusted device" };
+        PlaceholderText = "Paste recovery code from independent backup" };
     private readonly Button _importRecovery = new();
     private readonly Button _tenantRefresh = new();
     private readonly ListBox _devices = new() { MaxHeight = 160 };
@@ -219,7 +219,7 @@ public sealed class AccountView : UserControl
         {
             if (_current is null || _sync is null || _newKeyAcknowledged.IsChecked != true)
                 throw new InvalidOperationException(T("Potwierdź, że to nowy folder bez wcześniejszych danych.", "Confirm this is a new folder without existing data."));
-            await _sync.GenerateRecoverySecretAsync("notes");
+            await _sync.GenerateRecoverySecretAsync(_api, "notes");
             _newKeyAcknowledged.IsChecked = false;
             _syncState.Text = T("Skopiuj klucz do niezależnego sejfu lub na papier. Następnie wklej go z kopii i potwierdź przed synchronizacją.",
                 "Copy the key to an independent password vault or paper. Then paste it from that backup and confirm before syncing.");
@@ -227,17 +227,17 @@ public sealed class AccountView : UserControl
         _importRecovery.Click += async (_, _) => await ExecuteAsync(async () =>
         {
             if (_current is null || _sync is null) throw new InvalidOperationException("Sign in first.");
-            await _sync.ImportRecoverySecretAsync("notes", _recoveryImport.Text ?? "");
+            await _sync.ImportRecoverySecretAsync(_api, "notes", _recoveryImport.Text ?? "");
             _recoveryImport.Text = "";
-            _syncState.Text = T("Klucz odzyskiwania potwierdzony lokalnie. Zachowaj niezależną kopię.",
-                "Recovery key confirmed locally. Keep the independent backup.");
+            _syncState.Text = T("Sejf odblokowany lokalnie; zapis w obu Git potwierdzony. Zachowaj niezależną kopię kodu.",
+                "Vault unlocked locally; both Git copies confirmed. Keep the independent code backup.");
         });
         _recovery.Click += async (_, _) => await ExecuteAsync(async () =>
         {
             if (_sync is null) return;
             var key = await _sync.ExportRecoverySecretAsync("notes");
             if (string.IsNullOrEmpty(key))
-                throw new InvalidOperationException("No recovery key exists yet.");
+                throw new InvalidOperationException(T("Kod dostępny tylko podczas generowania. Po potwierdzeniu użyj niezależnej kopii.", "Code available only during setup. After confirmation use your independent backup."));
             var clipboard = TopLevel.GetTopLevel(this)?.Clipboard ??
                 throw new InvalidOperationException("Clipboard unavailable.");
             await clipboard.SetTextAsync(key);
@@ -500,17 +500,17 @@ public sealed class AccountView : UserControl
         _browse.Content = T("Wybierz folder", "Choose folder");
         _pair.Content = T("Połącz folder z szyfrowanym serwerem", "Pair encrypted folder");
         _syncAddress.IsVisible = Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") != "1";
-        _newKeyAcknowledged.Content = T("To nowy folder bez wcześniejszych zaszyfrowanych danych. Jeśli mam istniejące dane, użyję dotychczasowego klucza.",
-            "This is a new folder without existing encrypted data. For existing data I will use the original key.");
-        _generateRecovery.Content = T("Wygeneruj klucz nowego folderu", "Generate new folder key");
+        _newKeyAcknowledged.Content = T("To nowy folder bez wcześniejszych danych. Rozumiem, że utrata wszystkich kopii kodu może oznaczać utratę danych. Kod przechowam poza GTMD i urządzeniem; nikomu go nie udostępnię.",
+            "New folder without existing data. I understand losing all copies of the code may mean losing my data. I will keep it outside GTMD and this device and never share it.");
+        _generateRecovery.Content = T("Wygeneruj niezależny kod odzyskiwania", "Generate independent recovery code");
         _generateRecovery.IsEnabled = _current is not null;
         _newKeyAcknowledged.IsEnabled = _current is not null;
         _recovery.IsEnabled = _current is not null;
         _importRecovery.IsEnabled = _current is not null;
         _register.IsEnabled = _current is null;
         _login.IsEnabled = _current is null;
-        _recovery.Content = T("Skopiuj klucz odzyskiwania", "Copy recovery key");
-        _importRecovery.Content = T("Importuj / potwierdź klucz z niezależnej kopii", "Import / confirm key from independent backup");
+        _recovery.Content = T("Skopiuj kod odzyskiwania", "Copy recovery code");
+        _importRecovery.Content = T("Odblokuj / potwierdź sejf kodem z niezależnej kopii", "Unlock / confirm vault using code from independent backup");
         _loadHistory.Content = T("Pokaż zapisane wersje Git", "List historical revisions");
         _restoreHistory.Content = T("Odszyfruj wybraną wersję lokalnie", "Restore selected version locally");
         _createMail.Content = T("Utwórz adres lub dodaj klucz tego urządzenia",

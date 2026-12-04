@@ -5,7 +5,7 @@ namespace GettingThingsMarkdown.Client.Shared;
 public interface IEmbeddedSyncEngine : IAsyncDisposable
 {
     void BindAccount(Guid accountId);
-    Task GenerateRecoverySecretAsync(string folderId, CancellationToken ct = default);
+    Task GenerateRecoverySecretAsync(AccountApi api, string folderId, CancellationToken ct = default);
     Task RequireConfirmedRecoveryAsync(string folderId, CancellationToken ct = default);
     Task StartAsync(CancellationToken ct = default);
     Task<string> DeviceIdAsync(CancellationToken ct = default);
@@ -15,7 +15,7 @@ public interface IEmbeddedSyncEngine : IAsyncDisposable
     Task<string?> ExportRecoverySecretAsync(string folderId, CancellationToken ct = default);
     Task<string> RestoreSnapshotAsync(AccountApi api, string revisionSha,
         string destinationParent, CancellationToken ct = default);
-    Task ImportRecoverySecretAsync(string folderId, string key, CancellationToken ct = default);
+    Task ImportRecoverySecretAsync(AccountApi api, string folderId, string key, CancellationToken ct = default);
     Task<string> EnsureMailPublicKeyAsync(Guid accountId, CancellationToken ct = default);
     Task<int> ImportMailTasksAsync(AccountApi api, Guid accountId, string workspaceRoot,
         CancellationToken ct = default);

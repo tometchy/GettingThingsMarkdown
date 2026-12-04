@@ -42,11 +42,12 @@ def git(*args, data=None, index=None, check=True):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           check=check, timeout=90)
 
-def commit_file(ref, path, body, message):
+def commit_file(ref, path, body, message, *, create_only=False):
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
         index = str(pathlib.Path(tmp) / "index")
         parent = git("rev-parse", "--verify", ref, check=False)
         if parent.returncode == 0:
+            if create_only: raise VaultConflict()
             parent_id = parent.stdout.decode().strip()
             git("read-tree", parent_id, index=index)
         else:
@@ -148,7 +149,7 @@ def store_vault(payload):
                 or git("rev-list", "--count", main).stdout.strip() != b"1"
                 or git("ls-tree", "-r", "--name-only", main).stdout.strip()):
             raise VaultConflict()
-        commit_file(VAULT_REF, "vault.enc", body, "Create encrypted recovery vault")
+        commit_file(VAULT_REF, "vault.enc", body, "Create encrypted recovery vault", create_only=True)
         local = local_ref(VAULT_REF)
     elif not hmac.compare_digest(git("show", local + ":vault.enc").stdout, body):
         raise VaultConflict()

@@ -32,10 +32,19 @@ try
     {
     await using var client = new LocalSyncthingEngine(Path.Combine(root, "profile-first"));
     client.BindAccount(account.Id);
-    await client.GenerateRecoverySecretAsync("notes", ct);
+    await client.GenerateRecoverySecretAsync(api, "notes", ct);
     key = await client.ExportRecoverySecretAsync("notes", ct)
         ?? throw new InvalidOperationException("recovery_key_missing");
-    await client.ImportRecoverySecretAsync("notes", key, ct);
+    await client.ImportRecoverySecretAsync(api, "notes", key, ct);
+    var vault = await api.GetVaultAsync(ct);
+    Check(vault is { Replicated: true }, "vault_dual_git");
+    var vaultA = await KubeAsync(ns, "sync", ["git", "--git-dir=/data/git", "rev-parse", "gtm-vault"], ct);
+    var vaultB = await KubeAsync(ns, "history", ["git", "--git-dir=/var/lib/gitea/git/repositories/archive/history.git", "rev-parse", "gtm-vault"], ct);
+    Check(vaultA == vaultB && (vaultA.Length is 40 or 64), "vault_ref_match");
+    using (var anonymous = new HttpClient { BaseAddress = ApiConfiguration.BaseAddress })
+    using (var rejected = await anonymous.GetAsync("api/vault", ct))
+        Check(rejected.StatusCode == System.Net.HttpStatusCode.Unauthorized, "vault_requires_account");
+    Console.WriteLine("PASS: independent recovery code and encrypted vault in both Git replicas");
     await client.StartAsync(ct);
     var id = await client.DeviceIdAsync(ct);
     var pair = await api.PairDeviceAsync(id, "owner-preview-ci");
@@ -72,7 +81,14 @@ try
     await using var clean = new LocalSyncthingEngine(Path.Combine(root, "profile-clean"));
     clean.BindAccount(recovered.Id);
     Check(await clean.ExportRecoverySecretAsync("notes", ct) is null, "clean_profile");
-    await clean.ImportRecoverySecretAsync("notes", key, ct);
+    try
+    {
+        await clean.ImportRecoverySecretAsync(freshApi, "notes",
+            Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)), ct);
+        throw new InvalidOperationException("wrong_recovery_code_accepted");
+    }
+    catch (System.Security.Cryptography.CryptographicException) { }
+    await clean.ImportRecoverySecretAsync(freshApi, "notes", key, ct);
     using var history = JsonDocument.Parse(await freshApi.EncryptedHistoryJsonAsync("commits", ct));
     var revisions = history.RootElement.EnumerateArray().Select(x => x.GetProperty("sha").GetString()).ToArray();
     Check(revisions.Contains(first) && revisions.Contains(second), "history_api_revisions");

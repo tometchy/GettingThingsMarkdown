@@ -19,6 +19,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
     private string? _profile;
     private Guid? _accountId;
     private FolderRecoveryStore? _recovery;
+    private string? _pendingCode;
+    private string? _pendingVault;
     private string _home => Path.Combine(_profile ?? throw new InvalidOperationException("Sign in first."), "syncthing");
     private string _keys => Path.Combine(_profile ?? throw new InvalidOperationException("Sign in first."), "keys");
     private FolderRecoveryStore Recovery => _recovery ?? throw new InvalidOperationException("Sign in first.");
@@ -221,14 +223,48 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             ? state.GetString() ?? "unknown" : "unknown";
     }
 
+    private Guid RecoveryAccount(AccountApi api, string folderId)
+    {
+        if (folderId != "notes" || _accountId is not Guid account || api.AccountId != account)
+            throw new InvalidOperationException("Recovery requires the signed-in account and notes folder.");
+        return account;
+    }
+
     public Task<string?> ExportRecoverySecretAsync(string folderId, CancellationToken ct = default)
-        => Recovery.ReadAsync(folderId, ct);
+    {
+        if (folderId != "notes" || _accountId is null) throw new InvalidOperationException("Sign in first.");
+        return Task.FromResult(_pendingCode);
+    }
 
-    public Task GenerateRecoverySecretAsync(string folderId, CancellationToken ct = default)
-        => Recovery.GenerateAsync(folderId, ct);
+    public async Task GenerateRecoverySecretAsync(AccountApi api, string folderId, CancellationToken ct = default)
+    {
+        var account = RecoveryAccount(api, folderId);
+        if (_pendingVault is not null)
+            throw new InvalidOperationException("Recovery code pending. Export and confirm it.");
+        if (await Recovery.ReadAsync(folderId, ct) is not null || await api.GetVaultAsync(ct) is not null)
+            throw new InvalidOperationException("Vault or local key exists. Use the original recovery code.");
+        var created = RecoveryVault.Create(account);
+        _pendingCode = created.Code;
+        _pendingVault = created.Ciphertext;
+    }
 
-    public Task ImportRecoverySecretAsync(string folderId, string key, CancellationToken ct = default)
-        => Recovery.ImportAndConfirmAsync(folderId, key, ct);
+    public async Task ImportRecoverySecretAsync(AccountApi api, string folderId, string code,
+        CancellationToken ct = default)
+    {
+        var account = RecoveryAccount(api, folderId);
+        var envelope = _pendingVault is not null
+            ? new VaultEnvelope(_pendingVault, false)
+            : await api.GetVaultAsync(ct) ?? throw new InvalidOperationException("No recovery vault exists.");
+        var folderKey = RecoveryVault.Unlock(account, envelope.Ciphertext, code);
+        var existing = await Recovery.ReadAsync(folderId, ct);
+        if (existing is not null && !CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.ASCII.GetBytes(existing), System.Text.Encoding.ASCII.GetBytes(folderKey)))
+            throw new InvalidOperationException("Different folder key. Refusing replacement.");
+        if (!envelope.Replicated) await api.CreateVaultAsync(envelope.Ciphertext, ct);
+        await Recovery.ImportAndConfirmAsync(folderId, folderKey, ct);
+        _pendingCode = null;
+        _pendingVault = null;
+    }
 
     public async Task RequireConfirmedRecoveryAsync(string folderId, CancellationToken ct = default)
         => _ = await Recovery.RequireConfirmedAsync(folderId, ct);
@@ -251,7 +287,7 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             throw new ArgumentException("Invalid Git revision.");
         if (!Directory.Exists(destinationParent))
             throw new DirectoryNotFoundException(destinationParent);
-        var secret = await ExportRecoverySecretAsync("notes", ct);
+        var secret = await Recovery.ReadAsync("notes", ct);
         if (string.IsNullOrWhiteSpace(secret))
             throw new InvalidOperationException("Import the local E2EE recovery secret before restoring.");
 
