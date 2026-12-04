@@ -173,6 +173,46 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError,"checkpoint_invalid_file_metadata"):
             capture_archive(home,files,version,time.monotonic()+60)
 
+    def test_split_prepare_rechecks_both_trees_and_uid(self):
+        from sync_state import prepare_checkpoint
+        from sync_checkpoint_state import parse_archive
+        import os
+        home,files=self.stopped_source()
+        version=cp.engine_version()
+        payload,expected=capture_archive(home,files,version,time.monotonic()+60)
+        # Native SQLite fixture and actual Git/age, with synthetic device
+        # identity validation isolated from this placement/retry test.
+        self.payload=payload
+        self.version=version
+        out=self.publish()
+        anchor=self.api.state["anchor"]["payload"]
+        attempt=self.root/"repair-1-1"
+        attempt.mkdir()
+        repo=attempt/"repository.git"
+        run("git","clone","--bare",str(self.other),str(repo))
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as other:
+            live_root=Path(other).resolve()
+            self.assertNotEqual(attempt.stat().st_dev,live_root.stat().st_dev)
+            live_attempt=live_root/attempt.name
+            dest=attempt/"sync-state"
+            cfg={"deviceId":"AAAAAAA-"*7+"AAAAAAA","folderId":"fixture",
+                 "identityRef":"refs/heads/gtm-tenant"}
+            def prepare(uid="live-pvc"):
+                return prepare_checkpoint(repo,dest,out["refs"],cfg,self.keys[1],
+                    anchor,version,60,live_attempt=live_attempt,live_pvc_uid=uid)
+            with patch("sync_state.validate_config"),patch("sync_state.verify_device"),patch("sync_state.config",return_value=cfg):
+                result=prepare()
+                self.assertFalse(result["activationAllowed"])
+                self.assertEqual(result,prepare())
+                verify_state(dest/"syncthing",live_attempt/"files",expected,60)
+                with self.assertRaisesRegex(RecoveryError,"incomplete_or_conflicting_sync_state"):
+                    prepare("other-pvc")
+                (live_attempt/"files"/"extra").write_bytes(b"keep")
+                with self.assertRaises((RecoveryError,IntegrityError)):
+                    prepare()
+                self.assertEqual((live_attempt/"files"/"extra").read_bytes(),b"keep")
+        verify_state(home,files,expected,60)
+
     def test_restore_refuses_unrelated_or_same_device_destinations(self):
         from sync_checkpoint_state import parse_archive
         from sync_state import restore_checkpoint_tree

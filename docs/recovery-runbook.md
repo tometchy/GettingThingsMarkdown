@@ -192,7 +192,7 @@ blokuje pozorny rozdział na jednym urządzeniu lub zagnieżdżone cele.
 konkretną stronę, przed utworzeniem któregokolwiek drzewa. Sprawdź `findmnt`,
 `df -h` i `df -i` obu mountów; zachowaj istniejący stan, nie omijaj rezerwy.
 CI używa dwóch tmpfs w network-none crash fixture; nie jest to dowód LVM/PVC.
-Stage runner nadal ma jeden autoryzowany mount. Allocator dla zamrożonego
+Stage runner obsługuje parę autoryzowanych mountów. Allocator dla zamrożonego
 Sync z dwoma PVC rezerwuje dwa różne static PV na tym samym zdrowym węźle:
 repair-<digest> i repair-<digest>-live. Sprawdź oba przez `kubectl -n gtm-recovery get pvc`
 i oba odpowiadające PV; plan witness musi zawierać targetPvcUid i targetLivePvcUid
@@ -200,7 +200,16 @@ w tej samej generacji. Przy waiting_for_capacity lub waiting_for_binding nie kas
 ani nie zamieniaj częściowej rezerwacji; ponów tę samą operację. Błędy
 original_claim_set_mismatch, repair_target_pair_mismatch, existing_repair_plan_conflict
 wymagają diagnozy tożsamości, nie retarget. Nie wywołuj prymitywu ręcznie na
-wolumenach tenantów; fizyczne przypięcie obu LV i integracja stage runner otwarte.
+wolumenach tenantów. Dla pary dodaj do istniejącego polecenia stage_runner.py
+`--live-binding-inventory "$LIVE_BINDING"` z osobnym root-owned inventory tego samego
+hosta/incydentu (analogiczne pola jak primary). Oba LV muszą być pełnymi RW ext4/XFS
+bez aliasów i nested mountów. `staging_live_inventory_required`, `staging_live_plan_mismatch`,
+`staging_live_target_identity_mismatch`, `staging_live_mount_alias` lub `staging_mount_changed`
+blokują operację; porównaj UID z witness, `kubectl get pv`, `lvs -o vg_uuid,lv_uuid,lv_tags`,
+`findmnt`; nie omijaj kontroli. Po receipt i podaniu trzech argumentów Sync wynik
+schema 3 ready.json w primary <attempt>/sync-state wskazuje live UID; ciphertext jest
+w live <attempt>/files. Przy niekompletnej próbie nie kasuj, nie nadpisuj, nie startuj.
+Brak autoryzacji activation; nowy test LVM/placement oczekuje CI.
 
 ## 9. Utworzenie checkpointu zatrzymanego Sync (development)
 
