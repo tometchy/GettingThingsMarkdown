@@ -61,7 +61,11 @@ bash packaging/linux/bundle-syncthing.sh
 ./dev.sh desktop
 ```
 
-Register or log in using the same account as the backend. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then expose that tenant's Syncthing port via a **separate terminal**:
+Register or log in using the same account as the backend. For a genuinely new
+test folder explicitly generate its recovery key, export to an independent
+backup and paste it back to confirm. For existing encrypted data import the
+original key instead. Account-specific local profiles replace the old shared
+preview profile; keep any old recovery key and do not silently migrate it. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then expose that tenant's Syncthing port via a **separate terminal**:
 
 ```bash
 ./dev.sh expose-sync ACCOUNT_UUID 22000

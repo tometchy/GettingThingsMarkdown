@@ -4,6 +4,9 @@ namespace GettingThingsMarkdown.Client.Shared;
 /// The browser build can display account state but cannot spawn a Syncthing daemon.</summary>
 public interface IEmbeddedSyncEngine : IAsyncDisposable
 {
+    void BindAccount(Guid accountId);
+    Task GenerateRecoverySecretAsync(string folderId, CancellationToken ct = default);
+    Task RequireConfirmedRecoveryAsync(string folderId, CancellationToken ct = default);
     Task StartAsync(CancellationToken ct = default);
     Task<string> DeviceIdAsync(CancellationToken ct = default);
     Task ConfigureFolderAsync(string path, string folderId, string remoteId,

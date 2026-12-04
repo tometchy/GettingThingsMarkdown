@@ -10,15 +10,24 @@ The local client:
 3. Asks the signed-in control plane to register only its public Device ID.
 4. Marks the remote server as **untrusted**, using Syncthing-native folder
    encryption and a 32-byte random password generated on the device.
-5. Keeps the folder password only in `~/.local/share/GettingThingsMarkdown/keys/`
-   on Linux, with Unix permissions `0600`. The backend never receives it.
+5. Keeps the folder password in the signed-in account's local profile
+   `~/.local/share/GettingThingsMarkdown/accounts/<account UUID without hyphens>/keys/`
+   on Linux, created with Unix permissions `0600`. The backend never receives it.
+   The native home is also account-scoped. Restart the application to switch accounts.
+   Generate a key only for a genuinely new folder; export to paper or an independent
+   password manager and paste from that backup to confirm before pairing. For existing
+   data import the original key; never generate a replacement. Old unscoped preview
+   keys are not silently migrated. Keep the old profile and use its original recovery
+   secret to recover test data. Session-local confirmation is not proof of offline
+   storage, and a complete Git-backed encrypted vault/PDF is still required.
 6. Sends changes to a server `Receive Encrypted` folder.
 
 **Limitations and release blockers**:
 - The local secret is only filesystem-permission protected. It is not yet
   integrated with the OS keyring, an audited KDF, or a securely implemented
-  multi-device recovery process. The UI offers manual recovery-code export
-  until such a process exists.
+  multi-device recovery process. The UI offers explicit generation, recovery-code
+  export and re-entry confirmation, or import into a clean profile. This is not
+  the full encrypted vault and does not verify that a key belongs to remote data.
 - On local kind, the server's Syncthing peer port must be exposed by
   `./dev.sh expose-sync ACCOUNT_UUID 22000`. This is a developer-only
   workaround, not production networking.

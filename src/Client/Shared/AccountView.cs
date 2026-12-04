@@ -40,6 +40,8 @@ public sealed class AccountView : UserControl
         Text = "tcp://127.0.0.1:22000" };
     private readonly Button _browse = new();
     private readonly Button _pair = new();
+    private readonly Button _generateRecovery = new();
+    private readonly CheckBox _newKeyAcknowledged = new();
     private readonly Button _recovery = new();
     private readonly TextBox _recoveryImport = new() { PasswordChar = '●',
         PlaceholderText = "Paste recovery secret from your trusted device" };
@@ -76,6 +78,7 @@ public sealed class AccountView : UserControl
     private readonly Button _restoreMailKey = new();
     private readonly DispatcherTimer _mailTimer = new() { Interval = TimeSpan.FromSeconds(60) };
     private bool _mailImporting;
+    private bool _busy;
     private MarkdownWorkspace? _workspace;
     private string? _openedDocument;
     private Uri? _pendingUrl;
@@ -95,12 +98,20 @@ public sealed class AccountView : UserControl
 
         _register.Click += async (_, _) => await ExecuteAsync(async () =>
         {
-            _current = await _api.RegisterAsync(_email.Text ?? "", _password.Text ?? "", Plan);
+            if (_current is not null) throw new InvalidOperationException("Restart to switch accounts.");
+            var account = await _api.RegisterAsync(_email.Text ?? "", _password.Text ?? "", Plan);
+            _sync?.BindAccount(account.Id);
+            _current = account;
+            _password.Text = "";
             Render();
         });
         _login.Click += async (_, _) => await ExecuteAsync(async () =>
         {
-            _current = await _api.LoginAsync(_email.Text ?? "", _password.Text ?? "");
+            if (_current is not null) throw new InvalidOperationException("Restart to switch accounts.");
+            var account = await _api.LoginAsync(_email.Text ?? "", _password.Text ?? "");
+            _sync?.BindAccount(account.Id);
+            _current = account;
+            _password.Text = "";
             _plan.SelectedIndex = _current.Plan switch { "plus" => 1, "pro" => 2, _ => 0 };
             Render();
         });
@@ -176,6 +187,10 @@ public sealed class AccountView : UserControl
         {
             if (_current is null || _sync is null)
                 throw new InvalidOperationException("Sign in first.");
+            var path = Path.GetFullPath(_folderPath.Text ?? "");
+            if (string.IsNullOrWhiteSpace(_folderPath.Text) || !Directory.Exists(path) || path == Path.GetPathRoot(path))
+                throw new InvalidOperationException(T("Wybierz istniejący folder testowy.", "Choose an existing test folder."));
+            await _sync.RequireConfirmedRecoveryAsync("notes");
             await _sync.StartAsync();
             var id = await _sync.DeviceIdAsync();
             var remote = await _api.PairDeviceAsync(id, Environment.MachineName);
@@ -186,13 +201,22 @@ public sealed class AccountView : UserControl
             _syncState.Text = T("Urządzenie połączone: ", "Device paired: ") + id +
                 "\n" + await _sync.StatusAsync(remote.FolderId);
         });
+        _generateRecovery.Click += async (_, _) => await ExecuteAsync(async () =>
+        {
+            if (_current is null || _sync is null || _newKeyAcknowledged.IsChecked != true)
+                throw new InvalidOperationException(T("Potwierdź, że to nowy folder bez wcześniejszych danych.", "Confirm this is a new folder without existing data."));
+            await _sync.GenerateRecoverySecretAsync("notes");
+            _newKeyAcknowledged.IsChecked = false;
+            _syncState.Text = T("Skopiuj klucz do niezależnego sejfu lub na papier. Następnie wklej go z kopii i potwierdź przed synchronizacją.",
+                "Copy the key to an independent password vault or paper. Then paste it from that backup and confirm before syncing.");
+        });
         _importRecovery.Click += async (_, _) => await ExecuteAsync(async () =>
         {
-            if (_sync is null) return;
+            if (_current is null || _sync is null) throw new InvalidOperationException("Sign in first.");
             await _sync.ImportRecoverySecretAsync("notes", _recoveryImport.Text ?? "");
             _recoveryImport.Text = "";
-            _syncState.Text = T("Klucz odzyskiwania zapisano tylko na tym urządzeniu.",
-                "Recovery key saved only on this device.");
+            _syncState.Text = T("Klucz odzyskiwania potwierdzony lokalnie. Zachowaj niezależną kopię.",
+                "Recovery key confirmed locally. Keep the independent backup.");
         });
         _recovery.Click += async (_, _) => await ExecuteAsync(async () =>
         {
@@ -271,7 +295,7 @@ public sealed class AccountView : UserControl
         });
         _mailTimer.Tick += async (_, _) =>
         {
-            if (_mailImporting || _sync is null || _current is not { CanWrite: true } ||
+            if (_busy || _mailImporting || _sync is null || _current is not { CanWrite: true } ||
                 _current.Plan is not ("plus" or "pro") || !Directory.Exists(_folderPath.Text ?? ""))
                 return;
             _mailImporting = true;
@@ -395,10 +419,12 @@ public sealed class AccountView : UserControl
             layout.Children.Add(_folderPath);
             layout.Children.Add(_browse);
             layout.Children.Add(_syncAddress);
-            layout.Children.Add(_pair);
+            layout.Children.Add(_newKeyAcknowledged);
+            layout.Children.Add(_generateRecovery);
             layout.Children.Add(_recovery);
             layout.Children.Add(_recoveryImport);
             layout.Children.Add(_importRecovery);
+            layout.Children.Add(_pair);
             layout.Children.Add(_syncState);
             layout.Children.Add(_storageState);
             layout.Children.Add(new TextBlock { Text = "Email → ToDo (Plus / Pro)",
@@ -469,8 +495,17 @@ public sealed class AccountView : UserControl
         _revokeDevice.IsEnabled = _current is not null;
         _browse.Content = T("Wybierz folder", "Choose folder");
         _pair.Content = T("Połącz folder z szyfrowanym serwerem", "Pair encrypted folder");
+        _newKeyAcknowledged.Content = T("To nowy folder bez wcześniejszych zaszyfrowanych danych. Jeśli mam istniejące dane, użyję dotychczasowego klucza.",
+            "This is a new folder without existing encrypted data. For existing data I will use the original key.");
+        _generateRecovery.Content = T("Wygeneruj klucz nowego folderu", "Generate new folder key");
+        _generateRecovery.IsEnabled = _current is not null;
+        _newKeyAcknowledged.IsEnabled = _current is not null;
+        _recovery.IsEnabled = _current is not null;
+        _importRecovery.IsEnabled = _current is not null;
+        _register.IsEnabled = _current is null;
+        _login.IsEnabled = _current is null;
         _recovery.Content = T("Skopiuj klucz odzyskiwania", "Copy recovery key");
-        _importRecovery.Content = T("Importuj klucz z zaufanego urządzenia", "Import key from trusted device");
+        _importRecovery.Content = T("Importuj / potwierdź klucz z niezależnej kopii", "Import / confirm key from independent backup");
         _loadHistory.Content = T("Pokaż zapisane wersje Git", "List historical revisions");
         _restoreHistory.Content = T("Odszyfruj wybraną wersję lokalnie", "Restore selected version locally");
         _createMail.Content = T("Utwórz adres lub dodaj klucz tego urządzenia",
@@ -520,6 +555,8 @@ public sealed class AccountView : UserControl
 
     private async Task ExecuteAsync(Func<Task> action)
     {
+        if (_busy || _mailImporting) return;
+        _busy = true;
         _status.Text = T("Wykonywanie operacji…", "Working…");
         try
         {
@@ -530,6 +567,7 @@ public sealed class AccountView : UserControl
         {
             _status.Text = T("Błąd: ", "Error: ") + ex.Message;
         }
+        finally { _busy = false; }
     }
 
     private async Task OpenAsync(Uri url)

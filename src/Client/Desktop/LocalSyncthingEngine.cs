@@ -15,8 +15,12 @@ namespace GettingThingsMarkdown.Client.Desktop;
 /// encryption secrets live exclusively under the client's local profile.</summary>
 public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
 {
-    private readonly string _home;
-    private readonly string _keys;
+    private string? _profile;
+    private Guid? _accountId;
+    private FolderRecoveryStore? _recovery;
+    private string _home => Path.Combine(_profile ?? throw new InvalidOperationException("Sign in first."), "syncthing");
+    private string _keys => Path.Combine(_profile ?? throw new InvalidOperationException("Sign in first."), "keys");
+    private FolderRecoveryStore Recovery => _recovery ?? throw new InvalidOperationException("Sign in first.");
     private HttpClient? _api;
     private Process? _process;
     private string? _apiKey;
@@ -25,16 +29,22 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
     private readonly SemaphoreSlim _automationGate = new(1, 1);
     private readonly SemaphoreSlim _mailImportGate = new(1, 1);
 
-    public LocalSyncthingEngine()
+    public void BindAccount(Guid accountId)
     {
+        if (accountId == Guid.Empty) throw new ArgumentException("Invalid account.");
+        if (_accountId == accountId) return;
+        if (_accountId.HasValue)
+            throw new InvalidOperationException("Restart the application to use another account.");
         var baseDir = Path.Combine(Environment.GetFolderPath(
             Environment.SpecialFolder.LocalApplicationData), "GettingThingsMarkdown");
-        _home = Path.Combine(baseDir, "syncthing");
-        _keys = Path.Combine(baseDir, "keys");
+        _profile = Path.Combine(baseDir, "accounts", accountId.ToString("N"));
         Directory.CreateDirectory(_home);
         Directory.CreateDirectory(_keys);
+        RestrictPermissions(_profile, true);
         RestrictPermissions(_home, true);
         RestrictPermissions(_keys, true);
+        _recovery = new FolderRecoveryStore(_keys);
+        _accountId = accountId;
     }
 
     public async Task StartAsync(CancellationToken ct = default)
@@ -111,6 +121,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         path = Path.GetFullPath(path);
         if (!Directory.Exists(path) || path == Path.GetPathRoot(path))
             throw new ArgumentException("Select an existing non-root directory.");
+        // No server configuration changes before the local key is confirmed.
+        var key = await Recovery.RequireConfirmedAsync(folderId, ct);
         if (string.IsNullOrWhiteSpace(remoteAddress) ||
             !remoteAddress.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("A reachable tcp:// address is required. On local kind use ./dev.sh expose-sync.");
@@ -133,15 +145,17 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         folder["label"] = "GettingThingsMarkdown";
         folder["path"] = path;
         folder["type"] = "sendreceive";
-        var key = await GetOrCreateKeyAsync(folderId, ct);
         var devices = folder["devices"] as JsonArray ?? new JsonArray();
         var myId = await DeviceIdAsync(ct);
         if (!devices.Any(d => d?["deviceID"]?.ToString() == myId))
             devices.Add(new JsonObject { ["deviceID"] = myId });
-        if (!devices.Any(d => d?["deviceID"]?.ToString() == remoteId))
-            devices.Add(new JsonObject {
-                ["deviceID"] = remoteId, ["encryptionPassword"] = key
-            });
+        // Explicitly set the encryption password even if the defaults
+        // already contain this peer.
+        var remoteDevice = devices.FirstOrDefault(d => d?["deviceID"]?.ToString() == remoteId);
+        if (remoteDevice is null)
+            devices.Add(new JsonObject { ["deviceID"] = remoteId, ["encryptionPassword"] = key });
+        else
+            remoteDevice["encryptionPassword"] = key;
         if (folder["devices"] is null) folder["devices"] = devices;
         using var result = await api.PutAsJsonAsync("rest/config/folders/" + Uri.EscapeDataString(folderId),
             folder, ct);
@@ -189,57 +203,17 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             ? state.GetString() ?? "unknown" : "unknown";
     }
 
-    public async Task<string?> ExportRecoverySecretAsync(string folderId,
-        CancellationToken ct = default)
-    {
-        var file = Path.Combine(_keys, folderId + ".txt");
-        return File.Exists(file) ? await File.ReadAllTextAsync(file, ct) : null;
-    }
+    public Task<string?> ExportRecoverySecretAsync(string folderId, CancellationToken ct = default)
+        => Recovery.ReadAsync(folderId, ct);
 
-    public async Task ImportRecoverySecretAsync(string folderId, string key,
-        CancellationToken ct = default)
-    {
-        if (folderId != "notes") throw new ArgumentException("Unsupported folder ID.");
-        string normalized = key.Trim();
-        byte[] raw;
-        try { raw = Convert.FromBase64String(normalized); }
-        catch (FormatException) { throw new ArgumentException("Invalid recovery secret."); }
-        if (raw.Length != 32) throw new ArgumentException("Recovery secret must decode to exactly 32 bytes.");
-        var file = Path.Combine(_keys, folderId + ".txt");
-        if (File.Exists(file))
-        {
-            string existing = (await File.ReadAllTextAsync(file, ct)).Trim();
-            if (!CryptographicOperations.FixedTimeEquals(
-                    SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(existing)),
-                    SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalized))))
-                throw new InvalidOperationException(
-                    "This device already has a different folder key; changing it would make existing encrypted files inaccessible.");
-            return;
-        }
-        await using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write,
-            FileShare.None, 4096, FileOptions.Asynchronous))
-        {
-            await using var writer = new StreamWriter(stream);
-            await writer.WriteAsync(normalized.AsMemory(), ct);
-        }
-        RestrictPermissions(file, false);
-    }
+    public Task GenerateRecoverySecretAsync(string folderId, CancellationToken ct = default)
+        => Recovery.GenerateAsync(folderId, ct);
 
-    private async Task<string> GetOrCreateKeyAsync(string folderId, CancellationToken ct)
-    {
-        if (folderId != "notes") throw new ArgumentException("Unsupported folder ID.");
-        var file = Path.Combine(_keys, folderId + ".txt");
-        if (File.Exists(file)) return await File.ReadAllTextAsync(file, ct);
-        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        await using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write,
-            FileShare.None, 4096, FileOptions.Asynchronous))
-        {
-            await using var writer = new StreamWriter(stream);
-            await writer.WriteAsync(key.AsMemory(), ct);
-        }
-        RestrictPermissions(file, false);
-        return key;
-    }
+    public Task ImportRecoverySecretAsync(string folderId, string key, CancellationToken ct = default)
+        => Recovery.ImportAndConfirmAsync(folderId, key, ct);
+
+    public async Task RequireConfirmedRecoveryAsync(string folderId, CancellationToken ct = default)
+        => _ = await Recovery.RequireConfirmedAsync(folderId, ct);
 
     private static void RestrictPermissions(string path, bool directory)
     {
