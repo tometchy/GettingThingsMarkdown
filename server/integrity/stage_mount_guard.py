@@ -12,6 +12,7 @@ from recovery_witness import require, TENANT, identifier, ROLES
 from host_runtime_fence import UID
 from local_lvm_fence import MACHINE, VG, LVM_UUID
 from lvm_mount_binding import verify_mount
+from startup_mounts import mount_entries
 from repair_allocator import reconcile as inspect_allocation
 
 
@@ -32,7 +33,7 @@ def configuration(value):
 
 
 def verify_binding(kube, witness, public, storage_inventory, repair_class, host_inventory,
-                   identity, operation, lvm, machine_id, mountinfo="/proc/self/mountinfo"):
+                   identity, operation, lvm, machine_id, mountinfo="/proc/self/mountinfo", *, live_inventory=None):
     cfg = configuration(host_inventory)
     require(machine_id == cfg["machineId"] and cfg["tenant"] == identity["tenant"]
             and cfg["role"] == identity["target_role"] and cfg["pvcUid"] == identity["target_pvc_uid"],
@@ -44,6 +45,19 @@ def verify_binding(kube, witness, public, storage_inventory, repair_class, host_
     require(result["state"] == "allocated" and result["targetPvcUid"] == cfg["pvcUid"]
             and result["targetPV"] == cfg["pvName"] and result["activationAllowed"] is False,
             "staging_allocation_not_verified")
+    live = configuration(live_inventory) if live_inventory is not None else None
+    require((live is not None) == ("targetLivePvcUid" in result),
+            "staging_live_inventory_required")
+    if live is not None:
+        require(cfg["role"] == "sync"
+                and all(live[k] == cfg[k] for k in ("tenant","role","incident","machineId","nodeName"))
+                and live["pvcUid"] == result["targetLivePvcUid"]
+                and live["pvName"] == result["targetLivePV"]
+                and all(live[k] != cfg[k] for k in ("pvcUid","pvUid","pvName","lvUuid","mount")),
+                "staging_live_target_identity_mismatch")
+        primary_path,live_path=Path(cfg["mount"]),Path(live["mount"])
+        require(primary_path not in live_path.parents and live_path not in primary_path.parents,
+                "staging_live_target_identity_mismatch")
     status = witness.call({"tenant": cfg["tenant"], "action": "status"})
     repair = status.get("repair")
     require(status["generation"] == identity["generation"] and repair
@@ -51,6 +65,27 @@ def verify_binding(kube, witness, public, storage_inventory, repair_class, host_
             and repair["targetRole"] == cfg["role"]
             and repair["state"] in ("authorized", "ticket_issued", "staged_verified")
             and status["writerFence"]["phase"] == "frozen", "staging_repair_not_current")
+    if live is not None:
+        plan=status["writerFence"]["freeze"].get("plan")
+        require(plan == {"targetRole":"sync","targetPvcUid":cfg["pvcUid"],
+                         "targetLivePvcUid":live["pvcUid"],"generation":identity["generation"],
+                         "anchorDigest":status["anchorDigest"]},
+                "staging_live_plan_mismatch")
+    raw=Path(mountinfo).read_text()
+    primary=verify_target(kube,storage_inventory,identity,cfg,lvm,raw)
+    if live is not None:
+        other=verify_target(kube,storage_inventory,identity,live,lvm,raw)
+        entries=mount_entries(raw)
+        require(primary["device"]!=other["device"] and primary["mountId"]!=other["mountId"]
+                and all(sum(e["device"]==m["device"] for e in entries)==1
+                        for m in (primary,other)), "staging_live_mount_alias")
+        require(witness.call({"tenant":cfg["tenant"],"action":"status"})==status,
+                "staging_pair_witness_changed")
+        primary["live"]={**other,"pvcUid":live["pvcUid"]}
+    return primary
+
+
+def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
     pv = kube.get("/api/v1/persistentvolumes/" + cfg["pvName"])
     where = mapping(pv, storage_inventory[1])
     node = storage_inventory[1].get(cfg["nodeName"])
@@ -66,5 +101,5 @@ def verify_binding(kube, witness, public, storage_inventory, repair_class, host_
     lv_cfg = {"tenant": cfg["tenant"], "role": cfg["role"],
               "volumes": {cfg["pvcUid"]: {k: cfg[k] for k in ("vgName", "vgUuid", "lvUuid")}}}
     state = lvm.inspect(lv_cfg, cfg["pvcUid"])
-    mounted = verify_mount(Path(cfg["mount"]), state, Path(mountinfo).read_text())
+    mounted = verify_mount(Path(cfg["mount"]), state, raw)
     return {"mount": cfg["mount"], **mounted}

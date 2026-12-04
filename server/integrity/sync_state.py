@@ -330,7 +330,8 @@ def restore_checkpoint_tree(repo, home, files, main, parsed, deadline):
     return checked
 
 
-def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout=86400):
+def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout=86400, *,
+                       live_attempt=None,live_pvc_uid=None):
     """Restore a checkpoint from the authenticated repair generation.
 
     Caller must authenticate and recheck current witness and physical
@@ -343,6 +344,20 @@ def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout
             and dest.parent.resolve(strict=True)==dest.parent
             and repo.parent==dest.parent and repo.name=="repository.git"
             and dest.name=="sync-state","invalid_sync_staging_path")
+    split=live_attempt is not None
+    require(split==(live_pvc_uid is not None),"invalid_sync_live_staging_path")
+    if split:
+        from recovery_witness import identifier
+        live_attempt=Path(live_attempt)
+        require(identifier(live_pvc_uid) and live_attempt.is_absolute()
+                and live_attempt.name==repo.parent.name
+                and live_attempt.parent.resolve(strict=True)==live_attempt.parent
+                and live_attempt.parent.is_dir() and not live_attempt.is_symlink()
+                and live_attempt.parent.stat().st_dev!=dest.parent.stat().st_dev
+                and live_attempt.parent not in dest.parents
+                and dest.parent not in live_attempt.parents,
+                "invalid_sync_live_staging_path")
+    files=(live_attempt if split else dest)/"files"
     require(refs(repo)==manifest,"sync_manifest_mismatch")
     scrub(repo,remaining(deadline),manifest)
     require(engine_version()==version,"checkpoint_engine_version_mismatch")
@@ -354,21 +369,31 @@ def prepare_checkpoint(repo,dest,manifest,raw_cfg,age_key,anchor,version,timeout
     record={"schema":2,"kind":"offline_sync_checkpoint","anchorDigest":digest(anchor),
             "main":main,"checkpoint":expected,"deviceId":cfg["deviceId"],
             "folderId":cfg["folderId"],"activationAllowed":False}
-    if dest.exists():
+    if split:
+        record.update(schema=3,targetLivePvcUid=live_pvc_uid)
+    if dest.exists() or (split and live_attempt.exists()):
+        names={"syncthing","ready.json"} if split else {"files","syncthing","ready.json"}
         require(dest.is_dir() and ready.is_file() and not ready.is_symlink()
                 and decode(read(ready))==record
-                and {p.name for p in dest.iterdir()}=={"files","syncthing","ready.json"},
+                and {p.name for p in dest.iterdir()}==names,
                 "incomplete_or_conflicting_sync_state")
         local_tree(dest.parent,dest,reason="checkpoint_unsafe_local_state")
+        if split:
+            require(live_attempt.is_dir() and {p.name for p in live_attempt.iterdir()}=={"files"},
+                    "incomplete_or_conflicting_sync_state")
+            local_tree(live_attempt.parent,live_attempt,reason="checkpoint_unsafe_local_state")
     else:
         dest.mkdir(mode=0o700)
-        restore_checkpoint_tree(repo,dest/"syncthing",dest/"files",main,parsed,deadline)
+        if split:
+            live_attempt.mkdir(mode=0o700)
+            fsync_directory(live_attempt.parent)
+        restore_checkpoint_tree(repo,dest/"syncthing",files,main,parsed,deadline)
     home=dest/"syncthing"
     validate_config((home/"config.xml").read_bytes(),cfg)
     verify_device(home,cfg,min(30,remaining(deadline)))
     require(not (home/"key.pem").stat().st_mode&0o077,"insecure_checkpoint_identity_key")
-    checked=verify(repo,dest/"files",main,remaining(deadline),sync_marker=True)
-    verify_state(home,dest/"files",expected,remaining(deadline))
+    checked=verify(repo,files,main,remaining(deadline),sync_marker=True)
+    verify_state(home,files,expected,remaining(deadline))
     require(refs(repo)==manifest,"sync_manifest_changed")
     if not ready.exists():
         atomic_json(ready,record)

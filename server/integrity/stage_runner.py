@@ -27,6 +27,7 @@ from recovery_crypto import RecoveryError, read, decode, sign, canonical, digest
 from recovery_witness import require, identifier, TENANT
 from witness_client import Client
 from startup_mounts import fd_mount_id, local_tree
+from contextlib import ExitStack
 
 
 def validate_mount(root, expected_dev):
@@ -71,7 +72,7 @@ def validate_contents(root, operation):
 
 
 def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
-                          witness_public, engine_version):
+                          witness_public, engine_version, *, live_root=None, live_pvc_uid=None):
     from sync_state import prepare_checkpoint
     require(identity["target_role"] == "sync", "sync_state_requires_sync_role")
     status = api.call({"action":"status","tenant":identity["tenant"]})
@@ -80,6 +81,9 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
             and repair["targetRole"] == "sync" and repair["targetPvcUid"] == identity["target_pvc_uid"]
             and repair["state"] == "staged_verified" and status["writerFence"]["phase"] == "frozen",
             "sync_state_repair_not_verified")
+    plan=status["writerFence"]["freeze"].get("plan") or {}
+    require(plan.get("targetLivePvcUid")==live_pvc_uid
+            and (live_root is None)==(live_pvc_uid is None), "sync_live_plan_mismatch")
     ticket, receipt = repair["ticket"], repair["receipt"]
     require(ticket["tenant"] == identity["tenant"] and ticket["generation"] == identity["generation"]
             and ticket["targetPvcUid"] == identity["target_pvc_uid"] and ticket["targetRole"] == "sync"
@@ -104,8 +108,12 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
             and status["refs"]==ticket["refs"]
             and set(status["writerFence"]["freeze"]["proofs"])=={"sync","history"},
             "sync_checkpoint_repair_anchor_mismatch")
+    extra={}
+    if live_root is not None:
+        extra={"live_attempt":Path(live_root)/ticket["operation"],
+               "live_pvc_uid":live_pvc_uid}
     result=prepare_checkpoint(attempt/"repository.git",attempt/"sync-state",
-                              ticket["refs"],cfg,age_key,anchor,engine_version,timeout)
+                              ticket["refs"],cfg,age_key,anchor,engine_version,timeout,**extra)
     require(api.call({"action":"status","tenant":identity["tenant"]})==status,
             "sync_checkpoint_repair_state_changed")
     return result
@@ -113,7 +121,7 @@ def prepare_recorded_sync(api, identity, operation, root, cfg, age_key, timeout,
 
 def run(api, identity, operation, root, witness_public, target_key, timeout=86400,
         allow_local_test_source=False, guard=None, sync_config=None, sync_age_key=None,
-        sync_engine_version=None):
+        sync_engine_version=None, live_root=None):
     require(identifier(operation) and TENANT.fullmatch(identity["tenant"]), "invalid_operation")
     root = Path(root)
     require((sync_config is None and sync_age_key is None and sync_engine_version is None)
@@ -124,42 +132,60 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
     # Hold the mount open throughout the job: ordinary unmount is busy.
     # No writes before the first real binding check. A privileged lazy
     # unmount remains outside the trusted-host guarantee.
-    root_fd = os.open(root, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
-    fd = None
-    binding = None
-    def check():
-        nonlocal binding
-        if guard is not None:
-            observed = guard()
-            require(Path(observed["mount"]) == root, "staging_mount_path_mismatch")
-            validate_mount(root, observed["device"])
-            # Pin the kernel mount ID, not only a reusable major:minor.
-            require(type(observed.get("mountId")) is int and observed["mountId"] > 0,
-                    "staging_mount_identity_missing")
-            if binding is None:
-                binding = observed
-            require(observed == binding and observed["mountId"] == fd_mount_id(root_fd),
-                    "staging_mount_changed")
-        pinned = os.fstat(root_fd)
-        current = root.stat(follow_symlinks=False)
-        require((pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino),
-                "staging_mount_changed")
-    try:
+    live_root=Path(live_root) if live_root is not None else None
+    require(live_root is None or (guard is not None and identity["target_role"]=="sync"
+            and root!=live_root and root not in live_root.parents and live_root not in root.parents),
+            "invalid_live_staging_root")
+    roots=[root]+([live_root] if live_root is not None else [])
+    binding=None
+    with ExitStack() as stack:
+        root_fds=[]
+        for path in roots:
+            fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            stack.callback(os.close,fd)
+            root_fds.append(fd)
+        def check():
+            nonlocal binding
+            if guard is not None:
+                observed=guard()
+                require(("live" in observed)==(live_root is not None), "staging_live_inventory_required")
+                mounts=[observed]+([observed["live"]] if live_root is not None else [])
+                for path,fd,m in zip(roots,root_fds,mounts):
+                    require(Path(m["mount"])==path, "staging_mount_path_mismatch")
+                    validate_mount(path,m["device"])
+                    require(type(m.get("mountId")) is int and m["mountId"]>0,
+                            "staging_mount_identity_missing")
+                    require(m["mountId"]==fd_mount_id(fd), "staging_mount_changed")
+                if live_root is not None:
+                    require(mounts[0]["device"]!=mounts[1]["device"]
+                            and mounts[0]["mountId"]!=mounts[1]["mountId"]
+                            and identifier(mounts[1].get("pvcUid")), "staging_live_mount_alias")
+                if binding is None:
+                    binding=observed
+                require(observed==binding, "staging_mount_changed")
+            for path,fd in zip(roots,root_fds):
+                pinned,current=os.fstat(fd),path.stat(follow_symlinks=False)
+                require((pinned.st_dev,pinned.st_ino)==(current.st_dev,current.st_ino),
+                        "staging_mount_changed")
         check()
-        # Lock relative to the pinned directory, not an untrusted path.
-        fd = os.open(".gtmd-stage.lock", os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,
-                     0o600, dir_fd=root_fd)
-        lock = os.fstat(fd)
-        require(stat.S_ISREG(lock.st_mode) and lock.st_uid == os.getuid()
-                and not lock.st_mode & 0o077, "insecure_stage_lock")
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        validate_contents(root, operation)
+        # Hold both mount FDs and both locks until the operation ends.
+        for path,root_fd in zip(roots,root_fds):
+            fd=os.open(".gtmd-stage.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,
+                       0o600,dir_fd=root_fd)
+            stack.callback(os.close,fd)
+            lock=os.fstat(fd)
+            require(stat.S_ISREG(lock.st_mode) and lock.st_uid==os.getuid()
+                    and not lock.st_mode&0o077, "insecure_stage_lock")
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            validate_contents(path,operation)
         pair = get_ticket(api,identity,operation)
         if pair is None:
             if sync_config is not None:
                 check()
                 result = prepare_recorded_sync(api, identity, operation, root, sync_config,
-                                               sync_age_key, timeout, witness_public, sync_engine_version)
+                                               sync_age_key, timeout, witness_public, sync_engine_version,
+                                               live_root=live_root,
+                                               live_pvc_uid=binding["live"]["pvcUid"] if live_root else None)
                 check()
                 return result
             return {"state":"already_recorded","activationAllowed":False}
@@ -200,10 +226,6 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
         check()
         return api.call({"action":"receipt","tenant":identity["tenant"],
                          "operation":operation,"evidence":sign(receipt,target_key)})
-    finally:
-        if fd is not None:
-            os.close(fd)
-        os.close(root_fd)
 
 
 def main():
@@ -212,6 +234,7 @@ def main():
               "target-pvc-uid","operation","witness-public","target-key",
               "binding-inventory","storage-inventory","repair-class","kube-endpoint","kube-ca","kube-token"):
         p.add_argument("--"+k,required=True)
+    p.add_argument("--live-binding-inventory", help="Required second trusted binding for a paired Sync repair")
     p.add_argument("--sync-inventory", help="Optional one-shot offline Sync state after recorded Git receipt")
     p.add_argument("--sync-age-key", help="One-shot infrastructure checkpoint decryption key")
     p.add_argument("--sync-engine-version", help="Exact version token of the pinned Syncthing binary")
@@ -232,6 +255,12 @@ def main():
         for path in (a.target_key, a.tls_key, a.kube_token):
             require(not Path(path).stat().st_mode & 0o077, "insecure_host_credential")
         host = configuration(decode(read(a.binding_inventory)))
+        live_host=None
+        if a.live_binding_inventory:
+            st=Path(a.live_binding_inventory).lstat()
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
+                    "host_trust_file_not_root_owned")
+            live_host=configuration(decode(read(a.live_binding_inventory)))
         storage = inventory(decode(read(a.storage_inventory)))
         identity={k:getattr(a,k) for k in ("tenant","generation","target_role","target_cloud","target_pvc_uid")}
         witness = Client(a.endpoint,a.ca,a.cert,a.tls_key)
@@ -241,7 +270,7 @@ def main():
         def guard():
             try:
                 return verify_binding(kube,witness,a.witness_public,storage,a.repair_class,
-                                      host,identity,a.operation,lvm,machine)
+                                      host,identity,a.operation,lvm,machine,live_inventory=live_host)
             except ApiError as exc:
                 raise RecoveryError("staging_kubernetes_http_" + str(exc.code)) from None
         require(bool(a.sync_inventory) == bool(a.sync_age_key) == bool(a.sync_engine_version),
@@ -255,7 +284,8 @@ def main():
             sync_config = decode(read(a.sync_inventory))
         result=run(witness,identity,a.operation,Path(host["mount"]),
                    a.witness_public,a.target_key,a.timeout,guard=guard,
-                   sync_config=sync_config,sync_age_key=a.sync_age_key,sync_engine_version=a.sync_engine_version)
+                   sync_config=sync_config,sync_age_key=a.sync_age_key,sync_engine_version=a.sync_engine_version,
+                   live_root=Path(live_host["mount"]) if live_host else None)
         print(json.dumps(result,separators=(",",":")))
     except (RecoveryError,IntegrityError,OSError,ValueError,KeyError,TypeError,AttributeError,ImportError,subprocess.SubprocessError,tarfile.TarError,ET.ParseError,EOFError) as exc:
         print(json.dumps({"event":"gtmd_stage_runner","state":"failed",

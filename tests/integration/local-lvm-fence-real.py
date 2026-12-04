@@ -78,6 +78,8 @@ def main():
             stream.truncate(256 * 1024 * 1024)
         mount = root / "mnt"
         mount.mkdir()
+        live_mount=root/"live"
+        live_mount.mkdir()
         loop = run("losetup", "--find", "--show", str(backing)).stdout.decode().strip()
         made_vg = False
         try:
@@ -161,6 +163,79 @@ def main():
                          stage_cfg,stage_identity,"ci-op",backend,cfg["machineId"])
             actual=verify_stage()
             assert actual["filesystem"]=="ext4"
+            # Two real LVs on the same pool, independently pinned by their
+            # Kubernetes identities, tags, UUIDs and kernel mount IDs.
+            live_pvc=uid()
+            live_name="pvc-"+live_pvc
+            lvm("lvcreate","-L","64M","-n",live_name,"--addtag","gtmd.tenant."+tenant,
+                "--addtag","gtmd.role.sync","--addtag","gtmd.pvc."+live_pvc,vg)
+            live_dev=Path("/dev")/vg/live_name
+            wait_for_device(live_dev)
+            run("mkfs.ext4","-q","-F",str(live_dev))
+            run("mount",str(live_dev),str(live_mount))
+            live_row=lvm_report(vg,live_name)
+            live_cfg={**stage_cfg,"pvName":"ci-live","pvUid":uid(),"pvcUid":live_pvc,
+                      "mount":str(live_mount),"lvUuid":live_row["lv_uuid"]}
+            live_pv={**pv,"metadata":{**pv["metadata"],"uid":live_cfg["pvUid"],"name":"ci-live"},
+                     "spec":{**pv["spec"],"local":{"path":str(live_mount)},"claimRef":{"uid":live_pvc}}}
+            class PairKube:
+                def get(self,path):
+                    return {"/api/v1/persistentvolumes/ci-pv":pv,
+                            "/api/v1/persistentvolumes/ci-live":live_pv}[path]
+            class PairWitness:
+                def call(self,request):
+                    state=StageWitness().call(request)
+                    state["anchorDigest"]="a"*64
+                    state["writerFence"]["freeze"]={"plan":{"targetRole":"sync",
+                        "targetPvcUid":pvc,"targetLivePvcUid":live_pvc,
+                        "generation":1,"anchorDigest":state["anchorDigest"]}}
+                    return state
+            allocation={"state":"allocated","targetPvcUid":pvc,"targetPV":"ci-pv",
+                        "targetLivePvcUid":live_pvc,"targetLivePV":"ci-live","activationAllowed":False}
+            def verify_pair(live=live_cfg):
+                with patch.object(stage_guard,"inspect_allocation",return_value=allocation):
+                    return stage_guard.verify_binding(PairKube(),PairWitness(),public,storage,"repair",
+                        stage_cfg,stage_identity,"ci-op",backend,cfg["machineId"],live_inventory=live)
+            paired=verify_pair()
+            assert paired["live"]["pvcUid"]==live_pvc
+            assert paired["device"]!=paired["live"]["device"]
+            reject(lambda:verify_pair(None),"staging_live_inventory_required")
+            reject(lambda:verify_pair({**live_cfg,"pvcUid":pvc}),"staging_live_target_identity_mismatch")
+            alias=root/"live-alias"
+            alias.mkdir()
+            run("mount","--bind",str(live_mount),str(alias))
+            try:
+                reject(verify_pair,"staging_live_mount_alias")
+            finally:
+                run("umount",str(alias))
+            # The actual stage runner pins both mount FDs and locks. Use
+            # synthetic recorded receipt/restore boundary, not tenant data.
+            attempt=mount/"ci-op-1"
+            attempt.mkdir()
+            (mount/"preserve").rename(attempt/"preserve")
+            class Recorded:
+                def call(self,request):
+                    assert request["action"]=="status"
+                    state=PairWitness().call(request)
+                    state["repair"]["state"]="staged_verified"
+                    return state
+            def prepare(*args,**kwargs):
+                assert kwargs["live_root"]==live_mount and kwargs["live_pvc_uid"]==live_pvc
+                assert run("umount",str(mount),check=False).returncode!=0
+                assert run("umount",str(live_mount),check=False).returncode!=0
+                return {"state":"fixture_only","activationAllowed":False}
+            try:
+                with patch.object(stage_runner,"prepare_recorded_sync",side_effect=prepare):
+                    result=stage_runner.run(Recorded(),stage_identity,"ci-op",mount,public,key,
+                        60,guard=verify_pair,sync_config={},sync_age_key="fixture",
+                        sync_engine_version="fixture",live_root=live_mount)
+                assert result=={"state":"fixture_only","activationAllowed":False}
+            finally:
+                (attempt/"preserve").rename(mount/"preserve")
+                attempt.rmdir()
+            run("umount",str(live_mount))
+            reject(verify_pair,"pvc_not_exactly_one_mount")
+            print("PASS: real paired LVM mount identity, missing inventory, alias and unmount refusal.",flush=True)
             reject(lambda:binding.verify_capture_mount(mount,backend.inspect(cfg,pvc),
                         Path("/proc/self/mountinfo").read_text()),"checkpoint_source_lvm_not_read_only")
             assert stage_runner.validate_mount(mount,actual["device"])==mount
@@ -244,6 +319,7 @@ def main():
                 assert stream.read(25) == b"neighbor remains writable"
             print("PASS: real LVM metadata read-only + activation skip + inactive device; mounted refusal, retry and shared-disk neighbor isolation; stage binding and mount pin verified.")
         finally:
+            run("umount", str(live_mount), check=False)
             run("umount", str(mount), check=False)
             if made_vg:
                 # Cleanup ONLY our uniquely named disposable VG.

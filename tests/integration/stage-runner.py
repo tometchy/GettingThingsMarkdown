@@ -235,7 +235,7 @@ class Tests(unittest.TestCase):
                                             sync_engine_version="v2.1.7")["state"],"sync_checkpoint_prepared")
             self.assertEqual(prepare.call_count,1)
             self.assertEqual(prepare.call_args.args[2],ticket["refs"])
-            def changed(*args):
+            def changed(*args,**kwargs):
                 receipt["refsVerified"]+=1
                 return {"state":"sync_checkpoint_prepared","activationAllowed":False}
             prepare.side_effect=changed
@@ -247,6 +247,28 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(c.RecoveryError,"sync_state_receipt_mismatch"):
                 self.run_stage(sync_config=cfg,sync_age_key="test-only",sync_engine_version="v2.1.7")
             self.assertEqual(prepare.call_count,2)
+
+    def test_pair_guard_missing_or_substituted_live_refused_before_writes(self):
+        live=self.root.parent/"live"
+        live.mkdir()
+        def mount_id(path):
+            fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                return runner.fd_mount_id(fd)
+            finally:
+                os.close(fd)
+        primary={"mount":str(self.root),"device":"0:0","mountId":mount_id(self.root)}
+        other={"mount":str(live),"device":"0:1","mountId":mount_id(live)+1,"pvcUid":"live-pvc"}
+        with patch.object(runner,"validate_mount"):
+            for guard,root,reason in (
+                (lambda:primary,live,"staging_live_inventory_required"),
+                (lambda:{**primary,"live":other},None,"staging_live_inventory_required"),
+                (lambda:{**primary,"live":other},live,"staging_mount_changed")):
+                with self.assertRaisesRegex(c.RecoveryError,reason):
+                    self.run_stage(guard=guard,live_root=root)
+        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertEqual(list(live.iterdir()),[])
+        self.assertIsNone(self.api.receipt)
 
     def test_mismatch_and_unverified_mount(self):
         self.identity["target_pvc_uid"]="wrong"

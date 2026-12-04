@@ -159,3 +159,5 @@ Crash regression uses existing bounded archive/temporary staging; preserve WAL/S
 Split native restore reuses the same temporary staging and existing Git source; separate home/live filesystem capacity budgets include the existing conservative 16 MiB/5% reserve per target and entry overhead. No additional permanent copy or service, no plan change. Actual per-volume sizing, shared capacity, transient overlap and measured RTO remain required before production.
 
 Paired repair allocation reserves only the existing required role volumes on one eligible replacement node. Partial reservations can temporarily consume capacity; account for this overlap and wait for sufficient paired capacity rather than deleting or retargeting. No new permanent replica/service or plan price change.
+
+Paired physical staging reuses the already reserved volumes; no third copy, new service or price change. Keep the two mount FDs and locks only for the one-shot operation; measure full scan, transient capacity and restore duration before admission.
