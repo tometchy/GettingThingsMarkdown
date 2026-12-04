@@ -40,7 +40,10 @@ chmod +x dev.sh
 Alternatively, `./dev.sh preview` runs the existing local deployment, bundles
 the verified native engine and launches the desktop client after a bounded API
 readiness check. It requires the same prerequisites and is not yet a verified
-end-to-end installation; follow the remaining pairing instructions below.
+end-to-end installation. In preview mode the desktop client automatically
+creates a loopback-only port-forward for the authenticated account in
+`kind-gtm`; no manual expose-sync command is needed. The ordinary desktop
+command still uses manual or production endpoint configuration.
 
 This starts a development Kubernetes Control Plane at `http://127.0.0.1:5080` through a loopback-only port-forward. All three images are built on the local Podman. The first run downloads container images and may consume substantial disk space. No production cloud resources are created.
 
@@ -65,7 +68,8 @@ Register or log in using the same account as the backend. For a genuinely new
 test folder explicitly generate its recovery key, export to an independent
 backup and paste it back to confirm. For existing encrypted data import the
 original key instead. Account-specific local profiles replace the old shared
-preview profile; keep any old recovery key and do not silently migrate it. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then expose that tenant's Syncthing port via a **separate terminal**:
+preview profile; keep any old recovery key and do not silently migrate it. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then (only if you used the manual `desktop` command rather than `preview`)
+expose that tenant's Syncthing port via a **separate terminal**:
 
 ```bash
 ./dev.sh expose-sync ACCOUNT_UUID 22000

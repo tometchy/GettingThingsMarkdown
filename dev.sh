@@ -71,6 +71,7 @@ case "${1:-help}" in
       exit 1
     fi
     bash packaging/linux/bundle-syncthing.sh
+    export GTM_LOCAL_KIND_PREVIEW=1 GTM_API_URL=http://127.0.0.1:5080/
     exec "$0" desktop
     ;;
   mail-up)

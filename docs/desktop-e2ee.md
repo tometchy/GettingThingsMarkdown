@@ -28,9 +28,12 @@ The local client:
   multi-device recovery process. The UI offers explicit generation, recovery-code
   export and re-entry confirmation, or import into a clean profile. This is not
   the full encrypted vault and does not verify that a key belongs to remote data.
-- On local kind, the server's Syncthing peer port must be exposed by
-  `./dev.sh expose-sync ACCOUNT_UUID 22000`. This is a developer-only
-  workaround, not production networking.
+- `./dev.sh preview` explicitly enables local kind forwarding. The client
+  starts kubectl against the fixed `kind-gtm` context and authenticated
+  account namespace, selects a loopback-only dynamic port, and stops it
+  on exit. Only the exact loopback development API is accepted. Ordinary
+  desktop/production mode does not start kubectl; for manual development
+  use `./dev.sh expose-sync ACCOUNT_UUID 22000`. This is not production networking.
 - macOS, Windows and mobile bundling, native engine bridges and iOS lifecycle
   remain untested.
 - Confirm two-way interoperability and ciphertext-only server content before

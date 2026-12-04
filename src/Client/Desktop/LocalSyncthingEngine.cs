@@ -24,6 +24,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
     private FolderRecoveryStore Recovery => _recovery ?? throw new InvalidOperationException("Sign in first.");
     private HttpClient? _api;
     private Process? _process;
+    private Process? _previewForward;
+    private string? _previewAddress;
     private string? _apiKey;
     private FileSystemWatcher? _watcher;
     private string? _workspaceRoot;
@@ -137,6 +139,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             throw new ArgumentException("Select an existing non-root directory.");
         // No server configuration changes before the local key is confirmed.
         var key = await Recovery.RequireConfirmedAsync(folderId, ct);
+        if (Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") == "1")
+            remoteAddress = await LocalPreviewAddressAsync(ct);
         if (string.IsNullOrWhiteSpace(remoteAddress) ||
             !remoteAddress.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("A reachable tcp:// address is required. On local kind use ./dev.sh expose-sync.");
@@ -389,6 +393,64 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         CancellationToken ct = default) =>
         TrustedMailImporter.ImportPrivateKeyAsync(_keys, accountId, privateKeyPem, ct);
 
+    // Development launcher only. Never take a cluster/context or namespace
+    // from a remote response. Production clients do not need kubectl.
+    private async Task<string> LocalPreviewAddressAsync(CancellationToken ct)
+    {
+        if (ApiConfiguration.BaseAddress != new Uri("http://127.0.0.1:5080/") || _accountId is null)
+            throw new InvalidOperationException("Local preview requires the explicit loopback development API.");
+        if (_previewForward is { HasExited: false } && _previewAddress is not null)
+            return _previewAddress;
+        await StopPreviewForwardAsync();
+        var info = new ProcessStartInfo("kubectl") { UseShellExecute = false,
+            RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        foreach (var arg in new[] { "--context", "kind-gtm", "-n", "gtm-" + _accountId.Value.ToString("N"),
+            "port-forward", "--address", "127.0.0.1", "svc/sync", ":22000" })
+            info.ArgumentList.Add(arg);
+        var process = Process.Start(info) ?? throw new InvalidOperationException("Local preview forwarding failed to start.");
+        _previewForward = process;
+        _ = process.StandardError.ReadToEndAsync();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        try
+        {
+            while (await process.StandardOutput.ReadLineAsync(deadline.Token) is { } line)
+            {
+                const string prefix = "Forwarding from 127.0.0.1:";
+                const string suffix = " -> 22000";
+                if (line.StartsWith(prefix, StringComparison.Ordinal) &&
+                    line.EndsWith(suffix, StringComparison.Ordinal) &&
+                    int.TryParse(line[prefix.Length..^suffix.Length], out var port) &&
+                    port is > 0 and <= 65535)
+                {
+                    _ = process.StandardOutput.ReadToEndAsync();
+                    _previewAddress = "tcp://127.0.0.1:" + port;
+                    return _previewAddress;
+                }
+            }
+            throw new InvalidOperationException("Local preview port-forward exited; check dev.sh status.");
+        }
+        catch
+        {
+            await StopPreviewForwardAsync();
+            throw;
+        }
+    }
+
+    private async Task StopPreviewForwardAsync()
+    {
+        var process = _previewForward;
+        _previewForward = null;
+        _previewAddress = null;
+        if (process is null) return;
+        try
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+        }
+        finally { process.Dispose(); }
+    }
+
     private async Task StopProcessAsync()
     {
         var process = _process;
@@ -425,6 +487,7 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
     public async ValueTask DisposeAsync()
     {
         _watcher?.Dispose();
-        await StopProcessAsync();
+        try { await StopProcessAsync(); }
+        finally { await StopPreviewForwardAsync(); }
     }
 }

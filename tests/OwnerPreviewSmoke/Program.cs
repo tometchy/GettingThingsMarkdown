@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Net.Sockets;
 using System.Text.Json;
 using GettingThingsMarkdown.Automations;
 using GettingThingsMarkdown.Client.Desktop;
@@ -9,6 +8,7 @@ using GettingThingsMarkdown.Client.Shared;
 if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
     throw new InvalidOperationException("owner_preview_smoke_ci_only");
 ApiConfiguration.BaseAddress = new Uri("http://127.0.0.1:5080/");
+Environment.SetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW", "1");
 using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(8));
 var ct = timeout.Token;
 var root = Directory.CreateTempSubdirectory("gtmd-owner-preview-").FullName;
@@ -29,59 +29,42 @@ try
     const string relative = "ToDo/preview.md";
     const string original = "---\nstatus: doing\n---\n# Owner preview\nPRIVATE_OWNER_PREVIEW_01\n";
     const string changed = "---\nstatus: doing\n---\n# Edited\nPRIVATE_OWNER_PREVIEW_02\n";
-    using (var forward = Launch("kubectl", "--context", "kind-gtm", "-n", ns,
-               "port-forward", "--address", "127.0.0.1", "svc/sync", "22002:22000"))
     {
-        try
-        {
-            await UntilAsync(async () =>
-            {
-                if (forward.HasExited) throw new InvalidOperationException("sync_port_forward_exited");
-                using var socket = new TcpClient();
-                try { await socket.ConnectAsync("127.0.0.1", 22002, ct); return true; }
-                catch (SocketException) { return false; }
-            }, "sync_port_forward", ct);
-            await using var client = new LocalSyncthingEngine(Path.Combine(root, "profile-first"));
-            client.BindAccount(account.Id);
-            await client.GenerateRecoverySecretAsync("notes", ct);
-            key = await client.ExportRecoverySecretAsync("notes", ct)
-                ?? throw new InvalidOperationException("recovery_key_missing");
-            await client.ImportRecoverySecretAsync("notes", key, ct);
-            await client.StartAsync(ct);
-            var id = await client.DeviceIdAsync(ct);
-            var pair = await api.PairDeviceAsync(id, "owner-preview-ci");
-            Check(pair.EncryptionMode.Contains("Untrusted Device Encryption", StringComparison.Ordinal),
-                "server_encryption_mode");
-            await client.ConfigureFolderAsync(workspace.Root, pair.FolderId, pair.ServerDeviceId,
-                "tcp://127.0.0.1:22002", ct);
+    await using var client = new LocalSyncthingEngine(Path.Combine(root, "profile-first"));
+    client.BindAccount(account.Id);
+    await client.GenerateRecoverySecretAsync("notes", ct);
+    key = await client.ExportRecoverySecretAsync("notes", ct)
+        ?? throw new InvalidOperationException("recovery_key_missing");
+    await client.ImportRecoverySecretAsync("notes", key, ct);
+    await client.StartAsync(ct);
+    var id = await client.DeviceIdAsync(ct);
+    var pair = await api.PairDeviceAsync(id, "owner-preview-ci");
+    Check(pair.EncryptionMode.Contains("Untrusted Device Encryption", StringComparison.Ordinal),
+        "server_encryption_mode");
+    await client.ConfigureFolderAsync(workspace.Root, pair.FolderId, pair.ServerDeviceId,
+        pair.Address, ct);
 
-            await workspace.SaveAsync(relative, original, ct);
-            Check(workspace.List().Contains(relative) && await workspace.ReadAsync(relative, ct) == original,
-                "markdown_create");
-            first = await DualHeadAsync(ns, null, ct);
-            await workspace.SaveAsync(relative, changed, ct);
-            Check(await workspace.ReadAsync(relative, ct) == changed, "markdown_edit");
-            second = await DualHeadAsync(ns, first, ct);
-            foreach (var role in new[] { "sync", "history" })
-            {
-                var repo = role == "sync" ? "/data/git" : "/var/lib/gitea/git/repositories/archive/history.git";
-                foreach (var sha in new[] { first, second })
-                {
-                    var names = await KubeAsync(ns, role, ["git", "--git-dir=" + repo,
-                        "ls-tree", "-r", "--name-only", sha], ct);
-                    Check(!names.Contains("preview.md", StringComparison.Ordinal), "encrypted_git_names");
-                    await KubeAsync(ns, role, ["sh", "-ec",
-                        "if git --git-dir=\"$1\" grep -q -F PRIVATE_OWNER_PREVIEW \"$2\" --; then exit 7; else test \"$?\" -eq 1; fi",
-                        "check", repo, sha], ct);
-                }
-            }
-            Console.WriteLine("PASS: actual desktop native sync, Markdown create/edit and two matching encrypted Git revisions");
-        }
-        finally
+    await workspace.SaveAsync(relative, original, ct);
+    Check(workspace.List().Contains(relative) && await workspace.ReadAsync(relative, ct) == original,
+        "markdown_create");
+    first = await DualHeadAsync(ns, null, ct);
+    await workspace.SaveAsync(relative, changed, ct);
+    Check(await workspace.ReadAsync(relative, ct) == changed, "markdown_edit");
+    second = await DualHeadAsync(ns, first, ct);
+    foreach (var role in new[] { "sync", "history" })
+    {
+        var repo = role == "sync" ? "/data/git" : "/var/lib/gitea/git/repositories/archive/history.git";
+        foreach (var sha in new[] { first, second })
         {
-            if (!forward.HasExited) forward.Kill(entireProcessTree: true);
-            await forward.WaitForExitAsync();
+            var names = await KubeAsync(ns, role, ["git", "--git-dir=" + repo,
+                "ls-tree", "-r", "--name-only", sha], ct);
+            Check(!names.Contains("preview.md", StringComparison.Ordinal), "encrypted_git_names");
+            await KubeAsync(ns, role, ["sh", "-ec",
+                "if git --git-dir=\"$1\" grep -q -F PRIVATE_OWNER_PREVIEW \"$2\" --; then exit 7; else test \"$?\" -eq 1; fi",
+                "check", repo, sha], ct);
         }
+    }
+    Console.WriteLine("PASS: actual desktop native sync, Markdown create/edit and two matching encrypted Git revisions");
     }
 
     using var freshApi = new AccountApi();
@@ -106,13 +89,6 @@ finally { Directory.Delete(root, recursive: true); }
 static void Check(bool condition, string phase)
 {
     if (!condition) throw new InvalidOperationException("owner_preview_failed_" + phase);
-}
-
-static Process Launch(string binary, params string[] args)
-{
-    var info = new ProcessStartInfo(binary) { UseShellExecute = false };
-    foreach (var arg in args) info.ArgumentList.Add(arg);
-    return Process.Start(info) ?? throw new InvalidOperationException("process_start_failed");
 }
 
 static async Task<string> KubeAsync(string ns, string role, string[] command, CancellationToken ct)

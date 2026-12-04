@@ -499,6 +499,7 @@ public sealed class AccountView : UserControl
         _revokeDevice.IsEnabled = _current is not null;
         _browse.Content = T("Wybierz folder", "Choose folder");
         _pair.Content = T("Połącz folder z szyfrowanym serwerem", "Pair encrypted folder");
+        _syncAddress.IsVisible = Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") != "1";
         _newKeyAcknowledged.Content = T("To nowy folder bez wcześniejszych zaszyfrowanych danych. Jeśli mam istniejące dane, użyję dotychczasowego klucza.",
             "This is a new folder without existing encrypted data. For existing data I will use the original key.");
         _generateRecovery.Content = T("Wygeneruj klucz nowego folderu", "Generate new folder key");

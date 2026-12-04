@@ -36,7 +36,9 @@ ani pełnego sejfu/PDF. Kolejny commit: osobne zakładki Konto/Sync/Notatki/
 Historia/Poczta, automatyczne otwarcie notatek po pairing, jawne tworzenie
 pliku i odmowa nadpisania pliku zmienionego od otwarcia, bez rekurencji
 przez symlinki, zamykanie natywnego procesu przy zamknięciu okna.
-Testy CI i ręczny odbiór oczekują. Nie zamykać etapu.
+Tryb dev.sh preview sam uruchamia i zatrzymuje lokalny port-forward per
+konto w kind-gtm, bez ręcznego expose-sync; OwnerPreviewSmoke używa tej samej
+ścieżki. Testy CI i ręczny odbiór oczekują. Nie zamykać etapu.
 
 ## Etap 2 — pełny backend MVP
 
