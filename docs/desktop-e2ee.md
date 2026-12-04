@@ -48,5 +48,8 @@ The current implementation is intentionally capped at 4096 ciphertext blobs,
 128 MiB total transfer and 16 MiB JSON per individual blob. Large archives and
 LFS-backed revisions require a streaming-LFS restore path and are not yet
 supported. This is a bounded Markdown-history recovery path, not full 1TiB
-restore support. Integration test is limited to the `syncthing decrypt` core,
-not the Avalonia browse/restore UI.
+restore support. Restore now checks Git blob hashes and refuses duplicate file paths; cancelled
+native decrypt is stopped before cleanup. The disposable OwnerPreviewSmoke
+CI harness calls the actual desktop engine, account API and Markdown workspace,
+verifies two Git revisions and restores both in a clean account profile.
+New CI pending; the Avalonia browse/restore UI is not exercised by this harness.

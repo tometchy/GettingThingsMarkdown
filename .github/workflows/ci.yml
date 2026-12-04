@@ -19,6 +19,7 @@ jobs:
       - run: dotnet restore tests/ControlPlane.Tests/ControlPlane.Tests.csproj
       - run: dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --no-restore --configuration Release
       - run: dotnet build src/Client/Desktop/GettingThingsMarkdown.Client.Desktop.csproj --configuration Release
+      - run: dotnet build tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj --configuration Release
       - run: dotnet build src/MailIngress/GettingThingsMarkdown.MailIngress.csproj --configuration Release
   browser:
     runs-on: ubuntu-latest
@@ -195,6 +196,24 @@ jobs:
           bash tests/integration/kind-smoke.sh
           source /tmp/gtm-kind-e2e-account.env
           bash tests/integration/e2ee-git.sh
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Exercise actual desktop account, Markdown, dual Git and clean-profile recovery
+        run: |
+          kubectl --context kind-gtm -n gtm-system port-forward --address 127.0.0.1 service/controlplane 5080:8080 >/tmp/gtm-owner-preview-api.log 2>&1 &
+          pf=$!
+          bin=$(mktemp -d)
+          container=$(docker create gtm/sync:ci)
+          trap 'kill "$pf" 2>/dev/null || true; docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$bin"' EXIT
+          docker cp "$container:/usr/local/bin/syncthing" "$bin/syncthing"
+          chmod 755 "$bin/syncthing"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5080/readyz >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:5080/readyz >/dev/null
+          GTM_SYNCTHING_BINARY="$bin/syncthing" dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release
       - name: SMTP STARTTLS to encrypted Git mail over real kind networking
         run: |
           openssl req -new -newkey rsa:3072 -sha256 -days 1 -nodes -x509 \

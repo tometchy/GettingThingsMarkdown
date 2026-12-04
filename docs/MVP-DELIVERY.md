@@ -27,8 +27,12 @@ płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
 Pierwszy commit (98c6654f), CI 47345469770 7/7: launcher, pin kontekstu i test.
 Kolejny commit: osobny profil native/klucze dla UUID konta, jawne generowanie,
 eksport i ponowne wprowadzenie/import klucza przed pairing, bez nadpisania.
-Test czystego profilu i odmowy zastąpienia klucza oczekuje CI. To nie jest
-pełny sejf/PDF ani test rzeczywistego odzyskania plików. Nie zamykać etapu.
+Test czystego profilu i odmowy zastąpienia klucza oczekuje CI. Kolejny commit
+dodaje rzeczywisty OwnerPreviewSmoke na disposable kind z kodem AccountApi,
+LocalSyncthingEngine i MarkdownWorkspace, dwiema wersjami w obu Git,
+odczytem history API, importem klucza do czystego profilu i dokładnym
+odzyskaniem obu wersji. CI oczekuje; nie jest to test interfejsu Avalonia
+ani pełnego sejfu/PDF. Nie zamykać etapu.
 
 ## Etap 2 — pełny backend MVP
 

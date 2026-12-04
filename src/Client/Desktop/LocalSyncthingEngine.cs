@@ -15,6 +15,7 @@ namespace GettingThingsMarkdown.Client.Desktop;
 /// encryption secrets live exclusively under the client's local profile.</summary>
 public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
 {
+    private readonly string _profileRoot;
     private string? _profile;
     private Guid? _accountId;
     private FolderRecoveryStore? _recovery;
@@ -29,15 +30,19 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
     private readonly SemaphoreSlim _automationGate = new(1, 1);
     private readonly SemaphoreSlim _mailImportGate = new(1, 1);
 
+    public LocalSyncthingEngine(string? profileRoot = null)
+    {
+        _profileRoot = profileRoot ?? Path.Combine(Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData), "GettingThingsMarkdown");
+    }
+
     public void BindAccount(Guid accountId)
     {
         if (accountId == Guid.Empty) throw new ArgumentException("Invalid account.");
         if (_accountId == accountId) return;
         if (_accountId.HasValue)
             throw new InvalidOperationException("Restart the application to use another account.");
-        var baseDir = Path.Combine(Environment.GetFolderPath(
-            Environment.SpecialFolder.LocalApplicationData), "GettingThingsMarkdown");
-        _profile = Path.Combine(baseDir, "accounts", accountId.ToString("N"));
+        _profile = Path.Combine(_profileRoot, "accounts", accountId.ToString("N"));
         Directory.CreateDirectory(_home);
         Directory.CreateDirectory(_keys);
         RestrictPermissions(_profile, true);
@@ -272,6 +277,13 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
                 string content = data.RootElement.GetProperty("content").GetString() ??
                     throw new InvalidOperationException("Missing encrypted blob content.");
                 var bytes = Convert.FromBase64String(content);
+                var header = System.Text.Encoding.ASCII.GetBytes("blob " + bytes.Length + "\0");
+                using var hash = IncrementalHash.CreateHash(blobSha.Length == 40
+                    ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
+                hash.AppendData(header);
+                hash.AppendData(bytes);
+                if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(blobSha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Encrypted Git blob hash mismatch.");
                 transferred += bytes.Length;
                 if (transferred > 128L * 1024 * 1024)
                     throw new InvalidOperationException("History restore is limited to 128 MiB of ciphertext.");
@@ -280,7 +292,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
                     StringComparison.Ordinal))
                     throw new InvalidOperationException("Encrypted history path traversal.");
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllBytesAsync(path, bytes, ct);
+                await using var target = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await target.WriteAsync(bytes, ct);
             }
 
             Directory.CreateDirectory(outDir);
@@ -300,13 +313,19 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             psi.ArgumentList.Add(root);
             using var process = Process.Start(psi) ??
                 throw new InvalidOperationException("Cannot start bundled Syncthing decrypt.");
-            var stderr = process.StandardError.ReadToEndAsync(ct);
-            var stdout = process.StandardOutput.ReadToEndAsync(ct);
-            await process.WaitForExitAsync(ct);
+            var stderr = process.StandardError.ReadToEndAsync();
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            try { await process.WaitForExitAsync(ct); }
+            catch (OperationCanceledException)
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+                await Task.WhenAll(stderr, stdout);
+                throw;
+            }
             await Task.WhenAll(stderr, stdout);
             if (process.ExitCode != 0)
-                throw new InvalidOperationException("Encrypted history decryption failed: " +
-                    (await stderr)[..Math.Min((await stderr).Length, 500)]);
+                throw new InvalidOperationException("Encrypted history decryption failed (exit " + process.ExitCode + ").");
             complete = true;
             return outDir;
         }
