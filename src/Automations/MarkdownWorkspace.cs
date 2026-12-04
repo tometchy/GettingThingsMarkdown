@@ -11,13 +11,16 @@ public sealed class MarkdownWorkspace
     public MarkdownWorkspace(string root)
     {
         Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        if (Root == Path.GetPathRoot(Root)) throw new ArgumentException("Select a non-root workspace.");
         if (!Directory.Exists(Root)) throw new DirectoryNotFoundException(Root);
         EnsureNotSymlink(Root);
     }
 
     public IReadOnlyList<string> List()
     {
-        return Directory.EnumerateFiles(Root, "*.md", SearchOption.AllDirectories)
+        return Directory.EnumerateFiles(Root, "*.md", new EnumerationOptions {
+                RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint,
+                MatchCasing = MatchCasing.CaseInsensitive, IgnoreInaccessible = false })
             .Select(Path.GetFullPath)
             .Where(path => !HasSymlinkComponent(path))
             .Select(path => Path.GetRelativePath(Root, path).Replace('\\', '/'))
@@ -28,7 +31,16 @@ public sealed class MarkdownWorkspace
     public async Task<string> ReadAsync(string relative, CancellationToken ct = default)
         => await File.ReadAllTextAsync(Resolve(relative), ct);
 
-    public async Task SaveAsync(string relative, string content, CancellationToken ct = default)
+    public Task SaveAsync(string relative, string content, CancellationToken ct = default) =>
+        SaveCoreAsync(relative, content, false, null, ct);
+
+    /// <summary>Editor save: null expected means create only. An existing file
+    /// must match the text opened by the editor. Not a cross-process file lock.</summary>
+    public Task SaveIfUnchangedAsync(string relative, string content, string? expected,
+        CancellationToken ct = default) => SaveCoreAsync(relative, content, true, expected, ct);
+
+    private async Task SaveCoreAsync(string relative, string content, bool check, string? expected,
+        CancellationToken ct)
     {
         string path = Resolve(relative);
         string folder = Path.GetDirectoryName(path)!;
@@ -41,7 +53,13 @@ public sealed class MarkdownWorkspace
         try
         {
             await File.WriteAllTextAsync(temp, content, new UTF8Encoding(false), ct);
-            File.Move(temp, path, overwrite: true);
+            if (check && expected is not null)
+            {
+                if (!File.Exists(path) || await File.ReadAllTextAsync(Resolve(relative), ct) != expected)
+                    throw new IOException("Markdown changed outside the editor. Reopen or save under a new name.");
+            }
+            // Atomic create-only when opening a new document: no overwrites.
+            File.Move(temp, path, overwrite: !check || expected is not null);
         }
         finally
         {

@@ -32,7 +32,11 @@ dodaje rzeczywisty OwnerPreviewSmoke na disposable kind z kodem AccountApi,
 LocalSyncthingEngine i MarkdownWorkspace, dwiema wersjami w obu Git,
 odczytem history API, importem klucza do czystego profilu i dokładnym
 odzyskaniem obu wersji. CI oczekuje; nie jest to test interfejsu Avalonia
-ani pełnego sejfu/PDF. Nie zamykać etapu.
+ani pełnego sejfu/PDF. Kolejny commit: osobne zakładki Konto/Sync/Notatki/
+Historia/Poczta, automatyczne otwarcie notatek po pairing, jawne tworzenie
+pliku i odmowa nadpisania pliku zmienionego od otwarcia, bez rekurencji
+przez symlinki, zamykanie natywnego procesu przy zamknięciu okna.
+Testy CI i ręczny odbiór oczekują. Nie zamykać etapu.
 
 ## Etap 2 — pełny backend MVP
 

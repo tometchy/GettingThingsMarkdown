@@ -54,7 +54,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
 
     public async Task StartAsync(CancellationToken ct = default)
     {
-        if (_api is not null) return;
+        if (_api is not null && _process is { HasExited: false }) return;
+        await StopProcessAsync();
         int port;
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -79,20 +80,28 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         _api = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
             Timeout = TimeSpan.FromSeconds(10) };
         _api.DefaultRequestHeaders.Add("X-API-Key", _apiKey);
-        for (int n = 0; n < 60; n++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (_process.HasExited)
-                throw new InvalidOperationException("Embedded Syncthing exited unexpectedly.");
-            try
+            for (int n = 0; n < 60; n++)
             {
-                using var response = await _api.GetAsync("rest/system/status", ct);
-                if (response.IsSuccessStatusCode) return;
+                ct.ThrowIfCancellationRequested();
+                if (_process.HasExited)
+                    throw new InvalidOperationException("Embedded Syncthing exited unexpectedly.");
+                try
+                {
+                    using var response = await _api.GetAsync("rest/system/status", ct);
+                    if (response.IsSuccessStatusCode) return;
+                }
+                catch (HttpRequestException) { }
+                await Task.Delay(300, ct);
             }
-            catch (HttpRequestException) { }
-            await Task.Delay(300, ct);
+            throw new TimeoutException("Embedded Syncthing did not start.");
         }
-        throw new TimeoutException("Embedded Syncthing did not start.");
+        catch
+        {
+            await StopProcessAsync();
+            throw;
+        }
     }
 
     private static string GetBinary()
@@ -380,18 +389,42 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         CancellationToken ct = default) =>
         TrustedMailImporter.ImportPrivateKeyAsync(_keys, accountId, privateKeyPem, ct);
 
+    private async Task StopProcessAsync()
+    {
+        var process = _process;
+        var api = _api;
+        _process = null;
+        _api = null;
+        try
+        {
+            if (process is null || process.HasExited) return;
+            if (api is not null)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try
+                {
+                    using var response = await api.PostAsync("rest/system/shutdown", null, timeout.Token);
+                    if (response.IsSuccessStatusCode) await process.WaitForExitAsync(timeout.Token);
+                }
+                catch (HttpRequestException) { }
+                catch (OperationCanceledException) { }
+            }
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+        }
+        finally
+        {
+            api?.Dispose();
+            process?.Dispose();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         _watcher?.Dispose();
-        _api?.Dispose();
-        if (_process is not null)
-        {
-            if (!_process.HasExited)
-            {
-                _process.Kill(entireProcessTree: true);
-                await _process.WaitForExitAsync();
-            }
-            _process.Dispose();
-        }
+        await StopProcessAsync();
     }
 }

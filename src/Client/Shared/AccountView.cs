@@ -15,6 +15,13 @@ namespace GettingThingsMarkdown.Client.Shared;
 public sealed class AccountView : UserControl
 {
     private readonly AccountApi _api = new();
+    private readonly TabControl _tabs = new();
+    private readonly TabItem _accountTab = new();
+    private readonly TabItem _syncTab = new();
+    private readonly TabItem _notesTab = new();
+    private readonly TabItem _historyTab = new();
+    private readonly TabItem _mailTab = new();
+    private readonly Button _newNote = new();
     private readonly TextBlock _title = new() { FontSize = 27, FontWeight = Avalonia.Media.FontWeight.Bold };
     private readonly TextBlock _description = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly TextBlock _status = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
@@ -81,9 +88,10 @@ public sealed class AccountView : UserControl
     private bool _busy;
     private MarkdownWorkspace? _workspace;
     private string? _openedDocument;
+    private string? _openedText;
     private Uri? _pendingUrl;
     private AccountInfo? _current;
-    private bool _polish = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName != "en";
+    private bool _polish = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "pl";
 
     public AccountView()
     {
@@ -187,8 +195,10 @@ public sealed class AccountView : UserControl
         {
             if (_current is null || _sync is null)
                 throw new InvalidOperationException("Sign in first.");
-            var path = Path.GetFullPath(_folderPath.Text ?? "");
-            if (string.IsNullOrWhiteSpace(_folderPath.Text) || !Directory.Exists(path) || path == Path.GetPathRoot(path))
+            if (string.IsNullOrWhiteSpace(_folderPath.Text))
+                throw new InvalidOperationException(T("Wybierz istniejący folder testowy.", "Choose an existing test folder."));
+            var path = Path.GetFullPath(_folderPath.Text);
+            if (!Directory.Exists(path) || path == Path.GetPathRoot(path))
                 throw new InvalidOperationException(T("Wybierz istniejący folder testowy.", "Choose an existing test folder."));
             await _sync.RequireConfirmedRecoveryAsync("notes");
             await _sync.StartAsync();
@@ -200,6 +210,10 @@ public sealed class AccountView : UserControl
                 remote.ServerDeviceId, address);
             _syncState.Text = T("Urządzenie połączone: ", "Device paired: ") + id +
                 "\n" + await _sync.StatusAsync(remote.FolderId);
+            _workspace = new MarkdownWorkspace(path);
+            _documents.ItemsSource = _workspace.List();
+            ResetEditor();
+            _tabs.SelectedItem = _notesTab;
         });
         _generateRecovery.Click += async (_, _) => await ExecuteAsync(async () =>
         {
@@ -362,9 +376,12 @@ public sealed class AccountView : UserControl
         });
         _listDocuments.Click += async (_, _) => await ExecuteAsync(async () =>
         {
-            var path = _folderPath.Text ?? "";
-            _workspace = new MarkdownWorkspace(path);
-            _documents.ItemsSource = _workspace.List();
+            if (string.IsNullOrWhiteSpace(_folderPath.Text))
+                throw new InvalidOperationException(T("Najpierw wybierz folder w zakładce Synchronizacja.", "First choose a folder in the Sync tab."));
+            var workspace = new MarkdownWorkspace(_folderPath.Text);
+            if (_workspace?.Root != workspace.Root) ResetEditor();
+            _workspace = workspace;
+            _documents.ItemsSource = workspace.List();
             await Task.CompletedTask;
         });
         _openDocument.Click += async (_, _) => await ExecuteAsync(async () =>
@@ -372,7 +389,8 @@ public sealed class AccountView : UserControl
             if (_workspace is null) throw new InvalidOperationException("Select and list a workspace folder.");
             _openedDocument = _documents.SelectedItem as string
                 ?? throw new InvalidOperationException("Choose a Markdown file.");
-            _editor.Text = await _workspace.ReadAsync(_openedDocument);
+            _openedText = await _workspace.ReadAsync(_openedDocument);
+            _editor.Text = _openedText;
             _newDocument.Text = _openedDocument;
         });
         _saveDocument.Click += async (_, _) => await ExecuteAsync(async () =>
@@ -380,10 +398,13 @@ public sealed class AccountView : UserControl
             if (_workspace is null) throw new InvalidOperationException("Select and list a workspace folder.");
             var path = (_newDocument.Text ?? _openedDocument ?? "").Trim();
             if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("Enter a Markdown file path.");
-            await _workspace.SaveAsync(path, _editor.Text ?? "");
+            var content = _editor.Text ?? "";
+            await _workspace.SaveIfUnchangedAsync(path, content, path == _openedDocument ? _openedText : null);
             _openedDocument = path;
+            _openedText = content;
             _documents.ItemsSource = _workspace.List();
         });
+        _newNote.Click += (_, _) => ResetEditor();
         _previewDocument.Click += (_, _) =>
             _previewContent.Content = MarkdownPreview.Create(_editor.Text ?? "", _workspace, _openedDocument);
         _openLink.Click += async (_, _) =>
@@ -391,83 +412,60 @@ public sealed class AccountView : UserControl
             if (_pendingUrl is not null) await OpenAsync(_pendingUrl);
         };
 
-        var layout = new StackPanel { Spacing = 14 };
-        layout.Children.Add(_language);
-        layout.Children.Add(_title);
-        layout.Children.Add(_description);
-        layout.Children.Add(_email);
-        layout.Children.Add(_password);
-        layout.Children.Add(_plan);
-        layout.Children.Add(_billingInterval);
-        layout.Children.Add(_register);
-        layout.Children.Add(_login);
-        layout.Children.Add(_resendVerification);
-        layout.Children.Add(_account);
-        layout.Children.Add(_refresh);
-        layout.Children.Add(_checkout);
-        layout.Children.Add(_portal);
-        layout.Children.Add(_openLink);
-        layout.Children.Add(_tenantRefresh);
-        layout.Children.Add(_tenantState);
-        layout.Children.Add(_refreshDevices);
-        layout.Children.Add(_devices);
-        layout.Children.Add(_revokeDevice);
+        _accountTab.Content = Panel(_description, _email, _password, _plan,
+            _billingInterval, _register, _login, _resendVerification, _account,
+            _refresh, _checkout, _portal, _openLink);
+        _tabs.Items.Add(_accountTab);
         if (_sync is not null)
         {
-            layout.Children.Add(new TextBlock { Text = "Syncthing E2EE",
-                FontSize = 21, FontWeight = Avalonia.Media.FontWeight.SemiBold });
-            layout.Children.Add(_folderPath);
-            layout.Children.Add(_browse);
-            layout.Children.Add(_syncAddress);
-            layout.Children.Add(_newKeyAcknowledged);
-            layout.Children.Add(_generateRecovery);
-            layout.Children.Add(_recovery);
-            layout.Children.Add(_recoveryImport);
-            layout.Children.Add(_importRecovery);
-            layout.Children.Add(_pair);
-            layout.Children.Add(_syncState);
-            layout.Children.Add(_storageState);
-            layout.Children.Add(new TextBlock { Text = "Email → ToDo (Plus / Pro)",
-                FontSize = 21, FontWeight = Avalonia.Media.FontWeight.SemiBold });
-            layout.Children.Add(new TextBlock { Text =
-                "Forwarded mail is encrypted with this device's public key. The SMTP edge briefly sees plaintext. " +
-                "Keep your private key backup; import runs on this trusted device only.",
-                TextWrapping = Avalonia.Media.TextWrapping.Wrap });
-            layout.Children.Add(_createMail);
-            layout.Children.Add(_refreshMail);
-            layout.Children.Add(_mailStatus);
-            layout.Children.Add(_importMail);
-            layout.Children.Add(_restoreMailArchive);
-            layout.Children.Add(_mailPassword);
-            layout.Children.Add(_rotateMail);
-            layout.Children.Add(_exportMailKey);
-            layout.Children.Add(_importMailKey);
-            layout.Children.Add(_restoreMailKey);
-            layout.Children.Add(new TextBlock { Text = "Git / E2EE history",
-                FontSize = 20, FontWeight = Avalonia.Media.FontWeight.SemiBold });
-            layout.Children.Add(_loadHistory);
-            layout.Children.Add(_historyItems);
-            layout.Children.Add(_restoreHistory);
-            layout.Children.Add(_historyStatus);
-            layout.Children.Add(new TextBlock { Text = "Markdown",
-                FontSize = 21, FontWeight = Avalonia.Media.FontWeight.SemiBold });
-            layout.Children.Add(_listDocuments);
-            layout.Children.Add(_documents);
-            layout.Children.Add(_openDocument);
-            layout.Children.Add(_newDocument);
-            layout.Children.Add(_editor);
-            layout.Children.Add(_saveDocument);
-            layout.Children.Add(_previewDocument);
-            layout.Children.Add(_previewContent);
+            _syncTab.Content = Panel(_tenantRefresh, _tenantState, _storageState,
+                _folderPath, _browse, _syncAddress, _newKeyAcknowledged, _generateRecovery,
+                _recovery, _recoveryImport, _importRecovery, _pair, _syncState,
+                _refreshDevices, _devices, _revokeDevice);
+            _notesTab.Content = Panel(_listDocuments, _documents, _openDocument, _newNote,
+                _newDocument, _editor, _saveDocument, _previewDocument, _previewContent);
+            _historyTab.Content = Panel(_loadHistory, _historyItems, _restoreHistory, _historyStatus);
+            _mailTab.Content = Panel(new TextBlock { Text =
+                "SMTP briefly sees plaintext before encrypting to the trusted device. Keep your private key backup.",
+                TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                _createMail, _refreshMail, _mailStatus, _importMail, _restoreMailArchive,
+                _mailPassword, _rotateMail, _exportMailKey, _importMailKey, _restoreMailKey);
+            foreach (var tab in new[] { _syncTab, _notesTab, _historyTab, _mailTab })
+                _tabs.Items.Add(tab);
         }
+        var header = new StackPanel { Spacing = 6, Children = { _title, _language } };
+        var layout = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(header, Dock.Top);
+        DockPanel.SetDock(_status, Dock.Bottom);
+        layout.Children.Add(header);
         layout.Children.Add(_status);
-
-        Content = new Border
-        {
-            Padding = new Thickness(24),
-            Child = new ScrollViewer { Content = layout }
-        };
+        layout.Children.Add(_tabs);
+        Content = new Border { Padding = new Thickness(20), Child = layout };
         Render();
+    }
+
+    private static ScrollViewer Panel(params Control[] controls)
+    {
+        var stack = new StackPanel { Spacing = 10, Margin = new Thickness(4, 12) };
+        foreach (var control in controls) stack.Children.Add(control);
+        return new ScrollViewer { Content = stack };
+    }
+
+    private void ResetEditor()
+    {
+        _openedDocument = null;
+        _openedText = null;
+        _newDocument.Text = "";
+        _editor.Text = "";
+        _previewContent.Content = null;
+    }
+
+    public bool CanClose => !_busy && !_mailImporting;
+    public async Task ShutdownAsync()
+    {
+        _mailTimer.Stop();
+        if (_sync is not null) await _sync.DisposeAsync();
+        _api.Dispose();
     }
 
     private string Plan => _plan.SelectedIndex switch { 1 => "plus", 2 => "pro", _ => "basic" };
@@ -477,6 +475,12 @@ public sealed class AccountView : UserControl
     private void Render()
     {
         _title.Text = "GettingThingsMarkdown";
+        _accountTab.Header = T("Konto", "Account");
+        _syncTab.Header = T("Synchronizacja", "Sync");
+        _notesTab.Header = T("Notatki", "Notes");
+        _historyTab.Header = T("Historia", "History");
+        _mailTab.Header = T("Poczta", "Mail");
+        _newNote.Content = T("Nowa notatka", "New note");
         _language.Content = _polish ? "English" : "Polski";
         _description.Text = T("Konto i abonament · jeden interfejs w WWW i aplikacji. Miesiąc bezpłatnie, bez karty.",
             "Account and subscription · same interface on web and desktop. One month free, no card.");

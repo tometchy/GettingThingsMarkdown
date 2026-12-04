@@ -53,3 +53,5 @@ native decrypt is stopped before cleanup. The disposable OwnerPreviewSmoke
 CI harness calls the actual desktop engine, account API and Markdown workspace,
 verifies two Git revisions and restores both in a clean account profile.
 New CI pending; the Avalonia browse/restore UI is not exercised by this harness.
+
+Desktop preview navigation: Account, Sync, Notes, History and Mail tabs. Pairing opens the selected workspace. New note saves never replace an existing file; editing checks the opened text before rename and refuses externally changed files. Reopen or save under a different name. The check is not a filesystem-wide transaction. Window close waits for the current operation to finish and stops the embedded daemon; forced process termination is not a recovery guarantee.
