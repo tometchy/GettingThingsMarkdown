@@ -18,25 +18,15 @@ Sprawdź aktualny main, wszystkie otwarte PR-y, ich dokładne head SHA, konflikt
 
 ## 2. Aktualny stan prac — punkt kontrolny 2026-12-04
 
-- Main bazowy: 9422d207fae78bfde6397ecbbae5709d0af97b02. PR #61 scalony, dokładny head 777111023a87ddacf3d06b2ab2c2d815d3169cc0, CI [47322176030](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47322176030) 7/7 (real native SIGKILL, signed staging/mTLS, dwa ext4 LV, native Device ID i reconnect). Main push CI [47331790639](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47331790639): storage-lvm PASS, przy ostatnim odczycie 5/7 zakończonych, reszta w toku. Kubernetes observations i stop proofs syntetyczne; źródłowy Git stabilny fixture, nie fizyczny RO mount.
-- Aktywny branch `mvp/verify-prepared-sync`: jawny --verify-prepared-sync w istniejącym stage_runner, wymaga pary, istniejących locków/receipt/ready schema 3, powtórna kontrola fizycznego bindingu, witness, Git, native checkpoint i Device ID. Nie wymaga prywatnego klucza podpisu receipt, nie wydaje ticketu, nie tworzy markerów ani nie odtwarza brakujących danych; activationAllowed=false. Real paired LVM fixture sprawdza pozytywną weryfikację i odmowę przy brakującym ready, bez zmiany witness. CI nowego head do sprawdzenia bezpośrednio w GitHub. Nie scalaj bez pełnego exact-head CI. Kolejny krok: rzeczywisty non-activating proof przypisania replacement pod/node/PVC, następnie pozostałe cutover blockers.
-- #60 CI 47309896292 7/7: real paired LVM guard i Git/age placement; #59 CI 47299520008 7/7: kind paired binding; #58 CI 47131046587 7/7: real split tmpfs, idle SIGKILL i stale reconnect. #54 CI 47109292507 7/7: wspólny CAS main/checkpoint, #57 CI 47122832062 7/7: direct worker /proc i port guard. Brak dowodu power loss lub active-write crash.
-- #48–52: Git/age, RO LVM, native reconnect, świadectwa Witness, generation binding, startup record, frozen anchor, pełne refs. Limity checkpointu: 32 MiB compressed, 128 MiB expanded, 20 tys. wpisów, 4 MiB metadanych. Brak produkcyjnego remount/capture, semantycznej walidacji native index, fizycznej niezależności dostawców, replacement enrollment i cutover. Gitea i konfiguracja techniczna pozostają development.
+- Main bazowy: c9fd6ae65c09a44460d804f076f2f8d90e1dd6ca. PR #62 scalony, head 41a25699ccb5b404261b48ac675ae2613df71c33, CI [47332691717](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47332691717) 7/7. Main push CI 47344136752: przy ostatnim odczycie 6/7 PASS, images w toku. PR #61 CI 47322176030 7/7 (native SIGKILL, signed staging/mTLS, dwa ext4 LV, native Device ID i reconnect). Stop proofs i obserwacje Kubernetes w zintegrowanym LVM fixture syntetyczne. #62 --verify-prepared-sync bez klucza receipt, bez aktywacji; real LVM test PASS.
+- Nowa decyzja właściciela: trzy duże PR-y integracyjne, nie dziesiątki drobnych. Czytaj [MVP-DELIVERY.md](MVP-DELIVERY.md) oraz ADR-0003. Aktywny branch `mvp/stage-1-owner-preview`: etap 1, pierwszy commit organizacji i uruchamiania lokalnego preview; nie jest to ukończony etap. CI do sprawdzenia na dokładnym head. Dalsza praca, także po zmianie sesji, ma trafiać do TEGO SAMEGO PR aż do spełnienia kryteriów etapu 1.
+- Istniejące prymitywy: #60 LVM pair guard i Git/age placement; #59 kind paired binding; #58 split tmpfs, idle SIGKILL; #54 CAS main/checkpoint; #57 /proc i port guard. #48–52 Git/age, RO LVM, native reconnect, świadectwa Witness, generation binding, startup record, frozen anchor, pełne refs. Limity checkpointu: 32 MiB compressed, 128 MiB expanded, 20 tys. wpisów, 4 MiB metadanych. Brak produkcyjnego remount/capture, native semantic proof, fizycznej niezależności dostawców, replacement enrollment i cutover. Gitea i konfiguracja techniczna development.
 
 ## 3. Następne priorytety
 
-Najpierw sprawdź stan CI ostatniego PR-u. Jeżeli jest otwarty, napraw i dokończ go, zanim utworzysz kolejny. Jeżeli został scalony pomimo błędów CI, usuń regresję. Następnie wybierz większy, spójny przyrost według aktualnej specyfikacji i kryteriów akceptacji.
+Realizuj checklistę trzech etapów w MVP-DELIVERY.md. Najpierw etap 1: doprowadź pełną ścieżkę właściciela (lokalny backend, rejestracja, klient, sync, edycja, historia i odzyskanie plików, niezależny klucz recovery) do rzeczywistego testowalnego produktu. Sprawdź bieżący stan kodu i wykorzystaj istniejące funkcje zamiast budować drugi produkt. Nie wracaj do osobnych PR-ów dla kolejnych elementów storage. Wszystkie poprawki, testy i dokumentacja etapu 1 pozostają na tej samej gałęzi; po zielonym CI nie scalaj przed odbiorem całego etapu.
 
-- Pełna procedura odzyskiwania po nieplanowanej awarii i rozstrzyganie ostatnich niezakotwiczonych zmian.
-- Bezpieczne przygotowanie, przypisanie i weryfikacja rzeczywistych wolumenów docelowych (osobne sync-data, sync-live i history-data zgodnie z rolami); w pierwszej kolejności wykorzystaj istniejący staging i mount binding, zamiast tworzyć nowy protokół.
-- Produkcyjna replikacja między niezależnymi dostawcami, z potwierdzeniem rzeczywistej tożsamości i niezależności kopii.
-- Usunięcie ograniczeń rozmiaru checkpointu, z pomiarami pamięci, kosztów, czasu, retencji i transferu. Nie podnoś limitów na ślepo.
-- Replacement enrollment, fencing, routing, cutover i bezpieczne wycofanie starej repliki.
-- Selektywne egzekwowanie limitów przestrzeni.
-- Kompletna konfiguracja tenanta przechowywana w Git.
-- Pozostałe wymagania MVP z autorytatywnej specyfikacji.
-
-Nie uznawaj mechanizmu za produkcyjny bez niezależnej weryfikacji. Nie usuwaj źródeł i nie uruchamiaj writerów na podstawie samego skopiowania danych lub pozytywnego skanu.
+Etap 2: pełny backend zgodnie z §5–18 i kryteriami akceptacji, w tym Git-only tenant state, selective quota, retention/purge, SMTP, billing, recovery A↔B, replacement enrollment, fencing, routing, cutover, storage i realna niezależność. Etap 3: platformy klienta, UI, pakiety, PL/EN i pełny odbiór. Bez porzucania wymagań. Nie uruchamiaj produkcji bez zgody.
 
 ## 4. Nienaruszalne zasady architektury
 
@@ -57,7 +47,7 @@ Każdy PR powinien wyjaśnić: co uproszczono lub dlaczego uproszczenie byłoby 
 
 ## 6. Organizacja implementacji
 
-- Preferuj duże, spójne i sensowne przyrosty implementacji zamiast wielu drobnych PR-ów. Tylko jeden otwarty implementacyjny PR naraz.
+- Trzy duże etapy z MVP-DELIVERY.md, docelowo jeden PR na etap. Tylko jeden aktywny PR. Zmiana sesji NIE kończy etapu; kontynuuj tę samą gałąź aż do spełnienia jego kryteriów.
 - Pilnuj konfliktów. Sam je rozwiązuj. Nie odrzucaj równoległych zmian. Przed każdą aktualizacją ref sprawdzaj dokładny main i head PR-u, stosuj expected-head CAS, nigdy force push starego stanu.
 - Nie scalaj PR-u przed potwierdzeniem pełnego CI dla jego dokładnego aktualnego commitu. Jeśli właściciel wcześniej scali PR, sprawdź rzeczywiste wyniki i napraw ewentualne regresje.
 - Aktualizuj specyfikację MVP, kryteria odbioru, instrukcję odzyskiwania, założenia kosztowe oraz dokumentację komponentów w tym samym PR odpowiednio do zmian. Ważne decyzje właściciela zapisuj w ADR; nie zmieniaj zaakceptowanych ADR bez jego zgody.

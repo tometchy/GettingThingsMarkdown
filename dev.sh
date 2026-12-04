@@ -3,9 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .gtm
 cluster=gtm
+context="kind-$cluster"
 export KIND_EXPERIMENTAL_PROVIDER=podman
 
 need() { command -v "$1" >/dev/null || { echo "Missing tool: $1" >&2; exit 1; }; }
+
+# Never apply local development manifests to the operator's current cluster.
+local_kube() { command kubectl --context "$context" "$@"; }
 
 cluster_up() {
   if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
@@ -17,7 +21,7 @@ forward_api() {
   if [ -f .gtm/port-forward.pid ] && kill -0 "$(cat .gtm/port-forward.pid)" 2>/dev/null; then
     echo "API port-forward already running"; return
   fi
-  nohup kubectl -n gtm-system port-forward --address 127.0.0.1 service/controlplane 5080:8080 \
+  nohup kubectl --context "$context" -n gtm-system port-forward --address 127.0.0.1 service/controlplane 5080:8080 \
     >.gtm/port-forward.log 2>&1 </dev/null &
   echo "$!" > .gtm/port-forward.pid
   echo "API port forward started at http://127.0.0.1:5080"
@@ -42,15 +46,32 @@ case "${1:-help}" in
     podman build -f server/sync/Dockerfile -t gtm/sync:dev .
     podman build -f server/history/Dockerfile -t gtm/history:dev .
     kind load docker-image --name "$cluster" gtm/controlplane:dev gtm/sync:dev gtm/history:dev
-    kubectl apply -f infrastructure/kubernetes/control-plane.yaml
-    if ! kubectl -n gtm-system get secret controlplane-secrets >/dev/null 2>&1; then
-      kubectl -n gtm-system create secret generic controlplane-secrets \
+    local_kube apply -f infrastructure/kubernetes/control-plane.yaml
+    if ! local_kube -n gtm-system get secret controlplane-secrets >/dev/null 2>&1; then
+      local_kube -n gtm-system create secret generic controlplane-secrets \
         --from-literal=jwt="$(openssl rand -hex 32)" \
         --from-literal=admin="$(openssl rand -hex 32)"
     fi
-    kubectl -n gtm-system rollout restart deployment/controlplane
-    kubectl -n gtm-system rollout status deployment/controlplane --timeout=240s
+    local_kube -n gtm-system rollout restart deployment/controlplane
+    local_kube -n gtm-system rollout status deployment/controlplane --timeout=240s
     forward_api
+    ;;
+  preview)
+    need dotnet; need sha256sum; need tar
+    "$0" up
+    ready=false
+    for _ in $(seq 1 30); do
+      if curl --fail --silent --max-time 2 http://127.0.0.1:5080/readyz >/dev/null; then
+        ready=true; break
+      fi
+      sleep 2
+    done
+    if [ "$ready" != true ]; then
+      echo "Local API not ready. Inspect ./dev.sh status and .gtm/port-forward.log" >&2
+      exit 1
+    fi
+    bash packaging/linux/bundle-syncthing.sh
+    exec "$0" desktop
     ;;
   mail-up)
     need podman; need kind; need kubectl; need openssl
@@ -60,31 +81,31 @@ case "${1:-help}" in
     mkdir -p .gtm
     podman build -f src/MailIngress/Dockerfile -t gtm/mail-ingress:dev .
     kind load docker-image --name "$cluster" gtm/mail-ingress:dev
-    if ! kubectl -n gtm-system get secret gtm-mail-tls >/dev/null 2>&1; then
+    if ! local_kube -n gtm-system get secret gtm-mail-tls >/dev/null 2>&1; then
       openssl req -new -newkey rsa:3072 -sha256 -days 14 -nodes -x509 \
         -subj "/CN=inbox.test.invalid" -keyout .gtm/mail-tls.key \
         -out .gtm/mail-tls.crt >/dev/null 2>&1
       chmod 600 .gtm/mail-tls.key
-      kubectl -n gtm-system create secret tls gtm-mail-tls \
+      local_kube -n gtm-system create secret tls gtm-mail-tls \
         --cert=.gtm/mail-tls.crt --key=.gtm/mail-tls.key
       rm -f .gtm/mail-tls.key .gtm/mail-tls.crt
     fi
-    if ! kubectl -n gtm-system get secret gtm-mail-secret >/dev/null 2>&1; then
-      kubectl -n gtm-system create secret generic gtm-mail-secret \
+    if ! local_kube -n gtm-system get secret gtm-mail-secret >/dev/null 2>&1; then
+      local_kube -n gtm-system create secret generic gtm-mail-secret \
         --from-literal=mail-ingress-token="$(openssl rand -hex 32)"
     fi
-    token="$(kubectl -n gtm-system get secret gtm-mail-secret \
+    token="$(local_kube -n gtm-system get secret gtm-mail-secret \
       -o go-template='{{index .data "mail-ingress-token"}}' | base64 -d)"
-    kubectl -n gtm-system set env deployment/controlplane \
+    local_kube -n gtm-system set env deployment/controlplane \
       GTM_INBOUND_MAIL_DOMAIN=inbox.test.invalid GTM_MAIL_INGRESS_TOKEN="$token"
-    kubectl -n gtm-system rollout status deployment/controlplane --timeout=240s
-    kubectl apply -f infrastructure/kubernetes/mail-ingress-dev.yaml
-    kubectl -n gtm-system rollout status deployment/mail-ingress --timeout=240s
+    local_kube -n gtm-system rollout status deployment/controlplane --timeout=240s
+    local_kube apply -f infrastructure/kubernetes/mail-ingress-dev.yaml
+    local_kube -n gtm-system rollout status deployment/mail-ingress --timeout=240s
     if [ -f .gtm/smtp-port-forward.pid ] &&
        kill -0 "$(cat .gtm/smtp-port-forward.pid)" 2>/dev/null; then
       echo "Local SMTP port-forward already running"
     else
-      nohup kubectl -n gtm-system port-forward --address 127.0.0.1 \
+      nohup kubectl --context "$context" -n gtm-system port-forward --address 127.0.0.1 \
         service/mail-ingress 2525:2525 >.gtm/smtp-port-forward.log 2>&1 </dev/null &
       echo "$!" >.gtm/smtp-port-forward.pid
     fi
@@ -128,23 +149,24 @@ case "${1:-help}" in
       http://127.0.0.1:5080/api/auth/register | jq '{account: .account, accessToken: .accessToken}'
     ;;
   status)
-    kubectl get pods -A -o wide
-    kubectl get pvc -A
+    local_kube get pods -A -o wide
+    local_kube get pvc -A
     ;;
   logs)
-    kubectl -n gtm-system logs deploy/controlplane --tail=200
+    local_kube -n gtm-system logs deploy/controlplane --tail=200
     ;;
   test)
     exec dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj -c Release
     ;;
   integration)
+    export GTM_KUBE_CONTEXT="$context" GTM_LOCAL_API=http://127.0.0.1:5080
     exec bash tests/integration/kind-smoke.sh
     ;;
   expose-sync)
     account="${2:?Account UUID is required}"
     port="${3:-22000}"
     if ! [[ "$account" =~ ^[a-fA-F0-9-]{36}$ ]]; then echo "Invalid UUID" >&2; exit 1; fi
-    exec kubectl -n "gtm-${account//-/}" port-forward --address 127.0.0.1 svc/sync "$port:22000"
+    exec kubectl --context "$context" -n "gtm-${account//-/}" port-forward --address 127.0.0.1 svc/sync "$port:22000"
     ;;
   down)
     if [ -f .gtm/port-forward.pid ]; then
@@ -166,7 +188,7 @@ case "${1:-help}" in
     echo "The local kind cluster and its PVCs were deleted."
     ;;
   *)
-    echo "Commands: setup up mail-up mail-down create-user status logs test integration expose-sync down destroy"
+    echo "Commands: setup up preview mail-up mail-down create-user status logs test integration expose-sync down destroy"
     echo "Developer: api desktop browser web-publish"
     exit 1
     ;;

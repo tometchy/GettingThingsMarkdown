@@ -1,0 +1,65 @@
+# Trzy etapy ukończenia GTMD
+
+Decyzja właściciela 2026-12-04. Autorytatywne wymagania: [MVP-SPECIFICATION.md](MVP-SPECIFICATION.md).
+Nie zmieniamy wymagań, bezpieczeństwa, cen, provider-agnostic ani kryteriów
+samodzielnej obsługi. Celem jest jeden duży PR na etap; kontynuacja sesji
+nie oznacza nowego PR. Testy i dokumentacja są częścią każdego etapu.
+Nie oznaczaj checkboxa jako ukończony bez konkretnego dowodu.
+
+## Etap 1 — produkt do testów właściciela (aktywny)
+
+Lokalne środowisko rootless Podman/kind i desktop, dane testowe. Żadnych
+płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
+
+- [ ] Jedno udokumentowane uruchomienie lokalnego backendu i klienta, z
+  diagnostyką i bez zmian w innych klastrach; przetestować Linux x64/ARM64
+  tam, gdzie sprzęt jest dostępny.
+- [ ] Rejestracja i logowanie w UI, provisioning, status, parowanie i
+  synchronizacja E2EE; rzeczywisty test od utworzenia pliku do obu Git.
+- [ ] Przeglądanie/edycja Markdown, podstawowe automatyzacje, historia i
+  lokalne odtworzenie wersji bez nadpisywania źródeł.
+- [ ] Sejf i niezależny klucz recovery: eksport, weryfikacja i odzyskanie
+  w czystym profilu. Brak kluczy użytkownika na backendzie.
+- [ ] Konto i podstawowy przepływ subskrypcji testowej; brak live charges.
+- [ ] Powtarzalny end-to-end smoke plus instrukcja dla właściciela,
+  lista ograniczeń, wyniki CI i samodzielna diagnoza.
+
+Pierwszy commit: lokalny launcher preview, pin kontekstu Kubernetes,
+naprawiony format checksum bundlera, test kontekstu; CI jeszcze
+niezweryfikowane. Nie uznawać etapu za ukończony po tym commicie.
+
+## Etap 2 — pełny backend MVP
+
+- [ ] Git-only tenant config, routing, unikalność i koordynacja, bez
+  centralnych prototypowych baz i niepotrzebnych LFS/S3.
+- [ ] Twarde selective quota, bezpieczna retencja 7 dni i dual purge,
+  reauth/cancel/hold, logiczne rozliczanie historii.
+- [ ] SMTP Git-only z dual ACK, attachment, cleanup i antyspam; Stripe
+  reconciliation, trial, billing i administracja.
+- [ ] Dwie niezależne domeny, wszystkie współdzielone usługi active-active,
+  automatyczny failover A↔B, replacement enrollment, fencing, routing,
+  cutover i bezpieczna emerytura repliki, pełny storage/autoscale,
+  realne pomiary recovery/retencji/transferu i limity checkpointu.
+- [ ] IAM, obserwowalność, niezależne sekrety i watermark, bezpieczeństwo,
+  testy awarii i koszt, kompletny runbook. Produkcyjne dowody zależne od
+  autoryzacji zasobów; nie zastępować ich symulacją.
+
+## Etap 3 — komplet klienta i odbiór MVP
+
+- [ ] Avalonia: Windows, Linux x64/ARM64 Flatpak, Android, iOS i WWW,
+  native bridges, keystore, bezpieczny recovery, pełny UX i parytet
+  z jawnymi ograniczeniami platform, PL/EN.
+- [ ] Historia, purge, rozliczenia, konta, mail, synchronizacja, automatyzacje,
+  billing i zarządzanie planem na platformach; testy utraty urządzenia.
+- [ ] Pakiety instalacyjne i podpisy, pełne E2E i bezpieczeństwo,
+  rzeczywiste testy platform, awarii chmur i wydajności, instrukcje
+  użytkownika/operatora, odbiór bez AI oraz koszt.
+- [ ] Wszystkie wymagania specyfikacji i release acceptance sprawdzone
+  indywidualnie, nie tylko powyższa skrócona lista.
+
+## Warunki pracy
+
+Przed każdym ref update sprawdź main i head, CAS. Utrzymuj jeden aktywny
+PR, aktualizuj handoff i checklistę, naprawiaj CI na tej samej gałęzi.
+Nie scalaj etapu 1 tylko dlatego, że launcher lub pojedynczy test działa.
+Etap 1 pozwala zacząć testy wcześniej, ale nie jest ukończonym MVP.

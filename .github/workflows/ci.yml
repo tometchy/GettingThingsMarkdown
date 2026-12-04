@@ -112,7 +112,8 @@ jobs:
         run: python3 -m unittest discover -s tests/pricing -p 'test_*.py' -v
       - name: Validate local scripts
         run: |
-          bash -n dev.sh tests/integration/*.sh scripts/recovery/*.sh packaging/linux/bundle-syncthing.sh
+          for f in dev.sh tests/integration/*.sh scripts/recovery/*.sh packaging/linux/bundle-syncthing.sh; do bash -n "$f"; done
+          bash tests/integration/dev-local-context.sh
           for f in server/sync/*.sh server/history/*.sh; do sh -n "$f"; done
       - name: Verify immutable backup rejects weak retention
         run: bash tests/security/worm-fail-closed.sh

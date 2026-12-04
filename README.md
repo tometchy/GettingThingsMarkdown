@@ -19,6 +19,12 @@ A 100% open-source, privacy-first SaaS for Syncthing E2EE, encrypted Git history
 
 **The affordable-storage extension is experimental and has not been deployed to a paid cloud.** Only claim a test passed after the associated GitHub Actions job actually succeeds. The codebase is currently *in development*, and not every operation described here has passed end-to-end integration.
 
+## Delivery plan
+
+[Three integration milestones / trzy etapy ukończenia MVP](docs/MVP-DELIVERY.md).
+The first milestone is an owner-testable local engineering preview, not production
+acceptance. Use disposable synthetic files and test accounts only.
+
 ## Local first run — Linux Mint
 
 Prerequisites: .NET 10 SDK, Podman rootless, cgroups v2, kind, kubectl, curl, jq, openssl and the Linux libraries required by Avalonia. Docker Desktop is not required.
@@ -30,6 +36,11 @@ chmod +x dev.sh
 ./dev.sh setup
 ./dev.sh up
 ```
+
+Alternatively, `./dev.sh preview` runs the existing local deployment, bundles
+the verified native engine and launches the desktop client after a bounded API
+readiness check. It requires the same prerequisites and is not yet a verified
+end-to-end installation; follow the remaining pairing instructions below.
 
 This starts a development Kubernetes Control Plane at `http://127.0.0.1:5080` through a loopback-only port-forward. All three images are built on the local Podman. The first run downloads container images and may consume substantial disk space. No production cloud resources are created.
 

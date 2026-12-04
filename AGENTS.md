@@ -65,6 +65,18 @@ in the same PR; use focused commits within that PR for reviewability.
   If CI is still running or failing, keep working in the same PR and
   report the real state. Do not leave conflict resolution to the owner.
 
+### Three delivery milestones (owner decision, 2026-12-04)
+
+Finish the existing MVP in three substantial integration PRs, targeting one
+PR per milestone. Multiple commits and chat sessions may continue the SAME
+active PR. Do not merge a narrow primitive and open the next PR just because
+a session ends or one test turns green. Follow [MVP-DELIVERY.md](docs/MVP-DELIVERY.md).
+Prioritize an owner-testable end-to-end product over further isolated
+infrastructure refinements. A milestone ends on demonstrated functional
+acceptance, not a count of mechanisms. Do not waive security requirements
+or fabricate evidence to meet the PR count. Explain necessary exceptions to
+the owner rather than silently fragmenting the plan.
+
 ## Session handoff (owner workflow reminder, 2026-12-01)
 
 The copy-ready continuation instructions and latest session checkpoint live in

@@ -8,4 +8,6 @@ Zaakceptowane decyzje właściciela obowiązują niezależnie od historii rozmó
 
 | [0002](0002-maintainability-without-ai.md) | Prostota i samodzielna obsługa bez AI | Zaakceptowana 2026-11-30 |
 
+| [0003](0003-three-delivery-milestones.md) | Trzy etapy integracyjne, priorytet testowalnego produktu | Zaakceptowana 2026-12-04 |
+
 Nowe ADR powinny zawierać kontekst, decyzję, status, datę i konsekwencje. Istotne zmiany wymagają zgody właściciela; poprzednią decyzję zachowaj z odnośnikiem do zastępującej. Nie zapisuj sekretów ani danych klientów. Stan wdrożenia i wyniki testów dokumentuj w [mvp-acceptance.md](../mvp-acceptance.md).
