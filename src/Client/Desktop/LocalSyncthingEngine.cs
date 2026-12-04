@@ -147,20 +147,46 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             !remoteAddress.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("A reachable tcp:// address is required. On local kind use ./dev.sh expose-sync.");
 
-        var device = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/device", ct)
-            ?? throw new InvalidOperationException("Missing Syncthing default device config.");
+        var deviceEndpoint = "rest/config/devices/" + Uri.EscapeDataString(remoteId);
+        using var currentDevice = await api.GetAsync(deviceEndpoint, ct);
+        JsonObject device;
+        if (currentDevice.IsSuccessStatusCode)
+            device = JsonNode.Parse(await currentDevice.Content.ReadAsStringAsync(ct))?.AsObject()
+                ?? throw new InvalidOperationException("Missing existing device configuration.");
+        else if (currentDevice.StatusCode == HttpStatusCode.NotFound)
+            device = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/device", ct)
+                ?? throw new InvalidOperationException("Missing Syncthing default device config.");
+        else
+            throw new HttpRequestException("Cannot inspect existing device.", null, currentDevice.StatusCode);
         device["deviceID"] = remoteId;
         device["name"] = "GTMD encrypted server";
         device["untrusted"] = true;
         device["addresses"] = new JsonArray(remoteAddress);
-        using (var response = await api.PostAsJsonAsync("rest/config/devices", device, ct))
-        {
-            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.Conflict)
-                response.EnsureSuccessStatusCode();
-        }
+        using (var response = await api.PutAsJsonAsync(deviceEndpoint, device, ct))
+            response.EnsureSuccessStatusCode();
 
-        var folder = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/folder", ct)
-            ?? throw new InvalidOperationException("Missing Syncthing default folder config.");
+        // A retry must retain the existing folder configuration. Never
+        // change its path behind Syncthing's back: that can propagate deletions.
+        using var currentFolder = await api.GetAsync("rest/config/folders/" + Uri.EscapeDataString(folderId), ct);
+        JsonObject folder;
+        if (currentFolder.IsSuccessStatusCode)
+        {
+            folder = JsonNode.Parse(await currentFolder.Content.ReadAsStringAsync(ct))?.AsObject()
+                ?? throw new InvalidOperationException("Missing existing Syncthing folder config.");
+            var oldPath = folder["path"]?.GetValue<string>() ?? "";
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.IsNullOrWhiteSpace(oldPath) ||
+                !Path.TrimEndingDirectorySeparator(Path.GetFullPath(oldPath)).Equals(
+                    Path.TrimEndingDirectorySeparator(path), comparison))
+                throw new InvalidOperationException("Existing sync folder has a different path. Select the original folder.");
+            if (folder["type"]?.GetValue<string>() != "sendreceive")
+                throw new InvalidOperationException("Unexpected existing folder type.");
+        }
+        else if (currentFolder.StatusCode == HttpStatusCode.NotFound)
+            folder = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/folder", ct)
+                ?? throw new InvalidOperationException("Missing Syncthing default folder config.");
+        else
+            throw new HttpRequestException("Cannot inspect existing folder.", null, currentFolder.StatusCode);
         folder["id"] = folderId;
         folder["label"] = "GettingThingsMarkdown";
         folder["path"] = path;
@@ -189,7 +215,10 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         _workspaceRoot = workspace;
         var todo = Path.Combine(workspace, "ToDo");
         Directory.CreateDirectory(todo);
-        foreach (var path in Directory.EnumerateFiles(todo, "*.md", SearchOption.AllDirectories))
+        if ((File.GetAttributes(todo) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("ToDo must not be a symbolic link.");
+        foreach (var path in Directory.EnumerateFiles(todo, "*.md", new EnumerationOptions {
+            RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
             await ProcessAutomationAsync(path, ct);
         _watcher = new FileSystemWatcher(todo, "*.md")
         {

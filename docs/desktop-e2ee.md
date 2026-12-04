@@ -14,20 +14,23 @@ The local client:
    `~/.local/share/GettingThingsMarkdown/accounts/<account UUID without hyphens>/keys/`
    on Linux, created with Unix permissions `0600`. The backend never receives it.
    The native home is also account-scoped. Restart the application to switch accounts.
-   Generate a key only for a genuinely new folder; export to paper or an independent
-   password manager and paste from that backup to confirm before pairing. For existing
-   data import the original key; never generate a replacement. Old unscoped preview
-   keys are not silently migrated. Keep the old profile and use its original recovery
-   secret to recover test data. Session-local confirmation is not proof of offline
-   storage, and a complete Git-backed encrypted vault/PDF is still required.
+   For a genuinely new tenant generate an independent recovery code, export to
+   paper or an independently recoverable online password manager, and paste
+   it back. A real authenticated unwrap and acknowledgment from both Git
+   replicas are required before pairing. Existing vaults must use the original
+   recovery code. Old unscoped preview keys are not silently migrated. Preserve
+   old profiles and test data separately. Confirmation does not prove offline
+   storage. The development vault does not yet include mail keys or key rotation.
 6. Sends changes to a server `Receive Encrypted` folder.
 
 **Limitations and release blockers**:
 - The local secret is only filesystem-permission protected. It is not yet
-  integrated with the OS keyring, an audited KDF, or a securely implemented
-  multi-device recovery process. The UI offers explicit generation, recovery-code
-  export and re-entry confirmation, or import into a clean profile. This is not
-  the full encrypted vault and does not verify that a key belongs to remote data.
+  integrated with the OS keyring. Development vault v1 uses independent random
+  256-bit recovery, vault and folder keys, HKDF-SHA256 and AES-256-GCM bound
+  to the account UUID. The server receives only a fixed-size encrypted envelope
+  in gtm-vault/vault.enc. It is create-once; exact retry may finish replication.
+  PDF export, mail key generations, device cryptographic authorization, production
+  fencing/anti-rollback and OS keyring remain open. No real data in preview.
 - `./dev.sh preview` explicitly enables local kind forwarding. The client
   starts kubectl against the fixed `kind-gtm` context and authenticated
   account namespace, selects a loopback-only dynamic port, and stops it

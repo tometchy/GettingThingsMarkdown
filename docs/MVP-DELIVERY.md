@@ -40,8 +40,13 @@ Tryb dev.sh preview sam uruchamia i zatrzymuje lokalny port-forward per
 konto w kind-gtm, bez ręcznego expose-sync; OwnerPreviewSmoke używa tej samej
 ścieżki. W następnym commicie istniejący prywatny writer Git obsługuje create-once
 gtm-vault/vault.enc (tylko Development, oba Git, retry identycznych bajtów,
-blokada legacy historii i konfliktu). Kryptografia klienta i onboarding
-jeszcze do zintegrowania. Testy CI i ręczny odbiór oczekują. Nie zamykać etapu.
+blokada legacy historii i konfliktu). Kryptografia klienta i onboarding: niezależny kod, HKDF/AES-GCM, potwierdzenie
+przez rzeczywisty unwrap i dual Git. Kompilacja .NET i testy na head 4ce3c0f1
+(run 47363544391) PASS; images/E2E w toku podczas odczytu. Kolejny commit
+zamyka ścieżkę UI preview: gotowy tenant i sejf, jeden folder, ponowne
+parowanie zachowuje konfigurację, lokalne płatności wyłączone, test triala
+i automatycznej archiwizacji, instrukcja [OWNER-PREVIEW.md](OWNER-PREVIEW.md).
+Najnowsze CI i ręczny odbiór nadal wymagane. Nie zamykać etapu.
 
 ## Etap 2 — pełny backend MVP
 

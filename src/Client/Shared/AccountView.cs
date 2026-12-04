@@ -47,6 +47,11 @@ public sealed class AccountView : UserControl
         Text = "tcp://127.0.0.1:22000" };
     private readonly Button _browse = new();
     private readonly Button _pair = new();
+    private readonly Button _refreshSync = new();
+    private string? _pairedPath;
+    private bool _vaultConfirmed;
+    private bool LocalPreview => _sync is not null &&
+        Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") == "1";
     private readonly Button _generateRecovery = new();
     private readonly CheckBox _newKeyAcknowledged = new();
     private readonly Button _recovery = new();
@@ -112,6 +117,7 @@ public sealed class AccountView : UserControl
             _current = account;
             _password.Text = "";
             Render();
+            if (_sync is not null) _tabs.SelectedItem = _syncTab;
         });
         _login.Click += async (_, _) => await ExecuteAsync(async () =>
         {
@@ -122,6 +128,7 @@ public sealed class AccountView : UserControl
             _password.Text = "";
             _plan.SelectedIndex = _current.Plan switch { "plus" => 1, "pro" => 2, _ => 0 };
             Render();
+            if (_sync is not null) _tabs.SelectedItem = _syncTab;
         });
         _checkout.Click += async (_, _) => await ExecuteAsync(async () =>
         {
@@ -200,20 +207,30 @@ public sealed class AccountView : UserControl
             var path = Path.GetFullPath(_folderPath.Text);
             if (!Directory.Exists(path) || path == Path.GetPathRoot(path))
                 throw new InvalidOperationException(T("Wybierz istniejący folder testowy.", "Choose an existing test folder."));
+            if (!_vaultConfirmed) throw new InvalidOperationException(T("Najpierw odblokuj sejf.", "Unlock the vault first."));
             await _sync.RequireConfirmedRecoveryAsync("notes");
             await _sync.StartAsync();
             var id = await _sync.DeviceIdAsync();
             var remote = await _api.PairDeviceAsync(id, Environment.MachineName);
             var address = !string.IsNullOrWhiteSpace(remote.Address)
                 ? remote.Address : _syncAddress.Text ?? "";
-            await _sync.ConfigureFolderAsync(_folderPath.Text ?? "", remote.FolderId,
+            await _sync.ConfigureFolderAsync(path, remote.FolderId,
                 remote.ServerDeviceId, address);
             _syncState.Text = T("Urządzenie połączone: ", "Device paired: ") + id +
                 "\n" + await _sync.StatusAsync(remote.FolderId);
+            _pairedPath = path;
+            _folderPath.Text = path;
             _workspace = new MarkdownWorkspace(path);
             _documents.ItemsSource = _workspace.List();
+            Render();
             ResetEditor();
             _tabs.SelectedItem = _notesTab;
+        });
+        _refreshSync.Click += async (_, _) => await ExecuteAsync(async () =>
+        {
+            if (_sync is null || _pairedPath is null) throw new InvalidOperationException("Pair the folder first.");
+            _syncState.Text = T("Lokalny stan Syncthing: ", "Local Syncthing state: ") + await _sync.StatusAsync("notes")
+                + T("\nStan idle nie potwierdza jeszcze zapisu w obu Git. Sprawdź Historię.", "\nIdle is not proof of both Git copies. Check History.");
         });
         _generateRecovery.Click += async (_, _) => await ExecuteAsync(async () =>
         {
@@ -229,6 +246,8 @@ public sealed class AccountView : UserControl
             if (_current is null || _sync is null) throw new InvalidOperationException("Sign in first.");
             await _sync.ImportRecoverySecretAsync(_api, "notes", _recoveryImport.Text ?? "");
             _recoveryImport.Text = "";
+            _vaultConfirmed = true;
+            Render();
             _syncState.Text = T("Sejf odblokowany lokalnie; zapis w obu Git potwierdzony. Zachowaj niezależną kopię kodu.",
                 "Vault unlocked locally; both Git copies confirmed. Keep the independent code backup.");
         });
@@ -310,7 +329,7 @@ public sealed class AccountView : UserControl
         _mailTimer.Tick += async (_, _) =>
         {
             if (_busy || _mailImporting || _sync is null || _current is not { CanWrite: true } ||
-                _current.Plan is not ("plus" or "pro") || !Directory.Exists(_folderPath.Text ?? ""))
+                _current.Plan is not ("plus" or "pro") || _pairedPath is null || !Directory.Exists(_pairedPath))
                 return;
             _mailImporting = true;
             try
@@ -378,7 +397,9 @@ public sealed class AccountView : UserControl
         {
             if (string.IsNullOrWhiteSpace(_folderPath.Text))
                 throw new InvalidOperationException(T("Najpierw wybierz folder w zakładce Synchronizacja.", "First choose a folder in the Sync tab."));
-            var workspace = new MarkdownWorkspace(_folderPath.Text);
+            if (_pairedPath is null)
+                throw new InvalidOperationException(T("Najpierw połącz folder w zakładce Synchronizacja.", "Pair the folder in the Sync tab first."));
+            var workspace = new MarkdownWorkspace(_pairedPath);
             if (_workspace?.Root != workspace.Root) ResetEditor();
             _workspace = workspace;
             _documents.ItemsSource = workspace.List();
@@ -420,7 +441,7 @@ public sealed class AccountView : UserControl
         {
             _syncTab.Content = Panel(_tenantRefresh, _tenantState, _storageState,
                 _folderPath, _browse, _syncAddress, _newKeyAcknowledged, _generateRecovery,
-                _recovery, _recoveryImport, _importRecovery, _pair, _syncState,
+                _recovery, _recoveryImport, _importRecovery, _pair, _refreshSync, _syncState,
                 _refreshDevices, _devices, _revokeDevice);
             _notesTab.Content = Panel(_listDocuments, _documents, _openDocument, _newNote,
                 _newDocument, _editor, _saveDocument, _previewDocument, _previewContent);
@@ -499,11 +520,16 @@ public sealed class AccountView : UserControl
         _revokeDevice.IsEnabled = _current is not null;
         _browse.Content = T("Wybierz folder", "Choose folder");
         _pair.Content = T("Połącz folder z szyfrowanym serwerem", "Pair encrypted folder");
-        _syncAddress.IsVisible = Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") != "1";
+        _syncAddress.IsVisible = !LocalPreview;
+        _refreshSync.Content = T("Odśwież stan synchronizacji", "Refresh synchronization state");
+        _refreshSync.IsEnabled = _pairedPath is not null;
+        _folderPath.IsEnabled = _pairedPath is null;
+        _browse.IsEnabled = _pairedPath is null;
+        _notesTab.IsEnabled = _pairedPath is not null;
         _newKeyAcknowledged.Content = T("To nowy folder bez wcześniejszych danych. Rozumiem, że utrata wszystkich kopii kodu może oznaczać utratę danych. Kod przechowam poza GTMD i urządzeniem; nikomu go nie udostępnię.",
             "New folder without existing data. I understand losing all copies of the code may mean losing my data. I will keep it outside GTMD and this device and never share it.");
         _generateRecovery.Content = T("Wygeneruj niezależny kod odzyskiwania", "Generate independent recovery code");
-        _generateRecovery.IsEnabled = _current is not null;
+        _generateRecovery.IsEnabled = _current is { CanWrite: true } && !_vaultConfirmed;
         _newKeyAcknowledged.IsEnabled = _current is not null;
         _recovery.IsEnabled = _current is not null;
         _importRecovery.IsEnabled = _current is not null;
@@ -527,23 +553,26 @@ public sealed class AccountView : UserControl
         _restoreMailKey.Content = T("Importuj prywatny klucz z innego urządzenia",
             "Import mail private key from a trusted device");
         bool mailEligible = _sync is not null &&
-            _current is { CanWrite: true } && _current.Plan is ("plus" or "pro");
+            _current is { CanWrite: true } && _current.Plan is ("plus" or "pro") && _pairedPath is not null;
         foreach (var button in new[] { _createMail, _refreshMail, _importMail,
             _restoreMailArchive, _rotateMail, _exportMailKey, _restoreMailKey })
             button.IsEnabled = mailEligible;
         _loadHistory.IsEnabled = _current is not null;
-        _restoreHistory.IsEnabled = _current is not null;
+        _restoreHistory.IsEnabled = _current is not null && _vaultConfirmed;
         _listDocuments.Content = T("Wyświetl pliki Markdown", "List Markdown files");
         _openDocument.Content = T("Otwórz zaznaczony plik", "Open selected file");
         _saveDocument.Content = T("Zapisz plik", "Save Markdown file");
         _previewDocument.Content = T("Podgląd Markdown", "Markdown preview");
         _tenantRefresh.IsEnabled = _current is not null;
-        _pair.IsEnabled = _current?.EmailVerified == true;
+        _pair.IsEnabled = _current is { EmailVerified: true, CanWrite: true } && _vaultConfirmed;
         _refresh.IsEnabled = _current is not null;
         _openLink.Content = T("Otwórz bezpieczną stronę Stripe", "Open secure Stripe page");
         _openLink.IsVisible = _pendingUrl is not null;
-        _checkout.IsEnabled = _current?.EmailVerified == true;
-        _portal.IsEnabled = _current is not null;
+        _checkout.IsEnabled = !LocalPreview && _current?.EmailVerified == true;
+        _portal.IsEnabled = !LocalPreview && _current is not null;
+        if (LocalPreview)
+            _description.Text = T("Lokalna wersja testowa. Trial deweloperski; płatności wyłączone. Tylko dane testowe.",
+                "Local engineering preview. Development trial; payments disabled. Synthetic data only.");
         _account.Text = _current is null
             ? T("Zaloguj się lub utwórz konto.", "Sign in or create an account.")
             : $"{_current.Email}\n{T("Plan", "Plan")}: {_current.Plan}\n" +

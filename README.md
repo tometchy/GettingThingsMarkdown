@@ -65,10 +65,12 @@ bash packaging/linux/bundle-syncthing.sh
 ```
 
 Register or log in using the same account as the backend. For a genuinely new
-test folder explicitly generate its recovery key, export to an independent
-backup and paste it back to confirm. For existing encrypted data import the
-original key instead. Account-specific local profiles replace the old shared
-preview profile; keep any old recovery key and do not silently migrate it. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then (only if you used the manual `desktop` command rather than `preview`)
+test folder explicitly generate its independent recovery code, export to an
+independent backup and paste it back to unlock the encrypted vault and confirm
+both Git copies. For an existing vault import its original recovery code.
+Legacy preview data without a vault is not migrated; preserve its original
+profile and keys and recover it separately. The vault is Development-only.
+See [Owner preview acceptance guide](docs/OWNER-PREVIEW.md) for the full local test. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then (only if you used the manual `desktop` command rather than `preview`)
 expose that tenant's Syncthing port via a **separate terminal**:
 
 ```bash

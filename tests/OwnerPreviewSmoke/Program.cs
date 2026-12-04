@@ -21,6 +21,11 @@ try
     var created = await api.RegisterAsync(email, password, "basic");
     var account = await api.LoginAsync(email, password);
     Check(created.Id == account.Id && account.EmailVerified && account.CanWrite, "registration_login");
+    var entitlement = await api.CurrentAsync();
+    Check(entitlement.Id == account.Id && entitlement.Plan == "basic" &&
+        entitlement.Entitlement == "trial" && entitlement.CanWrite &&
+        entitlement.TrialUntilUtc > DateTimeOffset.UtcNow.AddYears(90), "development_trial");
+    Console.WriteLine("PASS: actual account and development trial; no payment credentials used");
     var ns = "gtm-" + account.Id.ToString("N");
     await UntilAsync(async () => (await api.TenantAsync()).Status == "Ready", "tenant_ready", ct);
     Console.WriteLine("PASS: actual account registration, login and provisioned tenant");
@@ -74,6 +79,12 @@ try
         }
     }
     Console.WriteLine("PASS: actual desktop native sync, Markdown create/edit and two matching encrypted Git revisions");
+    const string completed = "---\nstatus: done\n---\n# Completed synthetic task\n";
+    await workspace.SaveAsync("ToDo/completed.md", completed, ct);
+    await UntilAsync(() => Task.FromResult(File.Exists(Path.Combine(workspace.Root, "Archive", "completed.md")) &&
+        !File.Exists(Path.Combine(workspace.Root, "ToDo", "completed.md"))), "archive_automation", ct);
+    Check(await workspace.ReadAsync("Archive/completed.md", ct) == completed, "archive_exact");
+    Console.WriteLine("PASS: native desktop workspace automation archives completed task");
     }
 
     using var freshApi = new AccountApi();
