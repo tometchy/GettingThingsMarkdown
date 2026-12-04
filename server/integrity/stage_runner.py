@@ -184,21 +184,17 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
                     and not lock.st_mode&0o077, "insecure_stage_lock")
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             validate_contents(path,operation)
-        if verify_only:
-            check()
-            result=prepare_recorded_sync(api,identity,operation,root,sync_config,
-                sync_age_key,timeout,witness_public,sync_engine_version,
-                live_root=live_root,live_pvc_uid=binding["live"]["pvcUid"],verify_only=True)
-            check()
-            return result
-        pair = get_ticket(api,identity,operation)
+        # Explicit verification never requests a ticket, even if staging
+        # is incomplete. Share the existing recorded-checkpoint path.
+        pair = None if verify_only else get_ticket(api,identity,operation)
         if pair is None:
             if sync_config is not None:
                 check()
                 result = prepare_recorded_sync(api, identity, operation, root, sync_config,
                                                sync_age_key, timeout, witness_public, sync_engine_version,
                                                live_root=live_root,
-                                               live_pvc_uid=binding["live"]["pvcUid"] if live_root else None)
+                                               live_pvc_uid=binding["live"]["pvcUid"] if live_root else None,
+                                               verify_only=verify_only)
                 check()
                 return result
             return {"state":"already_recorded","activationAllowed":False}
@@ -244,9 +240,10 @@ def run(api, identity, operation, root, witness_public, target_key, timeout=8640
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for k in ("endpoint","ca","cert","tls-key","tenant","target-role","target-cloud",
-              "target-pvc-uid","operation","witness-public","target-key",
+              "target-pvc-uid","operation","witness-public",
               "binding-inventory","storage-inventory","repair-class","kube-endpoint","kube-ca","kube-token"):
         p.add_argument("--"+k,required=True)
+    p.add_argument("--target-key",help="Required for staging receipt signing, not verification")
     p.add_argument("--live-binding-inventory", help="Required second trusted binding for a paired Sync repair")
     p.add_argument("--sync-inventory", help="Optional one-shot offline Sync state after recorded Git receipt")
     p.add_argument("--sync-age-key", help="One-shot infrastructure checkpoint decryption key")
@@ -262,12 +259,14 @@ def main():
         from local_lvm_fence import Lvm
         from kube_client import Kube, ApiError
         require(os.geteuid() == 0, "trusted_host_root_required")
-        for path in (a.binding_inventory, a.storage_inventory, a.witness_public, a.target_key,
-                     a.ca, a.cert, a.tls_key, a.kube_ca, a.kube_token):
+        require(a.verify_prepared_sync or a.target_key is not None,"target_signing_key_required")
+        signing_files=() if a.verify_prepared_sync else (a.target_key,)
+        for path in (a.binding_inventory, a.storage_inventory, a.witness_public,
+                     a.ca, a.cert, a.tls_key, a.kube_ca, a.kube_token,*signing_files):
             st = Path(path).lstat()
             require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
                     "host_trust_file_not_root_owned")
-        for path in (a.target_key, a.tls_key, a.kube_token):
+        for path in (a.tls_key, a.kube_token,*signing_files):
             require(not Path(path).stat().st_mode & 0o077, "insecure_host_credential")
         host = configuration(decode(read(a.binding_inventory)))
         live_host=None
@@ -298,7 +297,7 @@ def main():
                         "insecure_sync_restore_file")
             sync_config = decode(read(a.sync_inventory))
         result=run(witness,identity,a.operation,Path(host["mount"]),
-                   a.witness_public,a.target_key,a.timeout,guard=guard,
+                   a.witness_public,None if a.verify_prepared_sync else a.target_key,a.timeout,guard=guard,
                    sync_config=sync_config,sync_age_key=a.sync_age_key,sync_engine_version=a.sync_engine_version,
                    live_root=Path(live_host["mount"]) if live_host else None,
                    verify_only=a.verify_prepared_sync)
