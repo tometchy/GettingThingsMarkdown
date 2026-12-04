@@ -161,3 +161,5 @@ Split native restore reuses the same temporary staging and existing Git source; 
 Paired repair allocation reserves only the existing required role volumes on one eligible replacement node. Partial reservations can temporarily consume capacity; account for this overlap and wait for sufficient paired capacity rather than deleting or retargeting. No new permanent replica/service or plan price change.
 
 Paired physical staging reuses the already reserved volumes; no third copy, new service or price change. Keep the two mount FDs and locks only for the one-shot operation; measure full scan, transient capacity and restore duration before admission.
+
+The integrated native paired-LVM test uses disposable CI loop volumes only, the pinned existing image and a short-lived source fixture. No permanent resources or customer price change; production sizing still requires measured full-scale recovery duration and capacity.

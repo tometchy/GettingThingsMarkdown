@@ -27,7 +27,8 @@ from unittest.mock import patch
 from contextlib import ExitStack
 import xml.etree.ElementTree as ET
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
+sys.path[:0]=[str(Path(__file__).resolve().parents[2]/"server/integrity"),
+              str(Path(__file__).resolve().parents[2]/"server/storage-controller")]
 from git_integrity import refs, stage_rebuild
 
 FOLDER="checkpoint-test"
@@ -398,8 +399,11 @@ def seal_fixture_checkpoint(root,server,repo):
     public=public_keys["witness"]
     tenant="gtm-"+"a"*32
     config_path=root/"witness-config.json"
+    paired=getattr(server,"paired_stack",None)
+    if paired is not None:
+        from paired_native_lvm import URL
     config_path.write_text(json.dumps({"tenants":{tenant:{
-        role:{"cloud":role+"-cloud","sourceUrl":"https://"+role+".example.invalid/repo.git",
+        role:{"cloud":role+"-cloud","sourceUrl":URL if paired is not None and role=="history" else "https://"+role+".example.invalid/repo.git",
               "publicKey":str(public_keys[role])} for role in ("sync","history")}}}))
     now=[int(time.time())]
     witness=Witness(root/"witness-state",config(config_path,signing["witness"]),
@@ -576,7 +580,11 @@ def seal_fixture_checkpoint(root,server,repo):
     require(first==second and describe_archive(second,engine)==candidate["checkpoint"],
             "dual_checkpoint_payload_mismatch")
     print("PASS: uncommitted ciphertext and native checkpoint jointly anchored through dual Git",flush=True)
-    return rebuilt,second
+    prepared=None
+    if paired is not None:
+        from paired_native_lvm import stage
+        prepared=stage(root,server,api,witness,public,signing,tenant,rebuilt,engine,keys[1],paired)
+    return rebuilt,second,prepared
 
 
 def restore(root,server):
@@ -595,8 +603,9 @@ def restore(root,server):
     run(*args,"commit","--allow-empty","-qm","ciphertext at frozen checkpoint",cwd=server.files)
     for branch in ("gtm-tenant","gtm-vault","gtm-mail"):
         run(*args,"branch",branch)
+    prepared=None
     if encrypted:
-        rebuilt,payload=seal_fixture_checkpoint(root,server,repo)
+        rebuilt,payload,prepared=seal_fixture_checkpoint(root,server,repo)
     else:
         manifest=refs(repo)
         stage_rebuild(str(repo),rebuilt,manifest,60)
@@ -615,7 +624,7 @@ def restore(root,server):
         # Exact same safe restoration primitive used by the repair runner.
         main=refs(rebuilt)["refs/heads/main"]
         split=server.home.parent!=server.files.parent
-        if split:
+        if split and prepared is None:
             require(server.home.parent.stat().st_dev!=server.files.parent.stat().st_dev,
                     "fixture_requires_distinct_filesystems")
             # Exercise each independent capacity refusal before either
@@ -643,8 +652,18 @@ def restore(root,server):
                         "split_capacity_refusal_created_state")
             print("PASS: insufficient native-home or live filesystem capacity blocks before writes",
                   flush=True)
-        restore_checkpoint_tree(rebuilt,server.home,server.files,
-                                main,parsed,time.monotonic()+60)
+        if prepared is None:
+            restore_checkpoint_tree(rebuilt,server.home,server.files,
+                                    main,parsed,time.monotonic()+60)
+        else:
+            # Native config is deliberately the actual production path.
+            # Bind only AFTER both staged trees were verified and the runner
+            # released its locks; no production activation is authorized.
+            from paired_native_lvm import cmd,cleanup
+            server.home,server.files=prepared
+            Path("/data/files").mkdir()
+            cmd("mount","--bind",str(server.files),"/data/files")
+            server.paired_stack.callback(cleanup,"umount","/data/files")
         print("PASS: shared native checkpoint restore from isolated replica B",flush=True)
         if split:
             require(server.home.stat().st_dev!=server.files.stat().st_dev,
@@ -700,7 +719,7 @@ def restore(root,server):
             else:
                 raise RuntimeError("modified_checkpoint_accepted")
         db=server.home/"index-v2"/"main.db"
-        saved=root/"saved-main.db"
+        saved=server.home.parent/"saved-main.db"
         db.rename(saved)
         try:
             rejects("checkpoint_home_mismatch",
@@ -787,8 +806,9 @@ def experiment(root,devices):
     original=digest(original_rows)
     original_live=tree_digest(server.files,time.monotonic()+60,live=True)
     original_marker=tree_digest(server.files/".stfolder",time.monotonic()+60)
+    original_files_path=server.files.with_name("old-server-files")
     def verify_original_live():
-        old=server.files.with_name("old-server-files")
+        old=original_files_path
         require(tree_digest(old,time.monotonic()+60,live=True)==original_live
                 and tree_digest(old/".stfolder",time.monotonic()+60)==original_marker,
                 "original_live_state_changed")
@@ -844,6 +864,13 @@ def main():
     isolated()
     with ExitStack() as stack:
         root=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gtmd-checkpoint-")))
+        paired=os.environ.get("GTMD_TEST_PAIRED_LVM")=="1"
+        if paired:
+            require(os.environ.get("GTMD_TEST_ENCRYPTED_CHECKPOINT")=="1"
+                    and os.environ.get("GTMD_TEST_CRASH_CHECKPOINT")=="1",
+                    "paired_lvm_requires_crash_checkpoint")
+            from paired_native_lvm import isolated_data
+            isolated_data(stack)
         split_mount=os.environ.get("GTMD_TEST_SPLIT_LIVE_MOUNT")
         live_root=None
         if split_mount:
@@ -858,7 +885,13 @@ def main():
         devices=[]
         try:
             for name,port in (("server",22000),("active",22001),("stale",22002)):
-                devices.append(Device(root,name,port,live_root if name=="server" else None))
+                device=Device(root,name,port,live_root if name=="server" else None)
+                devices.append(device)
+                if paired and name=="server":
+                    device.files.rmdir()
+                    device.files=Path("/data/files")
+                    device.files.mkdir()
+                    device.paired_stack=stack
             experiment(root,devices)
         except Exception:
             # Synthetic fixtures only; logs aid diagnosis, but do not log

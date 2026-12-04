@@ -83,15 +83,26 @@ jobs:
           bash tests/integration/controlplane-backup.sh
   storage-lvm:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install LVM test prerequisites on ephemeral runner
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs
+          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age iproute2
       - name: Verify per-PVC isolation on real loop-backed Linux device mapper
         run: sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/local-lvm-fence-real.py
+      - name: Recover actual native Syncthing after SIGKILL via signed staging on two LVs
+        run: |
+          docker build -f server/sync/Dockerfile -t gtm/sync:lvm-ci .
+          bin=$(mktemp -d)
+          container=$(docker create gtm/sync:lvm-ci)
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$bin"' EXIT
+          docker cp "$container:/usr/local/bin/syncthing" "$bin/syncthing"
+          chmod 755 "$bin/syncthing"
+          sudo --preserve-env=GITHUB_ACTIONS unshare --net --mount --propagation private \
+            env PATH="$bin:$PATH" GTMD_TEST_ENCRYPTED_CHECKPOINT=1 GTMD_TEST_CRASH_CHECKPOINT=1 GTMD_TEST_PAIRED_LVM=1 \
+            bash -c 'ip link set lo up; exec python3 tests/integration/sync-checkpoint-reconnect.py'
   images:
     runs-on: ubuntu-latest
     timeout-minutes: 45

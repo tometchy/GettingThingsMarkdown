@@ -209,7 +209,7 @@ blokują operację; porównaj UID z witness, `kubectl get pv`, `lvs -o vg_uuid,l
 `findmnt`; nie omijaj kontroli. Po receipt i podaniu trzech argumentów Sync wynik
 schema 3 ready.json w primary <attempt>/sync-state wskazuje live UID; ciphertext jest
 w live <attempt>/files. Przy niekompletnej próbie nie kasuj, nie nadpisuj, nie startuj.
-Brak autoryzacji activation; nowy test LVM/placement oczekuje CI.
+Brak autoryzacji activation; PR #60 CI 47309896292 7/7 potwierdził testy LVM/placement. Nowy test integracyjny storage-lvm wykorzystuje tę samą procedurę z rzeczywistym Syncthing i mTLS Git na dwóch jednorazowych LV; wyłącznie GitHub Actions runner w prywatnym mount/network namespace. Nie uruchamiaj go na hostach tenantów. Sprawdź log PASS actual signed repair ticket oraz checkpoint_reconnect_verified; failure oznacza brak pełnego dowodu. Test nie zastępuje produkcyjnego fencing ani enrollment.
 
 ## 9. Utworzenie checkpointu zatrzymanego Sync (development)
 
