@@ -78,23 +78,31 @@ def permit(w, tenant, role, envelope):
         return result
 
 
-def freeze(w, tenant, incident, target_role=None, target_pvc=None):
+def freeze(w, tenant, incident, target_role=None, target_pvc=None, target_live_pvc=None):
     require(identifier(incident), "invalid_incident")
     require((target_role is None and target_pvc is None) or
             (target_role in ROLES and identifier(target_pvc)), "invalid_repair_plan")
+    require(target_live_pvc is None or (target_role == "sync"
+            and identifier(target_live_pvc) and target_live_pvc != target_pvc),
+            "invalid_live_repair_target")
     with w.transaction(tenant) as s:
         require(s.get("providerHandoff") is None,"provider_handoff_pending_activation")
         f = state(s)
         plan = None if target_role is None else {"targetRole": target_role, "targetPvcUid": target_pvc,
                    "generation": s["generation"], "anchorDigest": s["anchorDigest"]}
         if plan is not None:
-            require(s["generation"] > 0 and target_pvc not in {uid for v in f["writers"].values() for uid in v["pvcUids"]},
+            enrolled = {uid for v in f["writers"].values() for uid in v["pvcUids"]}
+            require(s["generation"] > 0 and target_pvc not in enrolled
+                    and (target_live_pvc is None or target_live_pvc not in enrolled),
                     "repair_requires_new_volume_and_anchor")
+            if target_live_pvc is not None:
+                require(len(f["writers"]["sync"]["pvcUids"]) == 2, "invalid_live_repair_target")
+                plan["targetLivePvcUid"] = target_live_pvc
         if f["phase"] != "open":
             require(f["freeze"]["incident"] == incident, "different_freeze_active")
             existing = f["freeze"].get("plan")
             # Freeze immediately, even if no spare capacity is available.
-            # Attach exactly one target later in the same witness CAS; never
+            # Attach the exact target set later in the same witness CAS; never
             # change the signed challenge, epoch, deadline or stop proofs.
             if plan is not None:
                 require(existing == plan or (existing is None and s["repair"] is None
