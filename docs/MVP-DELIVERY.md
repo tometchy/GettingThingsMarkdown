@@ -38,7 +38,10 @@ pliku i odmowa nadpisania pliku zmienionego od otwarcia, bez rekurencji
 przez symlinki, zamykanie natywnego procesu przy zamknięciu okna.
 Tryb dev.sh preview sam uruchamia i zatrzymuje lokalny port-forward per
 konto w kind-gtm, bez ręcznego expose-sync; OwnerPreviewSmoke używa tej samej
-ścieżki. Testy CI i ręczny odbiór oczekują. Nie zamykać etapu.
+ścieżki. W następnym commicie istniejący prywatny writer Git obsługuje create-once
+gtm-vault/vault.enc (tylko Development, oba Git, retry identycznych bajtów,
+blokada legacy historii i konfliktu). Kryptografia klienta i onboarding
+jeszcze do zintegrowania. Testy CI i ręczny odbiór oczekują. Nie zamykać etapu.
 
 ## Etap 2 — pełny backend MVP
 

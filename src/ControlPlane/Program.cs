@@ -472,6 +472,61 @@ authenticated.MapGet("/history/blob/{sha}", (ClaimsPrincipal user, string sha,
     GetHistoryAsync(user, sha, "blob", states, ct));
 
 
+// Stage 1 development-only, create-once encrypted vault. Authentication
+// and recovery code remain separate; the API never receives a recovery key.
+async Task<IResult> PreviewVaultAsync(HttpContext context, ClaimsPrincipal user,
+    ProvisioningDb states, AppDb accounts, CancellationToken ct)
+{
+    if (!builder.Environment.IsDevelopment() ||
+        !builder.Configuration.GetValue<bool>("GTM_LOCAL_PREVIEW_VAULT") || !KubeApi.Available)
+        return Results.NotFound();
+    var id = AdminSecurity.UserId(user);
+    if (id is null) return Results.Unauthorized();
+    var account = await accounts.Accounts.FindAsync([id.Value], ct);
+    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    if (account is null || tenant is null || tenant.Status is not ("Ready" or "Suspended"))
+        return Results.Problem("Vault tenant not ready.", statusCode: 409);
+    string? ciphertext = null;
+    if (HttpMethods.IsPost(context.Request.Method))
+    {
+        if (!PlanCatalog.View(account, clock.GetUtcNow()).CanWrite || tenant.Status != "Ready")
+            return Results.StatusCode(403);
+        if (context.Request.ContentLength is null or <= 0 or > 1024)
+            return Results.StatusCode(413);
+        try
+        {
+            using var json = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: ct);
+            if (json.RootElement.ValueKind != JsonValueKind.Object ||
+                json.RootElement.EnumerateObject().Count() != 1 ||
+                !json.RootElement.TryGetProperty("ciphertext", out var value) ||
+                value.ValueKind != JsonValueKind.String)
+                return Results.BadRequest();
+            ciphertext = value.GetString();
+            if (ciphertext is null || ciphertext.Length != 188) return Results.BadRequest();
+            var bytes = Convert.FromBase64String(ciphertext);
+            if (bytes.Length != 141 || !bytes.AsSpan(0, 5).SequenceEqual("GTMV\u0001"u8))
+                return Results.BadRequest();
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        { return Results.BadRequest(); }
+    }
+    try
+    {
+        var result = await TenantMailFiles.VaultAsync(id.Value, ciphertext, ct);
+        return result.Status switch
+        {
+            200 => Results.Content(result.Body, "application/json"),
+            404 => Results.NotFound(),
+            409 => Results.Conflict(new { error = "Vault already exists or historical data prevents initialization." }),
+            _ => Results.Problem("Vault replicas not available or inconsistent.", statusCode: 503)
+        };
+    }
+    catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or TaskCanceledException)
+    { return Results.Problem("Vault unavailable.", statusCode: 503); }
+}
+authenticated.MapGet("/vault", PreviewVaultAsync);
+authenticated.MapPost("/vault", PreviewVaultAsync).RequireRateLimiting("auth");
+
 //// HISTORY PROTECTION (fail-closed: intent/undo only; no privileged Git rewrite yet).
 // The frontend supplies the encrypted Git-relative path, never a plaintext name.
 // Access to historical ciphertext remains independent of paid entitlement.

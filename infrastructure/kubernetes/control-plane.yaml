@@ -84,6 +84,8 @@ spec:
               value: "true"
             - name: GTM_DEV_LONG_TRIAL
               value: "true"
+            - name: GTM_LOCAL_PREVIEW_VAULT
+              value: "true"
             - name: GTM_DEV_VOLUME_GI
               value: "2"
             - name: GTM_SYNC_IMAGE
