@@ -6,12 +6,15 @@ Only isolated frozen staging is supported. No account login, billing or
 production credential export, and no new permanent data store.
 """
 from pathlib import Path
+import base64
 import re
+import struct
 
-from git_integrity import OID, refs
+from git_integrity import OID, refs, scan, git as transfer_git
 from recovery_crypto import canonical, decode, digest, sign, verify
 from recovery_witness import require
-from anchored_git import command, git, MAIN, TENANT, current, anchored_manifest, encrypt, stage_blob
+from anchored_git import (command, git, MAIN, TENANT, current, anchored_manifest,
+                          encrypt, stage_blob, publish_existing_refs)
 
 BLOB = "tenant.json.age"
 MAX_CIPHER = 512 * 1024
@@ -28,6 +31,77 @@ def validate_technical(value):
             and all(isinstance(v, str) and 24 <= len(v) <= 256
                     and all(33 <= ord(c) <= 126 for c in v) for v in p.values())
             and len(set(p.values())) == 3, "config_invalid_history_credentials")
+
+
+ACCOUNT_FIELDS = {
+    "email", "passwordHash", "plan", "createdUnix", "trialUntilUnix",
+    "emailVerifiedUnix", "verificationTokenHash", "verificationExpiresUnix",
+    "verificationSentUnix", "giftQuotaGiB", "giftQuotaExpiresUnix",
+    "historyHoldUntilUnix", "paidUntilUnix", "stripeCustomerId",
+    "stripeSubscriptionId", "stripeStatus"
+}
+
+
+def validate_account(value):
+    """Closed development schema for the existing Account fields, without
+    legacy quota overrides. Email must already be canonicalized by AccountEmail.
+    The signing service, not this parser, authorizes state transitions.
+    """
+    require(isinstance(value, dict) and set(value) == ACCOUNT_FIELDS,
+            "config_invalid_account_schema")
+    email = value["email"]
+    require(isinstance(email, str) and email.isascii() and len(email) <= 254
+            and email.count("@") == 1, "config_invalid_account_email")
+    local, domain = email.split("@")
+    require(0 < len(local) <= 64
+            and re.fullmatch(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+", local)
+            and not local.startswith(".") and not local.endswith(".") and ".." not in local
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in domain.split(".")), "config_invalid_account_email")
+    # ASP.NET Identity V3: marker, network-byte-order PRF/iterations/salt size,
+    # then salt and subkey. Accept the current SHA512 format, not a plaintext
+    # password or unbounded attacker-controlled iteration count.
+    encoded = value["passwordHash"]
+    require(isinstance(encoded, str) and len(encoded) == 84, "config_invalid_password_hash")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        require(False, "config_invalid_password_hash")
+    require(len(raw) == 61 and raw[0] == 1 and base64.b64encode(raw).decode() == encoded,
+            "config_invalid_password_hash")
+    prf, rounds, salt = struct.unpack(">III", raw[1:13])
+    require(prf == 2 and 100000 <= rounds <= 1000000 and salt == 16,
+            "config_invalid_password_hash")
+    require(isinstance(value["plan"], str) and value["plan"] in ("basic", "plus", "pro", "max"),
+            "config_invalid_plan")
+    for field in ("createdUnix", "trialUntilUnix", "emailVerifiedUnix",
+                  "verificationExpiresUnix", "verificationSentUnix", "giftQuotaExpiresUnix",
+                  "historyHoldUntilUnix", "paidUntilUnix"):
+        n = value[field]
+        require((n is None and field not in ("createdUnix", "trialUntilUnix"))
+                or (type(n) is int and 0 < n <= 253402300799), "config_invalid_account_time")
+    require(value["trialUntilUnix"] >= value["createdUnix"], "config_invalid_account_trial")
+    token = value["verificationTokenHash"]
+    expires = value["verificationExpiresUnix"]
+    sent = value["verificationSentUnix"]
+    require((token is None and expires is None)
+            or (value["emailVerifiedUnix"] is None and isinstance(token, str)
+                and re.fullmatch(r"[0-9A-F]{64}", token)
+                and sent is not None and expires is not None and sent < expires),
+            "config_invalid_verification_state")
+    gift = value["giftQuotaGiB"]
+    require(type(gift) is int and 0 <= gift <= 1024
+            and (gift == 0) == (value["giftQuotaExpiresUnix"] is None),
+            "config_invalid_gift_state")
+    for field, prefix in (("stripeCustomerId", "cus_"), ("stripeSubscriptionId", "sub_")):
+        v = value[field]
+        require(v is None or (isinstance(v, str) and re.fullmatch(prefix + r"[A-Za-z0-9_]{1,128}", v)),
+                "config_invalid_stripe_id")
+    require(value["stripeSubscriptionId"] is None or value["stripeCustomerId"] is not None,
+            "config_invalid_stripe_binding")
+    require(value["stripeStatus"] in ("none", "active", "canceled", "trialing", "past_due",
+                "unpaid", "incomplete", "incomplete_expired", "paused", "unverified"),
+            "config_invalid_stripe_status")
 
 
 def parents(repo, commit):
@@ -67,11 +141,14 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
     envelope = decode(raw)
     require(raw == canonical(envelope), "config_noncanonical_envelope")
     record = verify(envelope, config_public)
-    require(isinstance(record, dict) and set(record) == {
-        "schema", "kind", "tenant", "version", "generation", "previousAnchor",
-        "previousTenant", "previousConfig", "recipients", "technical"
-    } and type(record["schema"]) is int and record["schema"] == 1
-        and record["kind"] == "development_technical_config"
+    fields = {"schema", "kind", "tenant", "version", "generation", "previousAnchor",
+              "previousTenant", "previousConfig", "recipients", "technical"}
+    require(isinstance(record, dict), "config_invalid_record")
+    account_kind = record.get("kind") == "development_account_config"
+    require(set(record) == (fields | {"account"} if account_kind else fields)
+        and type(record["schema"]) is int
+        and ((account_kind and record["schema"] == 2)
+             or (record["schema"] == 1 and record["kind"] == "development_technical_config"))
         and record["tenant"] == tenant
         and type(record["version"]) is int and record["version"] >= 1
         and type(record["generation"]) is int and 1 < record["generation"] <= anchor["generation"]
@@ -98,7 +175,13 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
                 and digest(prior) == record["previousConfig"]
                 and prior["recipients"] == recipients
                 and prior["generation"] < record["generation"], "config_invalid_previous_record")
+        require("account" not in prior or account_kind, "config_account_removal")
+        if "account" in prior:
+            require(prior["account"]["createdUnix"] == record["account"]["createdUnix"],
+                    "config_account_creation_changed")
     validate_technical(record["technical"])
+    if account_kind:
+        validate_account(record["account"])
     return record
 
 
@@ -115,9 +198,11 @@ def load(repo, api, witness_public, tenant, config_public, age_key):
 
 
 def stage(repo, api, witness_public, tenant, config_public, config_signing,
-          age_key, recipients, expected_version, technical):
+          age_key, recipients, expected_version, technical, *, account=None):
     """Stage an append-only candidate in one isolated Git. No push or acknowledgment."""
     validate_technical(technical)
+    if account is not None:
+        validate_account(account)
     require(type(expected_version) is int and expected_version >= 0, "config_invalid_expected_version")
     repo = Path(repo).resolve(strict=True)
     anchor, snap = current(api, witness_public, tenant)
@@ -126,11 +211,20 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
     prior = read_record(repo, old, anchor, tenant, config_public, age_key)
     require(expected_version == (prior["version"] if prior else 0), "config_version_conflict")
     require(prior is None or prior["recipients"] == sorted(recipients), "config_recipient_rotation_unsupported")
-    record = {"schema": 1, "kind": "development_technical_config", "tenant": tenant,
+    require(prior is None or "account" not in prior or account is not None,
+            "config_account_removal")
+    if prior and "account" in prior:
+        require(prior["account"]["createdUnix"] == account["createdUnix"],
+                "config_account_creation_changed")
+    record = {"schema": 1 if account is None else 2,
+              "kind": "development_technical_config" if account is None else "development_account_config",
+              "tenant": tenant,
               "version": expected_version + 1, "generation": anchor["generation"] + 1,
               "previousAnchor": digest(anchor), "previousTenant": old,
               "previousConfig": digest(prior) if prior else None,
               "recipients": sorted(recipients), "technical": technical}
+    if account is not None:
+        record["account"] = account
     envelope = sign(record, config_signing)
     require(verify(envelope, config_public) == record, "config_signer_mismatch")
     encrypted = encrypt(canonical(envelope), recipients)
@@ -140,3 +234,65 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
                                      lambda: current(api, witness_public, tenant) == (anchor, snap))
     return {"version": record["version"], "generation": record["generation"], "refs": expected,
             "configCommit": candidate, "acknowledged": False, "activationAllowed": False}
+
+
+def replicate_candidate(source, target, api, witness_public, tenant, config_public,
+                        source_key, target_key, expected_refs_digest, timeout=120):
+    """Copy one reviewed signed config change to an isolated stopped bare peer.
+
+    The current independent witness remains authoritative. Never acknowledge
+    or activate a candidate here; use the existing independent dual scan and
+    frozen final anchor afterward. Retry only the exact reviewed candidate.
+    """
+    source, target = Path(source), Path(target)
+    require(all(p.is_absolute() and p.resolve(strict=True) == p and p.is_dir()
+                for p in (source, target))
+            and not source.samefile(target) and source not in target.parents
+            and target not in source.parents, "config_replica_path_invalid")
+    require(all(git(p, "rev-parse", "--is-bare-repository").strip() == b"true"
+                for p in (source, target)), "config_replica_must_be_bare")
+    require(type(timeout) is int and timeout > 0, "config_invalid_timeout")
+    anchor, snap = current(api, witness_public, tenant)
+    base = snap["refs"]
+    candidate = refs(source)
+    require(digest(candidate) == expected_refs_digest, "config_candidate_review_changed")
+    require(set(candidate) == set(base) and candidate[TENANT] != base[TENANT]
+            and all(candidate[k] == base[k] for k in base if k != TENANT),
+            "config_candidate_refs_invalid")
+    head = candidate[TENANT]
+    require(parents(source, head) == [base[TENANT]], "config_candidate_parent_invalid")
+    require(git(source, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+                base[TENANT], head) == BLOB.encode() + b"\0",
+            "config_candidate_tree_invalid")
+    scan(source, candidate, timeout)
+    prospective = {"generation": anchor["generation"] + 1, "previousDigest": digest(anchor)}
+    record = read_record(source, head, prospective, tenant, config_public, source_key)
+    require(record is not None and record["generation"] == prospective["generation"],
+            "config_candidate_generation_invalid")
+    before = refs(target)
+    require(before in (base, candidate), "config_replica_diverged")
+    scan(target, before, timeout)
+
+    def check():
+        require(current(api, witness_public, tenant) == (anchor, snap)
+                and refs(source) == candidate, "config_replication_state_changed")
+
+    check()
+    if before == base:
+        transfer_git(target, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
+                     "--no-write-fetch-head", "--", str(source), head, timeout=timeout)
+        require(refs(target) == base, "config_replica_changed")
+        # Verify the received object and independent recipient before any ref
+        # publication, so a wrong key leaves the target at the old anchor.
+        require(read_record(target, head, prospective, tenant, config_public, target_key) == record,
+                "config_replica_record_mismatch")
+        check()
+        publish_existing_refs(target, base, candidate)
+    scan(target, candidate, timeout)
+    require(read_record(target, head, prospective, tenant, config_public, target_key) == record,
+            "config_replica_record_mismatch")
+    check()
+    require(refs(target) == candidate, "config_replica_changed")
+    return {"state": "config_candidate_replicated", "version": record["version"],
+            "generation": prospective["generation"], "refsDigest": digest(candidate),
+            "acknowledged": False, "activationAllowed": False}

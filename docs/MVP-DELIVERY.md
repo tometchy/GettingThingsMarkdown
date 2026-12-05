@@ -71,6 +71,13 @@ Finalne CI po tej poprawce zaliczone.
   testy awarii i koszt, kompletny runbook. Produkcyjne dowody zależne od
   autoryzacji zasobów; nie zastępować ich symulacją.
 
+Przyrost etapu 2: poprzedni head b008ca7c492fed43b3aae644f383a672ff396e03
+CI 47560891265 10/10 PASS; main CI 47559946086 10/10 PASS. Dodano schema 2
+podpisanego account snapshot i replikację dokładnego kandydata w istniejącym
+Git/age (frozen development, nowe testy oczekują na CI). Żadna bramka
+etapu 2 nie jest jeszcze ukończona: live bootstrap, routing, koordynacja i
+usunięcie SQLite pozostają obowiązkowe.
+
 ## Etap 3 — komplet klienta i odbiór MVP
 
 - [ ] Avalonia: Windows, Linux x64/ARM64 Flatpak, Android, iOS i WWW,

@@ -356,6 +356,21 @@ Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 
 W środowisku testowym po bezpiecznym zatrzymaniu writerów sprawdź `git --git-dir "$SYNC_REPO" rev-parse --verify refs/heads/gtm-mail` oraz odpowiednik dla `$HISTORY_REPO`. Brak ref po obu stronach oznacza pusty transport; brak ref tylko w A lub rozbieżność wymagają diagnozy, nie force push. Porównaj `git --git-dir "$SYNC_REPO" merge-base --is-ancestor "$B_HEAD" "$A_HEAD"` (kod 0 oznacza B przodkiem A, 1 rozbieżność, >1 błąd). Nie uruchamiaj samodzielnie naprawy. Writer potwierdza exact dual ref, a nie sam exit code push. HTTP 507: sprawdź limit liczby/rozmiaru kolejki oraz wolne miejsce Git; 429: limit dobowy; 503: niedostępność lub rozbieżność kopii. W CI `python3 tests/integration/git-mail-writer.py` używa tylko tymczasowych repo. Retry tego samego maila nie przyjmuje ponownie ciphertext. Nie czyść obiektów ręcznie; bezpieczny cleanup po dual import pozostaje obowiązkowy i nieukończony.
 
+### Konfiguracja konta i częściowa replikacja (development)
+
+`python3 tests/integration/tenant-config.py` odtwarza ścieżkę na dwóch
+lokalnych bare Git, z dwoma kluczami age i syntetycznym witness. W razie
+`config_candidate_review_changed`, `config_replica_diverged` lub
+`config_replication_state_changed` nie resetuj ani nie wykonuj force push.
+Porównaj aktualny witness i pełne refy (`git --git-dir=<repo> show-ref`),
+sprawdź obie kopie przez `git --git-dir=<repo> fsck --full --strict`.
+Po błędzie odbiorcy age ref docelowy pozostaje na poprzednim anchor;
+po udanym CAS retry jest dopuszczalne tylko dla identycznego reviewed
+kandydata i nadal aktualnego frozen witness. Nie drukuj odszyfrowanej
+konfiguracji ani haseł. Wynik candidate_replicated nie jest ACK ani
+pozwoleniem na uruchomienie. Zatwierdzenie wymaga dotychczasowego
+frozen final anchor z niezależnymi scan proofs obu ról. Brak live ścieżki.
+
 ## 12. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,

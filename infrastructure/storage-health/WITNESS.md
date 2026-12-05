@@ -871,6 +871,15 @@ metadata types. Both stop proofs now required for checkpoints too. PR #44 CI 464
 coordination, dual replication/ack, fencing and production credential
 management are not implemented. No additional permanent storage.
 
+Development schema 2 adds a closed account snapshot to the same signed
+age blob; no account database replacement or live authorization yet.
+`tenant_config.replicate_candidate` checks the current frozen witness,
+reviewed full manifest, single-parent single-blob change and decrypts with
+the target recipient before native all-ref CAS. Exact retry is accepted;
+divergent refs block without reset. Existing independent frozen anchor
+remains the only authority; this helper does not acknowledge or activate.
+Real Git/age fixture with synthetic witness, CI pending.
+
 ## Operator diagnosis and shared primitive
 
 anchored_git.py now owns the common frozen snapshot, exact full manifest,

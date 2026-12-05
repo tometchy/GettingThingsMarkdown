@@ -15,6 +15,8 @@ Stage 2 billing increment: webhook queries the current Stripe subscription and p
 
 Stage 2 SMTP: existing private writer now finishes earlier partial replication before new mail; exact remote and local ref equality is required before ACK, divergence/remote-only blocks. Pending count and 512 MiB current-tree queue cap plus physical Git reserve are independent of subscriber main limit; retry remains idempotent. Local real-Git regression tests cover failed push, unavailable B, retry, queue count/size, full plan quota and divergent B. CI pending. No claim of production fencing, independent watermark, cleanup after dual import or final cost.
 
+Stage 2 signed account configuration increment (development): schema 2 extends the existing signed encrypted tenant blob with a closed account snapshot; exact reviewed dual Git CAS with independent decryption before target ref publication and idempotent retry. Real Git/age regressions added (CI pending). No live API, bootstrap, routing reservation or acknowledgment; existing SQLite remains. No additional service/storage or change to pricing.
+
 ## Newly hardened, but still not production redundancy
 
 - [x] Gitea reader is a separate, unprivileged collaborator. Only Sync holds
