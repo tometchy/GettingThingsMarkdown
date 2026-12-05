@@ -1180,105 +1180,130 @@ app.MapPost("/api/admin/accounts/{id:guid}/history-hold", async (
 app.MapPost("/api/webhooks/stripe", async (HttpContext context,
     AppDb db, StripeGateway stripe, CancellationToken ct) =>
 {
-    if (context.Request.ContentLength is > 1048576)
+    const int limit = 1048576;
+    if (context.Request.ContentLength is > limit)
         return Results.StatusCode(413);
-    using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
-    var payload = await reader.ReadToEndAsync(ct);
+    // Also bound chunked requests. Verify the exact UTF-8 bytes before parsing.
+    using var body = new MemoryStream();
+    var buffer = new byte[8192];
+    int read;
+    while ((read = await context.Request.Body.ReadAsync(buffer.AsMemory(), ct)) != 0)
+    {
+        if (body.Length + read > limit) return Results.StatusCode(413);
+        body.Write(buffer, 0, read);
+    }
+    string payload;
+    try { payload = new UTF8Encoding(false, true).GetString(body.ToArray()); }
+    catch (DecoderFallbackException) { return Results.BadRequest(); }
     var signature = context.Request.Headers["Stripe-Signature"].ToString();
     if (!stripe.VerifySignature(payload, signature, clock.GetUtcNow()))
         return Results.Unauthorized();
 
-    using var document = JsonDocument.Parse(payload);
+    JsonDocument document;
+    try { document = JsonDocument.Parse(payload); }
+    catch (JsonException) { return Results.BadRequest(); }
+    using var parsedDocument = document;
     var root = document.RootElement;
     string? eventId = StripeGateway.String(root, "id");
     string? type = StripeGateway.String(root, "type");
     var data = StripeGateway.Nested(root, "data", "object");
-    if (string.IsNullOrEmpty(eventId) || eventId.Length > 255 || data.ValueKind != JsonValueKind.Object)
+    if (!StripeGateway.ValidId(eventId, "evt_") || data.ValueKind != JsonValueKind.Object)
         return Results.BadRequest();
-    if (await db.HandledStripeEvents.AnyAsync(x => x.Id == eventId, ct))
-        return Results.Ok(new { duplicate = true });
+    bool checkout = type == "checkout.session.completed";
+    bool invoice = type is "invoice.paid" or "invoice.payment_failed";
+    if (!checkout && !invoice && type is not ("customer.subscription.created" or
+        "customer.subscription.updated" or "customer.subscription.deleted"))
+        return Results.Ok(new { ignored = true });
 
-    string? customerId = StripeGateway.String(data, "customer");
-    string? subscriptionId = type == "checkout.session.completed"
-        ? StripeGateway.String(data, "subscription")
-        : StripeGateway.String(data, "id");
-    var metadataId = StripeGateway.String(StripeGateway.Nested(data, "metadata"), "gtm_account_id");
-    var checkoutId = type == "checkout.session.completed"
-        ? StripeGateway.String(data, "client_reference_id") : null;
-    Guid? accountId = Guid.TryParse(metadataId ?? checkoutId, out var parsed) ? parsed : null;
-    Account? account = accountId is not null
-        ? await db.Accounts.FindAsync([accountId.Value], ct) : null;
-    if (account is null && subscriptionId is not null)
-        account = await db.Accounts.FirstOrDefaultAsync(x => x.StripeSubscriptionId == subscriptionId, ct);
-    if (account is null && customerId is not null)
-        account = await db.Accounts.FirstOrDefaultAsync(x => x.StripeCustomerId == customerId, ct);
+    var customerId = StripeGateway.String(data, "customer");
+    var parent = StripeGateway.String(StripeGateway.Nested(data, "parent", "subscription_details"), "subscription");
+    var direct = StripeGateway.String(data, "subscription");
+    if (invoice && direct is not null && parent is not null && direct != parent)
+        return Results.Conflict(new { error = "stripe_subscription_reference_conflict" });
+    var subscriptionId = checkout || invoice ? direct ?? parent : StripeGateway.String(data, "id");
+    // A one-off invoice has no subscription and cannot affect entitlement.
+    if (invoice && subscriptionId is null) return Results.Ok(new { ignored = true });
+    if (!StripeGateway.ValidId(customerId, "cus_") || !StripeGateway.ValidId(subscriptionId, "sub_"))
+        return Results.BadRequest(new { error = "stripe_identity_invalid" });
 
-    if (account is not null)
+    try
     {
-        if (type == "checkout.session.completed")
-        {
-            account.StripeCustomerId = customerId ?? account.StripeCustomerId;
-            account.StripeSubscriptionId = subscriptionId ?? account.StripeSubscriptionId;
-            // No entitlement granted by an unverified payment / mere checkout completion.
-        }
-        if (type is "customer.subscription.created" or "customer.subscription.updated")
-        {
-            account.StripeCustomerId = customerId ?? account.StripeCustomerId;
-            account.StripeSubscriptionId = subscriptionId ?? account.StripeSubscriptionId;
-            account.StripeStatus = StripeGateway.String(data, "status") ?? "unknown";
-            if (account.StripeStatus == "active" && StripeGateway.PeriodEnd(data) is { } end)
-                account.PaidUntilUtc = end;
-            // A paid plan is selected only by a signed Stripe subscription event.
-            var items = StripeGateway.Nested(data, "items", "data");
-            if (account.StripeStatus == "active" && account.PaidUntilUtc > clock.GetUtcNow() &&
-                items.ValueKind == JsonValueKind.Array)
-                foreach (var item in items.EnumerateArray())
-                {
-                    var price = StripeGateway.String(StripeGateway.Nested(item, "price"), "id");
-                    foreach (var plan in PlanCatalog.Quotas.Keys)
-                        if (price is not null && (price == builder.Configuration["GTM_STRIPE_PRICE_" + plan.ToUpperInvariant()] ||
-                            price == builder.Configuration["GTM_STRIPE_PRICE_" + plan.ToUpperInvariant() + "_MONTH"] ||
-                            price == builder.Configuration["GTM_STRIPE_PRICE_" + plan.ToUpperInvariant() + "_YEAR"]))
-                            account.Plan = plan;
-                }
-        }
-        if (type == "customer.subscription.deleted")
-        {
-            account.StripeStatus = "canceled";
-            account.PaidUntilUtc = clock.GetUtcNow();
-        }
-        if (type == "invoice.payment_failed")
-            account.StripeStatus = "past_due";
-        if (type == "invoice.paid")
-        {
-            // Also accept older and newer invoice subscription-reference shapes.
-            var parentSubscription = StripeGateway.String(
-                StripeGateway.Nested(data, "parent", "subscription_details"), "subscription");
-            var invoiceSubscription = StripeGateway.String(data, "subscription") ?? parentSubscription;
-            if (invoiceSubscription == account.StripeSubscriptionId)
-            {
-                var lines = StripeGateway.Nested(data, "lines", "data");
-                if (lines.ValueKind == JsonValueKind.Array)
-                    foreach (var line in lines.EnumerateArray())
-                    {
-                        var endJson = StripeGateway.Nested(line, "period", "end");
-                        if (endJson.ValueKind == JsonValueKind.Number && endJson.TryGetInt64(out var unix))
-                        {
-                            var until = DateTimeOffset.FromUnixTimeSeconds(unix);
-                            if (until > clock.GetUtcNow())
-                            {
-                                account.PaidUntilUtc = until;
-                                account.StripeStatus = "active";
-                            }
-                        }
-                    }
-            }
-        }
-    }
+        // Preview only: serialize lookup + write + idempotency in the existing
+        // SQLite transaction. Stage 2 replaces this with per-tenant dual Git CAS.
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (await db.HandledStripeEvents.AnyAsync(x => x.Id == eventId, ct))
+            return Results.Ok(new { duplicate = true });
 
-    db.HandledStripeEvents.Add(new HandledStripeEvent { Id = eventId, HandledUtc = clock.GetUtcNow() });
-    await db.SaveChangesAsync(ct);
-    return Results.Ok();
+        var current = await stripe.SubscriptionAsync(subscriptionId!, ct);
+        var metadata = StripeGateway.String(StripeGateway.Nested(data, "metadata"), "gtm_account_id");
+        var reference = checkout ? StripeGateway.String(data, "client_reference_id") : null;
+        if (current.CustomerId != customerId ||
+            (metadata is not null && (!Guid.TryParse(metadata, out var m) || m != current.AccountId)) ||
+            (reference is not null && (!Guid.TryParse(reference, out var v) || v != current.AccountId)))
+            return Results.Conflict(new { error = "stripe_ownership_conflict" });
+
+        var account = current.AccountId is { } owner
+            ? await db.Accounts.FindAsync([owner], ct) : null;
+        Guid? resolvedId = account?.Id;
+        var otherOwner = await db.Accounts.AnyAsync(x =>
+            x.Id != resolvedId &&
+            (x.StripeCustomerId == customerId || x.StripeSubscriptionId == subscriptionId), ct);
+        if (otherOwner || (account is not null && account.StripeCustomerId is not null &&
+            account.StripeCustomerId != customerId))
+            return Results.Conflict(new { error = "stripe_ownership_conflict" });
+        if (account is null)
+        {
+            // Unrelated Stripe subscriptions are ignored; a GTMD UUID that is
+            // temporarily unavailable is retried rather than acknowledged/lost.
+            return current.AccountId is null
+                ? Results.Ok(new { ignored = true })
+                : Results.StatusCode(503);
+        }
+
+        if (account.StripeSubscriptionId is { } previous && previous != current.Id)
+        {
+            // Never replace a live subscription or rebind on a delayed event
+            // for a canceled subscription. A replacement must have the same
+            // owner/customer and the former subscription must actually be ended.
+            if (current.Status is "canceled" or "incomplete_expired")
+                return Results.Ok(new { ignored = true });
+            var prior = await stripe.SubscriptionAsync(previous, ct);
+            if (prior.AccountId != account.Id || prior.CustomerId != customerId ||
+                prior.Status is not ("canceled" or "incomplete_expired"))
+                return Results.Conflict(new { error = "stripe_subscription_conflict" });
+        }
+
+        bool newBinding = account.StripeSubscriptionId != current.Id;
+        account.StripeCustomerId = current.CustomerId;
+        account.StripeSubscriptionId = current.Id;
+        if (!checkout)
+        {
+            account.StripeStatus = current.Status;
+            account.PaidUntilUtc = current.PaidUntil;
+            if (current.Plan is not null && current.PaidUntil > clock.GetUtcNow())
+                account.Plan = current.Plan;
+        }
+        else if (newBinding)
+        {
+            // Checkout is not payment confirmation. Do not retain paid status
+            // from a previous subscription when binding its replacement.
+            account.StripeStatus = "none";
+            account.PaidUntilUtc = null;
+        }
+
+        db.HandledStripeEvents.Add(new HandledStripeEvent { Id = eventId!, HandledUtc = clock.GetUtcNow() });
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return Results.Ok();
+    }
+    catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException or
+        DbUpdateException or Microsoft.Data.Sqlite.SqliteException ||
+        (ex is OperationCanceledException && !ct.IsCancellationRequested))
+    {
+        // Do not log event bodies, billing identifiers or provider responses.
+        // A non-2xx asks Stripe to retry; no acknowledgement on partial failure.
+        return Results.Json(new { error = "stripe_reconciliation_unavailable" }, statusCode: 503);
+    }
 });
 
 app.Run();

@@ -11,6 +11,8 @@ See [MVP-DELIVERY.md](MVP-DELIVERY.md). Stage 1 automated engineering-preview ac
 
 Stage 2 in progress: shared account email canonicalization and DNS-compatible HMAC alias implementation. Unit and registration/login regression tests added, not yet verified by CI. No dual reservation, DNS projection, rollback or Git-only account store yet. No new service or storage; no change to pricing.
 
+Stage 2 billing increment: webhook queries the current Stripe subscription and paid invoice, checks owner/customer/subscription/price, rejects conflicts, leaves failed lookups retryable, and ignores one-off invoices. BillingFlowTests now exercises signed wrong-owner/customer, delayed cancellation events, old/new invoice reference forms and failed lookup/retry using the fake transport. Tests added, CI pending. SQLite transaction is preview-only; dual Git CAS, periodic reconciliation, real Stripe sandbox and cross-provider behavior remain open.
+
 ## Newly hardened, but still not production redundancy
 
 - [x] Gitea reader is a separate, unprivileged collaborator. Only Sync holds
