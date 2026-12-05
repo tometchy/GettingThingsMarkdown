@@ -71,7 +71,10 @@ Jeśli masz stary lokalny tenant bez sejfu, użyj nowego konta i folderu.
    rzeczywistych kontrolek i X11/Xvfb, bez automatyzacji dialogu systemowego;
    jego CI oraz x64/ARM64 bundle/window startup oczekują.
 8. Konto: sprawdź plan i trial, brak płatności. Stripe sandbox i pełna
-   obsługa płatności pozostają częścią kolejnego etapu.
+   obsługa płatności pozostają częścią kolejnego etapu. Lokalny API
+   blokuje checkout/portal niezależnie od konfiguracji Stripe. Test .NET
+   BillingFlowTests sprawdza checkout, podpisany webhook, portal i
+   anulowanie z syntetycznym transportem Stripe bez połączeń sieciowych.
 
 ## Diagnoza bez AI
 

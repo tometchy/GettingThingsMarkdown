@@ -208,6 +208,10 @@ using (var scope = app.Services.CreateScope())
 }
 
 var clock = TimeProvider.System;
+// This explicitly enabled local development mode has a recovery vault but
+// must never contact Stripe, even if a developer accidentally supplies keys.
+var localPreview = builder.Environment.IsDevelopment() &&
+    builder.Configuration.GetValue<bool>("GTM_LOCAL_PREVIEW_VAULT");
 app.MapGet("/healthz", () => Results.Ok(new { status = "alive" }));
 // Liveness must not be mistaken for a database-backed readiness signal.
 app.MapGet("/readyz", async (AppDb accounts, ProvisioningDb tenants, CancellationToken ct) =>
@@ -477,8 +481,7 @@ authenticated.MapGet("/history/blob/{sha}", (ClaimsPrincipal user, string sha,
 async Task<IResult> PreviewVaultAsync(HttpContext context, ClaimsPrincipal user,
     ProvisioningDb states, AppDb accounts, CancellationToken ct)
 {
-    if (!builder.Environment.IsDevelopment() ||
-        !builder.Configuration.GetValue<bool>("GTM_LOCAL_PREVIEW_VAULT") || !KubeApi.Available)
+    if (!localPreview || !KubeApi.Available)
         return Results.NotFound();
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
@@ -947,6 +950,8 @@ app.MapPost("/internal/mail/receive", async (
 authenticated.MapPost("/billing/checkout", async (CheckoutRequest request,
     ClaimsPrincipal user, AppDb db, StripeGateway stripe, CancellationToken ct) =>
 {
+    if (localPreview)
+        return Results.Conflict(new { error = "Payments disabled in local preview." });
     var id = AdminSecurity.UserId(user);
     var account = id is null ? null : await db.Accounts.FindAsync([id.Value], ct);
     if (account is null) return Results.NotFound();
@@ -965,6 +970,8 @@ authenticated.MapPost("/billing/checkout", async (CheckoutRequest request,
 authenticated.MapPost("/billing/portal", async (ClaimsPrincipal user, AppDb db,
     StripeGateway stripe, CancellationToken ct) =>
 {
+    if (localPreview)
+        return Results.Conflict(new { error = "Payments disabled in local preview." });
     var id = AdminSecurity.UserId(user);
     var account = id is null ? null : await db.Accounts.FindAsync([id.Value], ct);
     if (account is null) return Results.NotFound();

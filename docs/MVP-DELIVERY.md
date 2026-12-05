@@ -41,7 +41,11 @@ zadania poza images PASS; pełny GUI test jeszcze w toku przy ostatnim
 odczycie. Następny commit dodaje osobne real rootless-preview CI:
 `./dev.sh preview` + prawdziwe okno + rzeczywisty scenariusz GUI na tym
 samym backendzie. Ujednolicono tagi obrazów i import archiwum Podman,
-zabezpieczono PID port-forward. Odbiór na sprzęcie właściciela nadal
+zabezpieczono PID port-forward. CI 47499960855 rootless wykrył błąd
+HostInfo.CgroupVersion w Podman 4.9; poprawiono odczyt JSON. Dodano
+test checkout/portal/signed webhook/cancel przez prawdziwy API i sztuczny
+transport Stripe (bez sieci), blokadę płatności także w API preview.
+Nowe CI oczekuje. Odbiór na sprzęcie właściciela nadal
 wymaga jego środowiska.
 Pełny Stripe sandbox, PDF/keystore, mail keys, rotacja, rollback i produkcyjne
 gwarancje pozostają w zakresie etapów 2/3, nie są ukończone.

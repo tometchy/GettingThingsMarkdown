@@ -85,10 +85,13 @@ load_dev_image() {
 case "${1:-help}" in
   setup)
     need podman; need kind; need kubectl; need openssl; need jq; need curl
-    if [ "$(podman info --format '{{.Host.Security.Rootless}}')" != "true" ]; then
+    # The documented JSON schema is stable across Podman 4.x and 5.x.
+    # Go template HostInfo field names differ from the JSON names.
+    info="$(podman info --format json)"
+    if ! jq -e '.host.security.rootless == true' <<<"$info" >/dev/null; then
       echo "Podman must run rootless (without sudo)." >&2; exit 1
     fi
-    if [ "$(podman info --format '{{.Host.CgroupVersion}}')" != "v2" ]; then
+    if ! jq -e '.host.cgroupVersion == "v2"' <<<"$info" >/dev/null; then
       echo "kind rootless requires cgroups v2." >&2; exit 1
     fi
     echo "Rootless Podman + cgroups v2 OK. Run ./dev.sh up"

@@ -30,7 +30,13 @@ try
     Check(entitlement.Id == account.Id && entitlement.Plan == "basic" &&
         entitlement.Entitlement == "trial" && entitlement.CanWrite &&
         entitlement.TrialUntilUtc > DateTimeOffset.UtcNow.AddYears(90), "development_trial");
-    Console.WriteLine("PASS: actual account and development trial; no payment credentials used");
+    try
+    {
+        await api.CheckoutAsync("plus");
+        throw new InvalidOperationException("preview_payment_not_blocked");
+    }
+    catch (HttpRequestException ex) when (ex.Message.Contains("HTTP 409", StringComparison.Ordinal)) { }
+    Console.WriteLine("PASS: actual account and development trial; preview API blocks payments");
     var ns = "gtm-" + account.Id.ToString("N");
     await UntilAsync(async () => (await api.TenantAsync()).Status == "Ready", "tenant_ready", ct);
     Console.WriteLine("PASS: actual account registration, login and provisioned tenant");
