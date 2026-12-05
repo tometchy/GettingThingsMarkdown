@@ -6,17 +6,17 @@ samodzielnej obsługi. Celem jest jeden duży PR na etap; kontynuacja sesji
 nie oznacza nowego PR. Testy i dokumentacja są częścią każdego etapu.
 Nie oznaczaj checkboxa jako ukończony bez konkretnego dowodu.
 
-## Etap 1 — produkt do testów właściciela (aktywny)
+## Etap 1 — produkt do testów właściciela (automatyczne kryteria zaliczone)
 
 Lokalne środowisko rootless Podman/kind i desktop, dane testowe. Żadnych
 płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
 
-- [ ] Jedno udokumentowane uruchomienie lokalnego backendu i klienta, z
+- [x] Jedno udokumentowane uruchomienie lokalnego backendu i klienta, z
   diagnostyką i bez zmian w innych klastrach; przetestować Linux x64/ARM64
   tam, gdzie sprzęt jest dostępny.
-- [ ] Rejestracja i logowanie w UI, provisioning, status, parowanie i
+- [x] Rejestracja i logowanie w UI, provisioning, status, parowanie i
   synchronizacja E2EE; rzeczywisty test od utworzenia pliku do obu Git.
-- [ ] Przeglądanie/edycja Markdown, podstawowe automatyzacje, historia i
+- [x] Przeglądanie/edycja Markdown, podstawowe automatyzacje, historia i
   lokalne odtworzenie wersji bez nadpisywania źródeł.
 - [x] Sejf i niezależny klucz recovery: eksport, weryfikacja i odzyskanie
   w czystym profilu. Brak kluczy użytkownika na backendzie.
@@ -26,33 +26,30 @@ płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
   lista ograniczeń, wyniki CI i samodzielna diagnoza (instrukcja, nie dowód
   samodzielnego odbioru przez właściciela).
 
-Dowód: head 0e517f5cea46644e965712c8afa55fa55496fc4f,
-[CI 47364263756](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47364263756)
-7/7 PASS, w tym rzeczywisty OwnerPreviewSmoke na kind: trial bez płatności,
-rejestracja/login/provisioning, niezależny kod/sejf w obu Git, dwie wersje
-Markdown w obu Git, archiwizacja zadania, native decrypt w czystym profilu,
-dokładne wersje i nienaruszone źródło. SMTP STARTTLS dual Git PASS.
-Nie jest to test GUI ani niezależnych chmur. Następny commit dodaje realny
-X11/Avalonia smoke z rzeczywistym API i natywnym sync (routed Click, normalne
-pola ścieżek zamiast testu systemowego dialogu), osobne uruchomienia Linux
-x64/ARM64 i test weryfikacji bundlera. CI 47499296413: błąd kompilacji
-GetTextAsync w GUI smoke (Avalonia 12); poprawiono na TryGetTextAsync.
-CI 47499438842 (15c0a50e): .NET, oba bundle + okno x64/ARM64 i pozostałe
-zadania poza images PASS; pełny GUI test jeszcze w toku przy ostatnim
-odczycie. Następny commit dodaje osobne real rootless-preview CI:
-`./dev.sh preview` + prawdziwe okno + rzeczywisty scenariusz GUI na tym
-samym backendzie. Ujednolicono tagi obrazów i import archiwum Podman,
-zabezpieczono PID port-forward. CI 47499960855 rootless wykrył błąd
-HostInfo.CgroupVersion w Podman 4.9; poprawiono odczyt JSON. Dodano
-test checkout/portal/signed webhook/cancel przez prawdziwy API i sztuczny
-transport Stripe (bez sieci), blokadę płatności także w API preview.
-CI 47500189876: 91/91 .NET PASS z testem billing; rootless przeszedł
-preflight i utworzył klaster, ale Podman build pełnego obrazu z wasm-tools
-przekroczył nofile. Preview używa teraz target api-runtime bez browser build;
-pełny obraz nadal dostępny. Nowe CI oczekuje. Odbiór na sprzęcie właściciela nadal
-wymaga jego środowiska.
-Pełny Stripe sandbox, PDF/keystore, mail keys, rotacja, rollback i produkcyjne
-gwarancje pozostają w zakresie etapów 2/3, nie są ukończone.
+Automatyczne kryteria etapu 1 zaliczone: dokładny head `de5311d3e79f381b4c49a0864f9d984f15efa35e`,
+[CI 47500509636](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47500509636)
+**10/10 PASS**, .NET 91/91. Job rootless-preview 145613311757 uruchomił
+rzeczywisty `./dev.sh preview` na Podman 4.9/kind (Ubuntu x64), okno Avalonia,
+rejestrację, eksport kodu, odmowę błędnego kodu, parowanie, edycję/podgląd
+i lokalne odtworzenie w czystym profilu. Job images 145613311606 potwierdził
+dwa identyczne zaszyfrowane commity Git, zaszyfrowany sejf w obu Git,
+automatyczne archiwum zadania, dokładne odszyfrowanie obu wersji i
+nienaruszone źródło, blokadę płatności API oraz SMTP STARTTLS dual Git.
+Osobne rzeczywiste Ubuntu x64/ARM64 jobs potwierdziły SHA-256 i start
+natywnego Syncthing 2.1.7 oraz okna Avalonia. Nie jest to pełne E2E ARM64
+ani odbiór fizycznego sprzętu właściciela. Test GUI korzysta z routed Click
+na rzeczywistych kontrolkach X11; systemowy picker i ergonomia wymagają
+ręcznej próby. BillingFlowTests używa syntetycznego transportu Stripe,
+bez rzeczywistego sandbox checkout lub opłat.
+Wszystkie sześć kryteriów engineering preview potwierdzone automatycznie.
+Instrukcja: [OWNER-PREVIEW.md](OWNER-PREVIEW.md). Odbiór użytkownika na
+własnym sprzęcie pozostaje otwarty i nie jest deklarowany w jego imieniu.
+Pełna niezależność chmur, selective quota, retention/purge, Git-only
+tenant state, pełny Stripe sandbox, PDF/keystore, mail keys, rotacja,
+rollback oraz produkcyjne gwarancje pozostają w etapach 2/3.
+Nie używać prawdziwych danych. Nie rozpocząć PR etapu 2 przed scaleniem
+PR #63 i weryfikacją main. Ten commit aktualizuje tylko dokumentację;
+jego własny CI musi być sprawdzony przed merge.
 
 
 ## Etap 2 — pełny backend MVP

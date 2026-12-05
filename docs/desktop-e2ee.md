@@ -61,7 +61,10 @@ verifies two Git revisions and restores both in a clean account profile.
 CI 47364263756 (head 0e517f5c) 7/7, real native history restore passed.
 A separate X11/Avalonia routed-control scenario now covers registration, clipboard,
 wrong-code gate, pairing, editor/preview, fresh login and history restore. Native
-bundle/window startup is exercised on x64/ARM64 in the new matrix; CI pending.
+bundle/window startup passed on real x64/ARM64 runners. CI 47500509636
+(10/10 PASS) also passed the full actual GUI scenario on both Docker-kind
+and rootless Podman-kind on x64; full ARM64 E2E and physical owner acceptance
+remain unverified.
 System folder chooser and actual owner hardware/rootless environment are not tested by this harness.
 
 Desktop preview navigation: Account, Sync, Notes, History and Mail tabs. Pairing opens the selected workspace. New note saves never replace an existing file; editing checks the opened text before rename and refuses externally changed files. Reopen or save under a different name. The check is not a filesystem-wide transaction. Window close waits for the current operation to finish and stops the embedded daemon; forced process termination is not a recovery guarantee.
