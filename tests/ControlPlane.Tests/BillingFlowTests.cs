@@ -25,7 +25,6 @@ public sealed class BillingFlowTests
         var settings = new Dictionary<string, string?>
         {
             ["GTM_DB"] = "Data Source=" + Path.Combine(root, "accounts.db"),
-            ["GTM_PROVISIONING_DB"] = "Data Source=" + Path.Combine(root, "provisioning.db"),
             ["GTM_JWT_SECRET"] = "test-only-signing-secret-with-over-32-characters",
             ["GTM_KUBE_ENABLED"] = "false",
             ["GTM_DEV_LONG_TRIAL"] = "false",

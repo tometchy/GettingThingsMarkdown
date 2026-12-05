@@ -17,6 +17,8 @@ Stage 2 SMTP: existing private writer now finishes earlier partial replication b
 
 Stage 2 signed account configuration increment (development): schema 2 extends the existing signed encrypted tenant blob with a closed account snapshot; exact reviewed dual Git CAS with independent decryption before target ref publication and idempotent retry. Real Git/age regressions added (CI pending). No live API, bootstrap, routing reservation or acknowledgment; existing SQLite remains. No additional service/storage or change to pricing.
 
+Stage 2 provisioning simplification: removed the actual ProvisioningDb and all runtime creation of tenants.sqlite. Existing endpoints now read a live Kubernetes/native projection; expired folder pause is observed rather than assumed, History-only reads can survive a missing Sync role. Worker reconciles from account entitlement without persistent operational status. Legacy shared backup schema 2 includes only the remaining preview accounts DB. New status unit cases and kind assertion of no provisioning SQLite; CI pending. No new service, no account DB removal or claim of production HA; fleet polling cost remains unmeasured.
+
 ## Newly hardened, but still not production redundancy
 
 - [x] Gitea reader is a separate, unprivileged collaborator. Only Sync holds

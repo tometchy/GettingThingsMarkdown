@@ -21,8 +21,7 @@ builder.Services.AddSingleton(tokenService);
 builder.Services.AddSingleton<IPasswordHasher<Account>, PasswordHasher<Account>>();
 builder.Services.AddDbContext<AppDb>(o => o.UseSqlite(
     builder.Configuration["GTM_DB"] ?? "Data Source=gtm.sqlite"));
-builder.Services.AddDbContext<ProvisioningDb>(o => o.UseSqlite(
-    builder.Configuration["GTM_PROVISIONING_DB"] ?? "Data Source=gtm-provisioning.sqlite"));
+builder.Services.AddScoped<TenantProjection>();
 builder.Services.AddHostedService<ProvisioningWorker>();
 // Mail is user history. Never auto-expire acknowledged ciphertext.
 builder.Services.AddHttpClient<StripeGateway>(client => client.Timeout = TimeSpan.FromSeconds(20));
@@ -203,7 +202,6 @@ using (var scope = app.Services.CreateScope())
             "UPDATE EncryptedInboundMails SET StoredInGit = 1 WHERE length(Ciphertext) = 0");
     }
     await accountsDb.Database.CloseConnectionAsync();
-    await scope.ServiceProvider.GetRequiredService<ProvisioningDb>().Database.EnsureCreatedAsync();
 }
 
 var clock = TimeProvider.System;
@@ -213,12 +211,11 @@ var localPreview = builder.Environment.IsDevelopment() &&
     builder.Configuration.GetValue<bool>("GTM_LOCAL_PREVIEW_VAULT");
 app.MapGet("/healthz", () => Results.Ok(new { status = "alive" }));
 // Liveness must not be mistaken for a database-backed readiness signal.
-app.MapGet("/readyz", async (AppDb accounts, ProvisioningDb tenants, CancellationToken ct) =>
+app.MapGet("/readyz", async (AppDb accounts, CancellationToken ct) =>
 {
     try
     {
-        var ready = await accounts.Database.CanConnectAsync(ct) &&
-                    await tenants.Database.CanConnectAsync(ct);
+        var ready = await accounts.Database.CanConnectAsync(ct);
         return ready ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503);
     }
     catch (Exception) { return Results.StatusCode(503); }
@@ -339,11 +336,11 @@ authenticated.MapGet("/account", async (ClaimsPrincipal user, AppDb db, Cancella
         Results.Ok(PlanCatalog.View(account, clock.GetUtcNow()));
 });
 
-authenticated.MapGet("/tenant", async (ClaimsPrincipal user, ProvisioningDb db, CancellationToken ct) =>
+authenticated.MapGet("/tenant", async (ClaimsPrincipal user, TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
-    var tenant = await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = await db.FindAsync(id.Value, ct);
     return Results.Ok(tenant is null
         ? new TenantStatusView("Pending", null, "Provisioning not started.", TenantNames.FolderId, null)
         : new TenantStatusView(tenant.Status, tenant.ServerDeviceId,
@@ -351,12 +348,12 @@ authenticated.MapGet("/tenant", async (ClaimsPrincipal user, ProvisioningDb db, 
             builder.Configuration["GTM_SYNC_PUBLIC_ADDRESS"]));
 });
 
-authenticated.MapGet("/storage", async (ClaimsPrincipal user, ProvisioningDb states,
+authenticated.MapGet("/storage", async (ClaimsPrincipal user, TenantProjection states,
     AppDb accounts, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct);
     var account = await accounts.Accounts.FindAsync([id.Value], ct);
     if (tenant is null || account is null || !KubeApi.Available) return Results.StatusCode(503);
     using var kube = new KubeApi();
@@ -369,10 +366,10 @@ authenticated.MapGet("/storage", async (ClaimsPrincipal user, ProvisioningDb sta
 });
 
 authenticated.MapPost("/devices", async (AddDeviceRequest input, ClaimsPrincipal user,
-    ProvisioningDb db, CancellationToken ct) =>
+    TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var tenant = id is null ? null : await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = id is null ? null : await db.FindAsync(id.Value, ct);
     if (tenant is null || tenant.Status != "Ready") return Results.Problem(
         "Tenant not yet ready.", statusCode: 409);
     if (!builder.Configuration.GetValue<bool>("GTM_KUBE_ENABLED"))
@@ -394,10 +391,10 @@ authenticated.MapPost("/devices", async (AddDeviceRequest input, ClaimsPrincipal
 });
 
 authenticated.MapGet("/devices", async (ClaimsPrincipal user,
-    ProvisioningDb db, CancellationToken ct) =>
+    TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var tenant = id is null ? null : await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = id is null ? null : await db.FindAsync(id.Value, ct);
     if (tenant is null || tenant.Status != "Ready")
         return Results.Problem("Tenant not ready.", statusCode: 409);
     if (!KubeApi.Available) return Results.Problem("Kubernetes unavailable.", statusCode: 503);
@@ -409,10 +406,10 @@ authenticated.MapGet("/devices", async (ClaimsPrincipal user,
 });
 
 authenticated.MapDelete("/devices/{deviceId}", async (string deviceId,
-    ClaimsPrincipal user, ProvisioningDb db, CancellationToken ct) =>
+    ClaimsPrincipal user, TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var tenant = id is null ? null : await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = id is null ? null : await db.FindAsync(id.Value, ct);
     if (tenant is null || tenant.Status != "Ready")
         return Results.Problem("Tenant not ready.", statusCode: 409);
     if (!KubeApi.Available) return Results.Problem("Kubernetes unavailable.", statusCode: 503);
@@ -428,11 +425,11 @@ authenticated.MapDelete("/devices/{deviceId}", async (string deviceId,
 // Gitea is never reachable directly from untrusted clients. The API exposes
 // only bounded read-only encrypted Git objects belonging to the current account.
 async Task<IResult> GetHistoryAsync(ClaimsPrincipal user, string? sha, string kind,
-    ProvisioningDb states, CancellationToken ct)
+    TenantProjection states, CancellationToken ct)
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct, historyOnly: true);
     if (tenant is null || tenant.Status is not ("Ready" or "Suspended"))
         return Results.Problem("History tenant not ready.", statusCode: 409);
     if (sha is not null && !GitHistoryProxy.ValidGitOid(sha))
@@ -468,27 +465,27 @@ async Task<IResult> GetHistoryAsync(ClaimsPrincipal user, string? sha, string ki
 }
 
 authenticated.MapGet("/history/commits", (ClaimsPrincipal user,
-    ProvisioningDb states, CancellationToken ct) =>
+    TenantProjection states, CancellationToken ct) =>
     GetHistoryAsync(user, null, "commits", states, ct));
 authenticated.MapGet("/history/tree/{sha}", (ClaimsPrincipal user, string sha,
-    ProvisioningDb states, CancellationToken ct) =>
+    TenantProjection states, CancellationToken ct) =>
     GetHistoryAsync(user, sha, "tree", states, ct));
 authenticated.MapGet("/history/blob/{sha}", (ClaimsPrincipal user, string sha,
-    ProvisioningDb states, CancellationToken ct) =>
+    TenantProjection states, CancellationToken ct) =>
     GetHistoryAsync(user, sha, "blob", states, ct));
 
 
 // Stage 1 development-only, create-once encrypted vault. Authentication
 // and recovery code remain separate; the API never receives a recovery key.
 async Task<IResult> PreviewVaultAsync(HttpContext context, ClaimsPrincipal user,
-    ProvisioningDb states, AppDb accounts, CancellationToken ct)
+    TenantProjection states, AppDb accounts, CancellationToken ct)
 {
     if (!localPreview || !KubeApi.Available)
         return Results.NotFound();
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
     var account = await accounts.Accounts.FindAsync([id.Value], ct);
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct);
     if (account is null || tenant is null || tenant.Status is not ("Ready" or "Suspended"))
         return Results.Problem("Vault tenant not ready.", statusCode: 409);
     string? ciphertext = null;
@@ -752,7 +749,7 @@ authenticated.MapPost("/mail/inbox/rotate-address", async (RotateMailAddress req
 // Discover new mail directly from the same tenant Git history used for notes.
 // The authenticated account determines the repository; clients never receive
 // Git writer credentials or read an arbitrary tenant/path.
-async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, ProvisioningDb states,
+async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, TenantProjection states,
     string? revision, int page, string? digest, CancellationToken ct)
 {
     var id = AdminSecurity.UserId(user);
@@ -765,7 +762,7 @@ async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, ProvisioningDb states
         return builder.Environment.IsDevelopment() && digest is null
             ? Results.Ok(new GitMailPage(null, [], false))
             : Results.StatusCode(503);
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct, historyOnly: true);
     if (tenant is null || tenant.Status is not ("Ready" or "Suspended"))
         return Results.StatusCode(409);
     if (!KubeApi.Available) return Results.StatusCode(503);
@@ -787,10 +784,10 @@ async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, ProvisioningDb states
     { return Results.StatusCode(503); }
 }
 
-authenticated.MapGet("/history/mail", (ClaimsPrincipal user, ProvisioningDb states,
+authenticated.MapGet("/history/mail", (ClaimsPrincipal user, TenantProjection states,
     string? revision, int? page, CancellationToken ct) =>
     ReadGitMailAsync(user, states, revision, page ?? 1, null, ct));
-authenticated.MapGet("/history/mail/{digest}", (ClaimsPrincipal user, ProvisioningDb states,
+authenticated.MapGet("/history/mail/{digest}", (ClaimsPrincipal user, TenantProjection states,
     string digest, string? revision, CancellationToken ct) =>
     ReadGitMailAsync(user, states, revision, 1, digest, ct));
 
@@ -1075,12 +1072,11 @@ app.MapDelete("/api/admin/accounts/{id:guid}/temporary-quota", async (
 //// OPERATIONS: administrators see aggregate status, not ciphertext or tenant
 // filesystem access. Incident holds can only be extended, never shortened.
 app.MapGet("/api/admin/observability", async (
-    HttpContext context, AppDb accounts, ProvisioningDb states, CancellationToken ct) =>
+    HttpContext context, AppDb accounts, TenantProjection states, CancellationToken ct) =>
 {
     if (!AdminSecurity.IsAuthorized(context, builder.Configuration)) return Results.Unauthorized();
     var now = clock.GetUtcNow();
-    var tenants = await states.Tenants.AsNoTracking()
-        .Select(t => new { t.Status, t.UpdatedUtc }).ToListAsync(ct);
+    var tenants = await states.ReadAllAsync(ct);
     var pendingTimes = await accounts.HistoryDeletionIntents.AsNoTracking()
         .Where(x => x.State == "Pending").Select(x => x.PurgeNotBeforeUtc).ToListAsync(ct);
     var holds = await accounts.Accounts.AsNoTracking()
@@ -1100,7 +1096,8 @@ app.MapGet("/api/admin/observability", async (
             failed = tenants.Count(t => t.Status == "Failed"),
             provisioning = tenants.Count(t => t.Status is "Pending" or "Provisioning"),
             suspended = tenants.Count(t => t.Status == "Suspended"),
-            staleReconciliation = tenants.Count(t => t.UpdatedUtc < now.AddMinutes(-5))
+            staleReconciliation = (int?)null, // No durable reconciliation timestamp in the preview.
+            source = "live_kubernetes_and_native_services"
         },
         encryptedMail = new {
             awaitingTrustedImport = mailPending.Count,

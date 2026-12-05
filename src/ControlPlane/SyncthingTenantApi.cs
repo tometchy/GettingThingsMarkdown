@@ -73,6 +73,19 @@ public sealed class SyncthingTenantApi : IDisposable
         save.EnsureSuccessStatusCode();
     }
 
+    // Null means the encrypted folder has not been paired yet, not a failed query.
+    public async Task<bool?> FolderPausedAsync(CancellationToken ct)
+    {
+        using var response = await _http.GetAsync("rest/config/folders/" + TenantNames.FolderId, ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        var folder = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!.AsObject();
+        if (folder["type"]?.ToString() != "receiveencrypted")
+            throw new InvalidOperationException("unexpected_folder_type");
+        return folder["paused"]?.GetValue<bool>()
+            ?? throw new InvalidOperationException("missing_folder_pause_state");
+    }
+
     // Filesystem allocation rejects new writes without deliberately pausing
     // the folder. Separate live capacity keeps metadata and Git space available.
     public async Task ConfigureStoragePolicyAsync(bool isolatedLiveVolume, CancellationToken ct)

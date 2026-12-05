@@ -1,26 +1,8 @@
-using Microsoft.EntityFrameworkCore;
-
 namespace GettingThingsMarkdown.ControlPlane;
 
-public sealed class TenantState
-{
-    public Guid AccountId { get; set; }
-    public string Namespace { get; set; } = "";
-    public string Status { get; set; } = "Pending";
-    public string? ServerDeviceId { get; set; }
-    public DateTimeOffset UpdatedUtc { get; set; }
-    public string? LastError { get; set; }
-}
-
-public sealed class ProvisioningDb(DbContextOptions<ProvisioningDb> options) : DbContext(options)
-{
-    public DbSet<TenantState> Tenants => Set<TenantState>();
-    protected override void OnModelCreating(ModelBuilder builder)
-    {
-        builder.Entity<TenantState>().HasKey(x => x.AccountId);
-        builder.Entity<TenantState>().HasIndex(x => x.Namespace).IsUnique();
-    }
-}
+// Read-only observation, never persisted as a separate registry.
+public sealed record TenantState(Guid AccountId, string Namespace, string Status,
+    string? ServerDeviceId = null, string? LastError = null);
 
 public record TenantStatusView(string Status, string? ServerDeviceId, string? Detail,
     string FolderId, string? LocalSyncAddress);

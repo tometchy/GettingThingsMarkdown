@@ -371,6 +371,19 @@ konfiguracji ani haseł. Wynik candidate_replicated nie jest ACK ani
 pozwoleniem na uruchomienie. Zatwierdzenie wymaga dotychczasowego
 frozen final anchor z niezależnymi scan proofs obu ról. Brak live ścieżki.
 
+### Provisioning: status z zasobów zamiast SQLite (preview)
+
+`kubectl -n gtm-system logs deploy/controlplane -c controlplane` oraz
+`kubectl -n gtm-<uuid-bez-myślników> get statefulsets,pods,pvc` pozwalają
+sprawdzić gotowość dwóch ról. API /api/tenant nie odczytuje tenants.sqlite;
+Ready wymaga gotowych ról, odczytu main i natywnego Device ID oraz
+odpowiedniego stanu pauzy. Pending/Provisioning oznacza brak gotowości
+lub oczekiwanie na uzgodnienie pauzy; Failed z tenant_credentials_missing
+lub tenant_observation_failed oznacza odmowę dostępu do urządzeń, sprawdź
+istnienie Secret (nie jego wartości), usług i podów. Historia sprawdza
+osobno rolę B. Nie resetuj podów ani nie usuwaj PVC w celu wymuszenia Ready.
+Nadal jest accounts.sqlite, brak produkcyjnego failover i pełnego Git-only.
+
 ## 12. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,

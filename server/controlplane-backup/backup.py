@@ -14,7 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-DBS = ("accounts.sqlite", "tenants.sqlite")
+DBS = ("accounts.sqlite",)  # Legacy account preview only.
 MAX_CONFIG_FILE = 1024 * 1024
 
 def hash_file(path):
@@ -54,7 +54,7 @@ def bundle(data, config, output, recipients, scratch):
                         raise ValueError("Configuration item too large")
                     name = f"config--{group.name}--{item.name}"
                     (stage / name).write_bytes(item.read_bytes())
-        manifest = {"schema": 1, "utc": datetime.now(timezone.utc).isoformat(),
+        manifest = {"schema": 2, "utc": datetime.now(timezone.utc).isoformat(),
             "files": {p.name: hash_file(p) for p in sorted(stage.iterdir())}}
         (stage / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
         args = ["age"]
@@ -98,7 +98,7 @@ def restore(bundle_path, identity, target, scratch):
                 with tar.extractfile(item) as src, (extracted / name).open("xb") as dst:
                     shutil.copyfileobj(src, dst)
         manifest = json.loads((extracted / "manifest.json").read_text())
-        if manifest.get("schema") != 1 or not all(n in manifest["files"] for n in DBS):
+        if manifest.get("schema") != 2 or not all(n in manifest["files"] for n in DBS):
             raise ValueError("Incomplete backup")
         if set(manifest["files"]) != seen - {"manifest.json"}:
             raise ValueError("Unexpected backup files")
