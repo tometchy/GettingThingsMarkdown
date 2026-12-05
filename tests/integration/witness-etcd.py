@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 from witness_etcd import EtcdStore
-from recovery_crypto import RecoveryError, sign
+from recovery_crypto import RecoveryError, sign, canonical, decode
+from account_alias import reserve, status, RESERVATION_SECONDS
 from witness_watermark import WatermarkedStore
 import writer_fence
 from recovery_witness import Witness, config
@@ -68,6 +69,51 @@ def main():
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert sum(pool.map(challenge,[w1,w2]))==1
         assert w1.status(OTHER)["challenge"]==w2.status(OTHER)["challenge"]
+        # Alias coordination before tenant enrollment uses the same real etcd
+        # quorum and independent watermark, not a database of account records.
+        alias="e-"+"a"*52
+        alias_journal=root/"alias-watermark"
+        alias_journal.mkdir(mode=0o700)
+        now=[1700000000]
+        aw= Witness(None,cfg,keys["witness"][0],clock=lambda:now[0],
+                    store=WatermarkedStore(store,alias_journal))
+        aw2=Witness(None,cfg,keys["witness"][0],clock=lambda:now[0],
+                    store=WatermarkedStore(EtcdStore(a.endpoint,insecure_test=True,timeout=3),alias_journal))
+        assert status(aw,alias)=={"state":"unreserved","routingAllowed":False}
+        def attempt(item):
+            w, tenant=item
+            try:
+                return reserve(w,alias,tenant)
+            except RecoveryError as exc:
+                assert str(exc) in ("account_alias_reserved","account_alias_cas_conflict"),str(exc)
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts=list(pool.map(attempt,[(aw,TENANT),(aw2,OTHER)]))
+        assert sum(x is not None for x in attempts)==1
+        winner=next(x for x in attempts if x is not None)
+        loser=OTHER if winner["tenant"]==TENANT else TENANT
+        assert winner["state"]=="pending" and not winner["routingAllowed"]
+        before_alias=store.read(alias)
+        assert reserve(aw2,alias,winner["tenant"])==winner
+        assert store.read(alias)==before_alias
+        now[0]+=RESERVATION_SECONDS
+        assert status(aw,alias)["state"]=="expired_pending"
+        assert attempt((aw2,loser)) is None
+        assert reserve(aw,alias,winner["tenant"])["state"]=="expired_pending"
+        assert store.read(alias)==before_alias
+        # Even a valid witness signature cannot substitute the owner of the
+        # exact opaque alias at a higher etcd revision.
+        previous=decode(before_alias[0])["payload"]
+        assert store.cas(alias,before_alias[1],canonical(sign({**previous,"tenant":loser},keys["witness"][0])))
+        try:
+            status(aw2,alias)
+        except RecoveryError as exc:
+            assert str(exc)=="witness_state_rollback_or_substitution",str(exc)
+        else:
+            raise AssertionError("alias substitution accepted")
+        assert store.cas(alias,store.read(alias)[1],before_alias[0])
+        assert status(aw2,alias)["tenant"]==winner["tenant"]
+        before_alias=store.read(alias)
         before=store.read(OTHER)
         subprocess.run(["docker","stop",*a.stop],check=True,stdout=subprocess.DEVNULL)
         try:
@@ -84,6 +130,16 @@ def main():
                 pass
             else:
                 raise AssertionError("minority accepted transaction")
+            minority=Witness(None,cfg,keys["witness"][0],
+                store=WatermarkedStore(single,alias_journal))
+            for operation in (lambda:status(minority,alias),
+                              lambda:reserve(minority,"e-"+"b"*51+"q",loser)):
+                try:
+                    operation()
+                except RecoveryError:
+                    pass
+                else:
+                    raise AssertionError("minority allowed alias operation")
         finally:
             subprocess.run(["docker","start",*a.stop],check=True,stdout=subprocess.DEVNULL)
         for _ in range(30):
@@ -95,6 +151,9 @@ def main():
         else:
             raise AssertionError("quorum did not return")
         assert after==before
+        assert store.read(alias)==before_alias
+        assert status(aw2,alias)["tenant"]==winner["tenant"]
+        print("PASS: watermarked alias reservation race, retry, expiry without reuse, substitution and minority refusal")
         print("PASS: real three-member etcd CAS, concurrent witnesses, minority refuses reads/writes, recovery preserves signed state")
         # Independent directory is outside the disposable etcd cluster.
         # Replace its current signed value with an older VALID signed state

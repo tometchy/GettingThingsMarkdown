@@ -959,3 +959,21 @@ Paired physical staging (development): --live-binding-inventory is required when
 Integrated native paired-LVM experiment (development): the existing SIGKILL/reconnect fixture additionally runs on a private host mount/network namespace, two disposable ext4 LVs, real signed repair ticket/receipt and mTLS upload-pack, actual stage_runner and native Device ID verification plus retry. Kubernetes allocation/PV observations and old-volume stop proofs are fixtures; actual kind binder is tested separately. The test reconnects only a synthetic stopped device after staging, not a production writer or cutover. Stable source Git fixture is not proof of RO physical isolation. PR #61 CI 47322176030 7/7, merged.
 
 Before future replacement enrollment, the same stage_runner supports --verify-prepared-sync on an existing paired allocation only. It opens existing locks without creation, checks current frozen witness/receipt, both bindings and the same schema 3 checkpoint and native identity, refuses missing ready instead of preparing it, and returns sync_checkpoint_reverified without authorization. No target receipt-signing key required; no new witness action, ticket, receipt, ready marker or activation. Real paired-LVM regression pending CI.
+
+
+### Account alias coordination (development)
+
+The existing watermarked etcd witness accepts the disjoint HMAC base32
+alias key (e- plus 52 symbols) in the same coordination namespace. Only
+an explicitly pinned, separate `--alias-client-fingerprint` may call
+alias-status or alias-reserve. The latter requires a preselected tenant
+UUID, not enrollment or account contents; a signed reservation stores
+only the opaque alias, UUID and fixed deadline. The linearizable CAS and
+independent journal prevent competing owners and stale substitution.
+The 15-minute timeout leaves expired_pending, not reusable: release must
+wait for verified dual Git bootstrap reconciliation (not implemented).
+No public DNS, registration/login, activation or tenant-data authority is
+granted. Do not configure this scope in production yet. The same single
+authority / independent watermark limitation applies; separate directories
+are not safe HA. Real etcd and certificate-scope regressions use disposable
+fixtures. No additional permanent service, tenant data copy or price change.

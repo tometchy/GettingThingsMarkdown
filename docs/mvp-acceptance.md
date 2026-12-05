@@ -19,6 +19,8 @@ Stage 2 signed account configuration increment (development): schema 2 extends t
 
 Stage 2 provisioning simplification: removed the actual ProvisioningDb and all runtime creation of tenants.sqlite. Existing endpoints now read a live Kubernetes/native projection; expired folder pause is observed rather than assumed, History-only reads can survive a missing Sync role. Worker reconciles from account entitlement without persistent operational status. Legacy shared backup schema 2 includes only the remaining preview accounts DB. New status unit cases and kind assertion of no provisioning SQLite; CI pending. No new service, no account DB removal or claim of production HA; fleet polling cost remains unmeasured.
 
+Stage 2 alias coordination: existing private witness API reserves opaque HMAC alias to UUID with signed metadata, quorum CAS and independent digest watermark, before tenant enrollment. A dedicated mTLS certificate is disjoint from recovery and retention. Expiry is fail-closed pending reconciliation, never automatic reuse; no account or routing authorization. Real etcd concurrent/partition/substitution tests and mTLS scope tests added, CI pending. No API registration integration, bootstrap reconciliation, dual DNS projection, release or rotation yet; no new service/database or price change.
+
 ## Newly hardened, but still not production redundancy
 
 - [x] Gitea reader is a separate, unprivileged collaborator. Only Sync holds

@@ -393,3 +393,25 @@ niezależnego witness, fizycznego scrubu, stop proofs ani kontroli retencji.
 Nie uruchamia się jako trzeci stały serwis. Produkcyjny runbook musi
 zostać uzupełniony o realne mount binding, enrollment, routing, odtworzenie
 konfiguracji i przetestowaną procedurę przerwanej operacji.
+
+
+### Prywatna rezerwacja aliasu konta (etap 2, development)
+
+W istniejącym witnessie, bez dodatkowego serwisu, stosuj wyłącznie etcd
+z niezależnym watermarkiem oraz odrębny certyfikat `--alias-client-fingerprint`.
+Na izolowanym środowisku testowym wyślij przez istniejący
+`server/integrity/witness_client.py --endpoint "$WITNESS" --ca "$CA" --cert "$ALIAS_CERT" --key "$ALIAS_KEY" --request request.json`
+żądanie `{"action":"alias-status","alias":"<54-character opaque DNS label>"}`.
+Nie zapisuj jawnego e-maila ani hasła do request.json, logów lub ticketów.
+`alias-reserve` wymaga dodatkowo `tenant` w postaci gtm- i 32 znaków hex;
+na razie nie uruchamiaj go poza fixture. Status pending / expired_pending
+oznacza zarezerwowany alias, a unreserved nie dowodzi braku tenanta w Git.
+Po niepewnym CAS sprawdź status, nie generuj drugiego UUID ani nie usuwaj
+watermarka. Identyczny retry nie wydłuża 15-minutowego terminu.
+Po wygaśnięciu zatrzymaj bootstrap do uzgodnienia obu repozytoriów;
+nie ma jeszcze procedury bezpiecznego release. Przy 403 sprawdź scope certyfikatu,
+przy 409 sprawdź kategorie alias_requires_watermarked_quorum,
+account_alias_reserved, account_alias_cas_conflict, watermark rollback
+oraz quorum. Nie przywracaj wcześniejszego stanu. routingAllowed jest zawsze false.
+Reprodukcja: `python3 tests/integration/witness-api.py` i istniejący
+`bash tests/integration/witness-etcd.sh` (disposable lokalny etcd, nie produkcja).

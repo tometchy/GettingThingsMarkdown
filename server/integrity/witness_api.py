@@ -19,9 +19,17 @@ from recovery_witness import Witness, config, require, TENANT
 
 
 RETENTION_ACTIONS={"retention-intent-open","retention-intent-cancel","retention-intent-status","retention-incident-extend"}
+ACCOUNT_ALIAS_ACTIONS={"alias-reserve", "alias-status"}
 
 
 def dispatch(witness, data):
+    if isinstance(data, dict) and isinstance(data.get("action"), str) and data["action"] in ACCOUNT_ALIAS_ACTIONS:
+        from account_alias import reserve, status
+        if data["action"] == "alias-status":
+            require(set(data) == {"action", "alias"}, "invalid_request_fields")
+            return status(witness, data["alias"])
+        require(set(data) == {"action", "alias", "tenant"}, "invalid_request_fields")
+        return reserve(witness, data["alias"], data["tenant"])
     require(isinstance(data, dict) and isinstance(data.get("tenant"), str)
             and TENANT.fullmatch(data["tenant"]), "invalid_request")
     tenant = data["tenant"]
@@ -161,8 +169,12 @@ class BoundedServer(ThreadingHTTPServer):
             self.slots.release()
 
 
-def make_server(address, tls, witness, fingerprints, retention_fingerprints=None):
+def make_server(address, tls, witness, fingerprints, retention_fingerprints=None, alias_fingerprints=None):
     retention_fingerprints=set(retention_fingerprints or ())
+    alias_fingerprints=set(alias_fingerprints or ())
+    require(not alias_fingerprints & (set(fingerprints) | retention_fingerprints)
+            and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in alias_fingerprints),
+            "invalid_alias_certificate_fingerprint")
     require(not set(fingerprints)&retention_fingerprints and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in retention_fingerprints),"invalid_retention_certificate_fingerprint")
     require(bool(fingerprints) and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in fingerprints),
             "invalid_coordinator_certificate_fingerprint")
@@ -190,7 +202,7 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                 # CA-valid but unapproved cert, avoiding TCP reset on unread
                 # payload. Never parse or dispatch unauthorized requests.
                 fp=hashlib.sha256(cert).hexdigest() if cert else None
-                if fp not in fingerprints and fp not in retention_fingerprints:
+                if fp not in fingerprints and fp not in retention_fingerprints and fp not in alias_fingerprints:
                     self.send_json(403, {"error": "coordinator_not_authorized"})
                     return
                 if self.path != "/v1/recovery":
@@ -199,6 +211,11 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                 data=decode(raw)
                 if fp in retention_fingerprints and (not isinstance(data,dict) or data.get("action") not in RETENTION_ACTIONS):
                     self.send_json(403,{"error":"retention_client_scope_denied"})
+                    return
+                action = data.get("action") if isinstance(data,dict) else None
+                is_alias = isinstance(action,str) and action in ACCOUNT_ALIAS_ACTIONS
+                if (fp in alias_fingerprints) != is_alias:
+                    self.send_json(403,{"error":"alias_client_scope_denied"})
                     return
                 self.send_json(200, dispatch(witness, data))
             except (RecoveryError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -229,6 +246,7 @@ def main():
                    help="Explicitly unsafe etcd development mode only")
     p.add_argument("--coordinator-fingerprint", action="append", required=True)
     p.add_argument("--retention-client-fingerprint",action="append",default=[])
+    p.add_argument("--alias-client-fingerprint",action="append",default=[])
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8443)
     args = p.parse_args()
@@ -242,9 +260,12 @@ def main():
         require(store is not None, "watermark_requires_etcd")
         from witness_watermark import WatermarkedStore
         store = WatermarkedStore(store, args.watermark_dir)
+    require(not args.alias_client_fingerprint or bool(args.watermark_dir),
+            "alias_requires_watermarked_quorum")
     w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
     tls = tls_context(args.cert, args.tls_key, args.client_ca)
-    with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint)) as server:
+    with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint),
+                     set(args.alias_client_fingerprint)) as server:
         server.serve_forever()
 
 
