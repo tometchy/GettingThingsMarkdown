@@ -22,7 +22,9 @@ cd GTMD-preview
 
 Skrypt używa wyłącznie kontekstu kind-gtm, buduje trzy obrazy, ładuje
 je do kind przez standardowe archiwa Podmana i uruchamia klienta z
-wbudowanym Syncthing. Jeżeli kind zgłasza brak delegacji cgroup w sesji
+wbudowanym Syncthing. Preview buduje lekki target api-runtime bez
+niepotrzebnego WebAssembly; `./dev.sh up` bez opcji nadal buduje pełny
+obraz z aplikacją WWW (wymaga wyższego limitu nofile i więcej zasobów). Jeżeli kind zgłasza brak delegacji cgroup w sesji
 systemd, uruchom z terminala użytkownika (bez sudo):
 
 ```bash

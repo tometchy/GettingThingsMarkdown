@@ -20,7 +20,8 @@ płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
   lokalne odtworzenie wersji bez nadpisywania źródeł.
 - [x] Sejf i niezależny klucz recovery: eksport, weryfikacja i odzyskanie
   w czystym profilu. Brak kluczy użytkownika na backendzie.
-- [ ] Konto i podstawowy przepływ subskrypcji testowej; brak live charges.
+- [x] Konto i podstawowy przepływ subskrypcji testowej; brak live charges
+  (prawdziwy API, syntetyczny transport Stripe, CI 47500189876 .NET PASS).
 - [x] Powtarzalny end-to-end smoke plus instrukcja dla właściciela,
   lista ograniczeń, wyniki CI i samodzielna diagnoza (instrukcja, nie dowód
   samodzielnego odbioru przez właściciela).
@@ -45,7 +46,10 @@ zabezpieczono PID port-forward. CI 47499960855 rootless wykrył błąd
 HostInfo.CgroupVersion w Podman 4.9; poprawiono odczyt JSON. Dodano
 test checkout/portal/signed webhook/cancel przez prawdziwy API i sztuczny
 transport Stripe (bez sieci), blokadę płatności także w API preview.
-Nowe CI oczekuje. Odbiór na sprzęcie właściciela nadal
+CI 47500189876: 91/91 .NET PASS z testem billing; rootless przeszedł
+preflight i utworzył klaster, ale Podman build pełnego obrazu z wasm-tools
+przekroczył nofile. Preview używa teraz target api-runtime bez browser build;
+pełny obraz nadal dostępny. Nowe CI oczekuje. Odbiór na sprzęcie właściciela nadal
 wymaga jego środowiska.
 Pełny Stripe sandbox, PDF/keystore, mail keys, rotacja, rollback i produkcyjne
 gwarancje pozostają w zakresie etapów 2/3, nie są ukończone.

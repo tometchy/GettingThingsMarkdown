@@ -39,7 +39,9 @@ chmod +x dev.sh
 
 Alternatively, `./dev.sh preview` runs the existing local deployment, bundles
 the verified native engine and launches the desktop client after a bounded API
-readiness check. It requires the same prerequisites and is not yet a verified
+readiness check. Preview builds the API-only runtime target (no WASM workload);
+the ordinary `up` command still builds the full browser-enabled image.
+It requires the same prerequisites and is not yet a verified
 end-to-end installation. In preview mode the desktop client automatically
 creates a loopback-only port-forward for the authenticated account in
 `kind-gtm`; no manual expose-sync command is needed. The ordinary desktop

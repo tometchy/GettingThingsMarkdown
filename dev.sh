@@ -101,7 +101,14 @@ case "${1:-help}" in
     cluster_up
     echo "Building the control-plane and tenant images..."
     # Match containerd's normalized image names, not Podman's localhost/ default.
-    podman build -f src/ControlPlane/Dockerfile -t docker.io/gtm/controlplane:dev .
+    if [ "${2:-}" = "--desktop-only" ]; then
+      # Avoid compiling the browser/WASM workload on a small development laptop.
+      podman build --target api-runtime -f src/ControlPlane/Dockerfile -t docker.io/gtm/controlplane:dev .
+    elif [ -z "${2:-}" ]; then
+      podman build --ulimit nofile=65536:65536 -f src/ControlPlane/Dockerfile -t docker.io/gtm/controlplane:dev .
+    else
+      echo "Unknown up option: $2" >&2; exit 1
+    fi
     podman build -f server/sync/Dockerfile -t docker.io/gtm/sync:dev .
     podman build -f server/history/Dockerfile -t docker.io/gtm/history:dev .
     for image in controlplane sync history; do
@@ -119,7 +126,7 @@ case "${1:-help}" in
     ;;
   preview)
     need dotnet; need sha256sum; need tar
-    "$0" up
+    "$0" up --desktop-only
     ready=false
     for _ in $(seq 1 30); do
       if curl --fail --silent --max-time 2 http://127.0.0.1:5080/readyz >/dev/null; then
