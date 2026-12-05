@@ -1,5 +1,5 @@
 FROM ghcr.io/syncthing/syncthing:2.1.7 AS syncthing
-FROM alpine:3.23
+FROM docker.io/library/alpine:3.23
 RUN apk add --no-cache openssl ca-certificates git git-lfs curl bash tini age python3 && \
     addgroup -g 1000 gtm && adduser -D -u 1000 -G gtm -h /home/gtm gtm && \
     mkdir -p /data/files /data/git /data/syncthing && chown -R 1000:1000 /data /home/gtm

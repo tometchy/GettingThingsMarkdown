@@ -19,7 +19,51 @@ jobs:
       - run: dotnet restore tests/ControlPlane.Tests/ControlPlane.Tests.csproj
       - run: dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --no-restore --configuration Release
       - run: dotnet build src/Client/Desktop/GettingThingsMarkdown.Client.Desktop.csproj --configuration Release
+      - run: dotnet build tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj --configuration Release
       - run: dotnet build src/MailIngress/GettingThingsMarkdown.MailIngress.csproj --configuration Release
+  desktop-linux:
+    # Public repository: standard GitHub-hosted runners; no paid cloud deployment.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify release-pinned native binary and launch real Avalonia window
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          bash packaging/linux/bundle-syncthing.sh
+          find src/Client/Desktop/native -type f -name syncthing -exec {} --version \;
+          GTM_GUI_STARTUP_ONLY=1 xvfb-run -a dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release -- --gui
+  rootless-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install rootless Podman and graphical test prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs xvfb xauth xdotool libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          command -v kubectl
+          if ! command -v kind; then
+            go install sigs.k8s.io/kind@v0.30.0
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          fi
+          sudo loginctl enable-linger "$(id -un)"
+      - name: Real owner launcher on rootless Podman and GUI recovery
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          test -S "$XDG_RUNTIME_DIR/bus"
+          systemd-run --scope --user -p Delegate=yes xvfb-run -a bash tests/integration/owner-preview-launcher.sh
   browser:
     runs-on: ubuntu-latest
     steps:
@@ -112,7 +156,8 @@ jobs:
         run: python3 -m unittest discover -s tests/pricing -p 'test_*.py' -v
       - name: Validate local scripts
         run: |
-          bash -n dev.sh tests/integration/*.sh scripts/recovery/*.sh packaging/linux/bundle-syncthing.sh
+          for f in dev.sh tests/integration/*.sh scripts/recovery/*.sh packaging/linux/bundle-syncthing.sh; do bash -n "$f"; done
+          bash tests/integration/dev-local-context.sh
           for f in server/sync/*.sh server/history/*.sh; do sh -n "$f"; done
       - name: Verify immutable backup rejects weak retention
         run: bash tests/security/worm-fail-closed.sh
@@ -194,6 +239,28 @@ jobs:
           bash tests/integration/kind-smoke.sh
           source /tmp/gtm-kind-e2e-account.env
           bash tests/integration/e2ee-git.sh
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Exercise actual desktop account, Markdown, dual Git and clean-profile recovery
+        run: |
+          kubectl --context kind-gtm -n gtm-system port-forward --address 127.0.0.1 service/controlplane 5080:8080 >/tmp/gtm-owner-preview-api.log 2>&1 &
+          pf=$!
+          bin=$(mktemp -d)
+          container=$(docker create gtm/sync:ci)
+          trap 'kill "$pf" 2>/dev/null || true; docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$bin"' EXIT
+          docker cp "$container:/usr/local/bin/syncthing" "$bin/syncthing"
+          chmod 755 "$bin/syncthing"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5080/readyz >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:5080/readyz >/dev/null
+          GTM_SYNCTHING_BINARY="$bin/syncthing" dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release
+          # Actual Avalonia controls on an X11 window, same disposable API and native binary.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          GTM_SYNCTHING_BINARY="$bin/syncthing" xvfb-run -a dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release --no-build -- --gui
       - name: SMTP STARTTLS to encrypted Git mail over real kind networking
         run: |
           openssl req -new -newkey rsa:3072 -sha256 -days 1 -nodes -x509 \

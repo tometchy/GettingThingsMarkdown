@@ -15,31 +15,51 @@ namespace GettingThingsMarkdown.Client.Desktop;
 /// encryption secrets live exclusively under the client's local profile.</summary>
 public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
 {
-    private readonly string _home;
-    private readonly string _keys;
+    private readonly string _profileRoot;
+    private string? _profile;
+    private Guid? _accountId;
+    private FolderRecoveryStore? _recovery;
+    private string? _pendingCode;
+    private string? _pendingVault;
+    private string _home => Path.Combine(_profile ?? throw new InvalidOperationException("Sign in first."), "syncthing");
+    private string _keys => Path.Combine(_profile ?? throw new InvalidOperationException("Sign in first."), "keys");
+    private FolderRecoveryStore Recovery => _recovery ?? throw new InvalidOperationException("Sign in first.");
     private HttpClient? _api;
     private Process? _process;
+    private Process? _previewForward;
+    private string? _previewAddress;
     private string? _apiKey;
     private FileSystemWatcher? _watcher;
     private string? _workspaceRoot;
     private readonly SemaphoreSlim _automationGate = new(1, 1);
     private readonly SemaphoreSlim _mailImportGate = new(1, 1);
 
-    public LocalSyncthingEngine()
+    public LocalSyncthingEngine(string? profileRoot = null)
     {
-        var baseDir = Path.Combine(Environment.GetFolderPath(
+        _profileRoot = profileRoot ?? Path.Combine(Environment.GetFolderPath(
             Environment.SpecialFolder.LocalApplicationData), "GettingThingsMarkdown");
-        _home = Path.Combine(baseDir, "syncthing");
-        _keys = Path.Combine(baseDir, "keys");
+    }
+
+    public void BindAccount(Guid accountId)
+    {
+        if (accountId == Guid.Empty) throw new ArgumentException("Invalid account.");
+        if (_accountId == accountId) return;
+        if (_accountId.HasValue)
+            throw new InvalidOperationException("Restart the application to use another account.");
+        _profile = Path.Combine(_profileRoot, "accounts", accountId.ToString("N"));
         Directory.CreateDirectory(_home);
         Directory.CreateDirectory(_keys);
+        RestrictPermissions(_profile, true);
         RestrictPermissions(_home, true);
         RestrictPermissions(_keys, true);
+        _recovery = new FolderRecoveryStore(_keys);
+        _accountId = accountId;
     }
 
     public async Task StartAsync(CancellationToken ct = default)
     {
-        if (_api is not null) return;
+        if (_api is not null && _process is { HasExited: false }) return;
+        await StopProcessAsync();
         int port;
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -64,20 +84,28 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         _api = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
             Timeout = TimeSpan.FromSeconds(10) };
         _api.DefaultRequestHeaders.Add("X-API-Key", _apiKey);
-        for (int n = 0; n < 60; n++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (_process.HasExited)
-                throw new InvalidOperationException("Embedded Syncthing exited unexpectedly.");
-            try
+            for (int n = 0; n < 60; n++)
             {
-                using var response = await _api.GetAsync("rest/system/status", ct);
-                if (response.IsSuccessStatusCode) return;
+                ct.ThrowIfCancellationRequested();
+                if (_process.HasExited)
+                    throw new InvalidOperationException("Embedded Syncthing exited unexpectedly.");
+                try
+                {
+                    using var response = await _api.GetAsync("rest/system/status", ct);
+                    if (response.IsSuccessStatusCode) return;
+                }
+                catch (HttpRequestException) { }
+                await Task.Delay(300, ct);
             }
-            catch (HttpRequestException) { }
-            await Task.Delay(300, ct);
+            throw new TimeoutException("Embedded Syncthing did not start.");
         }
-        throw new TimeoutException("Embedded Syncthing did not start.");
+        catch
+        {
+            await StopProcessAsync();
+            throw;
+        }
     }
 
     private static string GetBinary()
@@ -111,37 +139,69 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         path = Path.GetFullPath(path);
         if (!Directory.Exists(path) || path == Path.GetPathRoot(path))
             throw new ArgumentException("Select an existing non-root directory.");
+        // No server configuration changes before the local key is confirmed.
+        var key = await Recovery.RequireConfirmedAsync(folderId, ct);
+        if (Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") == "1")
+            remoteAddress = await LocalPreviewAddressAsync(ct);
         if (string.IsNullOrWhiteSpace(remoteAddress) ||
             !remoteAddress.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("A reachable tcp:// address is required. On local kind use ./dev.sh expose-sync.");
 
-        var device = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/device", ct)
-            ?? throw new InvalidOperationException("Missing Syncthing default device config.");
+        var deviceEndpoint = "rest/config/devices/" + Uri.EscapeDataString(remoteId);
+        using var currentDevice = await api.GetAsync(deviceEndpoint, ct);
+        JsonObject device;
+        if (currentDevice.IsSuccessStatusCode)
+            device = JsonNode.Parse(await currentDevice.Content.ReadAsStringAsync(ct))?.AsObject()
+                ?? throw new InvalidOperationException("Missing existing device configuration.");
+        else if (currentDevice.StatusCode == HttpStatusCode.NotFound)
+            device = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/device", ct)
+                ?? throw new InvalidOperationException("Missing Syncthing default device config.");
+        else
+            throw new HttpRequestException("Cannot inspect existing device.", null, currentDevice.StatusCode);
         device["deviceID"] = remoteId;
         device["name"] = "GTMD encrypted server";
         device["untrusted"] = true;
         device["addresses"] = new JsonArray(remoteAddress);
-        using (var response = await api.PostAsJsonAsync("rest/config/devices", device, ct))
-        {
-            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.Conflict)
-                response.EnsureSuccessStatusCode();
-        }
+        using (var response = await api.PutAsJsonAsync(deviceEndpoint, device, ct))
+            response.EnsureSuccessStatusCode();
 
-        var folder = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/folder", ct)
-            ?? throw new InvalidOperationException("Missing Syncthing default folder config.");
+        // A retry must retain the existing folder configuration. Never
+        // change its path behind Syncthing's back: that can propagate deletions.
+        using var currentFolder = await api.GetAsync("rest/config/folders/" + Uri.EscapeDataString(folderId), ct);
+        JsonObject folder;
+        if (currentFolder.IsSuccessStatusCode)
+        {
+            folder = JsonNode.Parse(await currentFolder.Content.ReadAsStringAsync(ct))?.AsObject()
+                ?? throw new InvalidOperationException("Missing existing Syncthing folder config.");
+            var oldPath = folder["path"]?.GetValue<string>() ?? "";
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.IsNullOrWhiteSpace(oldPath) ||
+                !Path.TrimEndingDirectorySeparator(Path.GetFullPath(oldPath)).Equals(
+                    Path.TrimEndingDirectorySeparator(path), comparison))
+                throw new InvalidOperationException("Existing sync folder has a different path. Select the original folder.");
+            if (folder["type"]?.GetValue<string>() != "sendreceive")
+                throw new InvalidOperationException("Unexpected existing folder type.");
+        }
+        else if (currentFolder.StatusCode == HttpStatusCode.NotFound)
+            folder = await api.GetFromJsonAsync<JsonObject>("rest/config/defaults/folder", ct)
+                ?? throw new InvalidOperationException("Missing Syncthing default folder config.");
+        else
+            throw new HttpRequestException("Cannot inspect existing folder.", null, currentFolder.StatusCode);
         folder["id"] = folderId;
         folder["label"] = "GettingThingsMarkdown";
         folder["path"] = path;
         folder["type"] = "sendreceive";
-        var key = await GetOrCreateKeyAsync(folderId, ct);
         var devices = folder["devices"] as JsonArray ?? new JsonArray();
         var myId = await DeviceIdAsync(ct);
         if (!devices.Any(d => d?["deviceID"]?.ToString() == myId))
             devices.Add(new JsonObject { ["deviceID"] = myId });
-        if (!devices.Any(d => d?["deviceID"]?.ToString() == remoteId))
-            devices.Add(new JsonObject {
-                ["deviceID"] = remoteId, ["encryptionPassword"] = key
-            });
+        // Explicitly set the encryption password even if the defaults
+        // already contain this peer.
+        var remoteDevice = devices.FirstOrDefault(d => d?["deviceID"]?.ToString() == remoteId);
+        if (remoteDevice is null)
+            devices.Add(new JsonObject { ["deviceID"] = remoteId, ["encryptionPassword"] = key });
+        else
+            remoteDevice["encryptionPassword"] = key;
         if (folder["devices"] is null) folder["devices"] = devices;
         using var result = await api.PutAsJsonAsync("rest/config/folders/" + Uri.EscapeDataString(folderId),
             folder, ct);
@@ -155,7 +215,10 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         _workspaceRoot = workspace;
         var todo = Path.Combine(workspace, "ToDo");
         Directory.CreateDirectory(todo);
-        foreach (var path in Directory.EnumerateFiles(todo, "*.md", SearchOption.AllDirectories))
+        if ((File.GetAttributes(todo) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("ToDo must not be a symbolic link.");
+        foreach (var path in Directory.EnumerateFiles(todo, "*.md", new EnumerationOptions {
+            RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
             await ProcessAutomationAsync(path, ct);
         _watcher = new FileSystemWatcher(todo, "*.md")
         {
@@ -189,57 +252,51 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             ? state.GetString() ?? "unknown" : "unknown";
     }
 
-    public async Task<string?> ExportRecoverySecretAsync(string folderId,
-        CancellationToken ct = default)
+    private Guid RecoveryAccount(AccountApi api, string folderId)
     {
-        var file = Path.Combine(_keys, folderId + ".txt");
-        return File.Exists(file) ? await File.ReadAllTextAsync(file, ct) : null;
+        if (folderId != "notes" || _accountId is not Guid account || api.AccountId != account)
+            throw new InvalidOperationException("Recovery requires the signed-in account and notes folder.");
+        return account;
     }
 
-    public async Task ImportRecoverySecretAsync(string folderId, string key,
-        CancellationToken ct = default)
+    public Task<string?> ExportRecoverySecretAsync(string folderId, CancellationToken ct = default)
     {
-        if (folderId != "notes") throw new ArgumentException("Unsupported folder ID.");
-        string normalized = key.Trim();
-        byte[] raw;
-        try { raw = Convert.FromBase64String(normalized); }
-        catch (FormatException) { throw new ArgumentException("Invalid recovery secret."); }
-        if (raw.Length != 32) throw new ArgumentException("Recovery secret must decode to exactly 32 bytes.");
-        var file = Path.Combine(_keys, folderId + ".txt");
-        if (File.Exists(file))
-        {
-            string existing = (await File.ReadAllTextAsync(file, ct)).Trim();
-            if (!CryptographicOperations.FixedTimeEquals(
-                    SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(existing)),
-                    SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalized))))
-                throw new InvalidOperationException(
-                    "This device already has a different folder key; changing it would make existing encrypted files inaccessible.");
-            return;
-        }
-        await using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write,
-            FileShare.None, 4096, FileOptions.Asynchronous))
-        {
-            await using var writer = new StreamWriter(stream);
-            await writer.WriteAsync(normalized.AsMemory(), ct);
-        }
-        RestrictPermissions(file, false);
+        if (folderId != "notes" || _accountId is null) throw new InvalidOperationException("Sign in first.");
+        return Task.FromResult(_pendingCode);
     }
 
-    private async Task<string> GetOrCreateKeyAsync(string folderId, CancellationToken ct)
+    public async Task GenerateRecoverySecretAsync(AccountApi api, string folderId, CancellationToken ct = default)
     {
-        if (folderId != "notes") throw new ArgumentException("Unsupported folder ID.");
-        var file = Path.Combine(_keys, folderId + ".txt");
-        if (File.Exists(file)) return await File.ReadAllTextAsync(file, ct);
-        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        await using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write,
-            FileShare.None, 4096, FileOptions.Asynchronous))
-        {
-            await using var writer = new StreamWriter(stream);
-            await writer.WriteAsync(key.AsMemory(), ct);
-        }
-        RestrictPermissions(file, false);
-        return key;
+        var account = RecoveryAccount(api, folderId);
+        if (_pendingVault is not null)
+            throw new InvalidOperationException("Recovery code pending. Export and confirm it.");
+        if (await Recovery.ReadAsync(folderId, ct) is not null || await api.GetVaultAsync(ct) is not null)
+            throw new InvalidOperationException("Vault or local key exists. Use the original recovery code.");
+        var created = RecoveryVault.Create(account);
+        _pendingCode = created.Code;
+        _pendingVault = created.Ciphertext;
     }
+
+    public async Task ImportRecoverySecretAsync(AccountApi api, string folderId, string code,
+        CancellationToken ct = default)
+    {
+        var account = RecoveryAccount(api, folderId);
+        var envelope = _pendingVault is not null
+            ? new VaultEnvelope(_pendingVault, false)
+            : await api.GetVaultAsync(ct) ?? throw new InvalidOperationException("No recovery vault exists.");
+        var folderKey = RecoveryVault.Unlock(account, envelope.Ciphertext, code);
+        var existing = await Recovery.ReadAsync(folderId, ct);
+        if (existing is not null && !CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.ASCII.GetBytes(existing), System.Text.Encoding.ASCII.GetBytes(folderKey)))
+            throw new InvalidOperationException("Different folder key. Refusing replacement.");
+        if (!envelope.Replicated) await api.CreateVaultAsync(envelope.Ciphertext, ct);
+        await Recovery.ImportAndConfirmAsync(folderId, folderKey, ct);
+        _pendingCode = null;
+        _pendingVault = null;
+    }
+
+    public async Task RequireConfirmedRecoveryAsync(string folderId, CancellationToken ct = default)
+        => _ = await Recovery.RequireConfirmedAsync(folderId, ct);
 
     private static void RestrictPermissions(string path, bool directory)
     {
@@ -259,7 +316,7 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             throw new ArgumentException("Invalid Git revision.");
         if (!Directory.Exists(destinationParent))
             throw new DirectoryNotFoundException(destinationParent);
-        var secret = await ExportRecoverySecretAsync("notes", ct);
+        var secret = await Recovery.ReadAsync("notes", ct);
         if (string.IsNullOrWhiteSpace(secret))
             throw new InvalidOperationException("Import the local E2EE recovery secret before restoring.");
 
@@ -298,6 +355,13 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
                 string content = data.RootElement.GetProperty("content").GetString() ??
                     throw new InvalidOperationException("Missing encrypted blob content.");
                 var bytes = Convert.FromBase64String(content);
+                var header = System.Text.Encoding.ASCII.GetBytes("blob " + bytes.Length + "\0");
+                using var hash = IncrementalHash.CreateHash(blobSha.Length == 40
+                    ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
+                hash.AppendData(header);
+                hash.AppendData(bytes);
+                if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(blobSha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Encrypted Git blob hash mismatch.");
                 transferred += bytes.Length;
                 if (transferred > 128L * 1024 * 1024)
                     throw new InvalidOperationException("History restore is limited to 128 MiB of ciphertext.");
@@ -306,7 +370,8 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
                     StringComparison.Ordinal))
                     throw new InvalidOperationException("Encrypted history path traversal.");
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllBytesAsync(path, bytes, ct);
+                await using var target = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await target.WriteAsync(bytes, ct);
             }
 
             Directory.CreateDirectory(outDir);
@@ -326,13 +391,19 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
             psi.ArgumentList.Add(root);
             using var process = Process.Start(psi) ??
                 throw new InvalidOperationException("Cannot start bundled Syncthing decrypt.");
-            var stderr = process.StandardError.ReadToEndAsync(ct);
-            var stdout = process.StandardOutput.ReadToEndAsync(ct);
-            await process.WaitForExitAsync(ct);
+            var stderr = process.StandardError.ReadToEndAsync();
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            try { await process.WaitForExitAsync(ct); }
+            catch (OperationCanceledException)
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+                await Task.WhenAll(stderr, stdout);
+                throw;
+            }
             await Task.WhenAll(stderr, stdout);
             if (process.ExitCode != 0)
-                throw new InvalidOperationException("Encrypted history decryption failed: " +
-                    (await stderr)[..Math.Min((await stderr).Length, 500)]);
+                throw new InvalidOperationException("Encrypted history decryption failed (exit " + process.ExitCode + ").");
             complete = true;
             return outDir;
         }
@@ -387,18 +458,101 @@ public sealed class LocalSyncthingEngine : IEmbeddedSyncEngine
         CancellationToken ct = default) =>
         TrustedMailImporter.ImportPrivateKeyAsync(_keys, accountId, privateKeyPem, ct);
 
+    // Development launcher only. Never take a cluster/context or namespace
+    // from a remote response. Production clients do not need kubectl.
+    private async Task<string> LocalPreviewAddressAsync(CancellationToken ct)
+    {
+        if (ApiConfiguration.BaseAddress != new Uri("http://127.0.0.1:5080/") || _accountId is null)
+            throw new InvalidOperationException("Local preview requires the explicit loopback development API.");
+        if (_previewForward is { HasExited: false } && _previewAddress is not null)
+            return _previewAddress;
+        await StopPreviewForwardAsync();
+        var info = new ProcessStartInfo("kubectl") { UseShellExecute = false,
+            RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        foreach (var arg in new[] { "--context", "kind-gtm", "-n", "gtm-" + _accountId.Value.ToString("N"),
+            "port-forward", "--address", "127.0.0.1", "svc/sync", ":22000" })
+            info.ArgumentList.Add(arg);
+        var process = Process.Start(info) ?? throw new InvalidOperationException("Local preview forwarding failed to start.");
+        _previewForward = process;
+        _ = process.StandardError.ReadToEndAsync();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        try
+        {
+            while (await process.StandardOutput.ReadLineAsync(deadline.Token) is { } line)
+            {
+                const string prefix = "Forwarding from 127.0.0.1:";
+                const string suffix = " -> 22000";
+                if (line.StartsWith(prefix, StringComparison.Ordinal) &&
+                    line.EndsWith(suffix, StringComparison.Ordinal) &&
+                    int.TryParse(line[prefix.Length..^suffix.Length], out var port) &&
+                    port is > 0 and <= 65535)
+                {
+                    _ = process.StandardOutput.ReadToEndAsync();
+                    _previewAddress = "tcp://127.0.0.1:" + port;
+                    return _previewAddress;
+                }
+            }
+            throw new InvalidOperationException("Local preview port-forward exited; check dev.sh status.");
+        }
+        catch
+        {
+            await StopPreviewForwardAsync();
+            throw;
+        }
+    }
+
+    private async Task StopPreviewForwardAsync()
+    {
+        var process = _previewForward;
+        _previewForward = null;
+        _previewAddress = null;
+        if (process is null) return;
+        try
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+        }
+        finally { process.Dispose(); }
+    }
+
+    private async Task StopProcessAsync()
+    {
+        var process = _process;
+        var api = _api;
+        _process = null;
+        _api = null;
+        try
+        {
+            if (process is null || process.HasExited) return;
+            if (api is not null)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try
+                {
+                    using var response = await api.PostAsync("rest/system/shutdown", null, timeout.Token);
+                    if (response.IsSuccessStatusCode) await process.WaitForExitAsync(timeout.Token);
+                }
+                catch (HttpRequestException) { }
+                catch (OperationCanceledException) { }
+            }
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+        }
+        finally
+        {
+            api?.Dispose();
+            process?.Dispose();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         _watcher?.Dispose();
-        _api?.Dispose();
-        if (_process is not null)
-        {
-            if (!_process.HasExited)
-            {
-                _process.Kill(entireProcessTree: true);
-                await _process.WaitForExitAsync();
-            }
-            _process.Dispose();
-        }
+        try { await StopProcessAsync(); }
+        finally { await StopPreviewForwardAsync(); }
     }
 }

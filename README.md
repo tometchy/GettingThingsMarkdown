@@ -19,6 +19,12 @@ A 100% open-source, privacy-first SaaS for Syncthing E2EE, encrypted Git history
 
 **The affordable-storage extension is experimental and has not been deployed to a paid cloud.** Only claim a test passed after the associated GitHub Actions job actually succeeds. The codebase is currently *in development*, and not every operation described here has passed end-to-end integration.
 
+## Delivery plan
+
+[Three integration milestones / trzy etapy ukończenia MVP](docs/MVP-DELIVERY.md).
+The first milestone is an owner-testable local engineering preview, not production
+acceptance. Use disposable synthetic files and test accounts only.
+
 ## Local first run — Linux Mint
 
 Prerequisites: .NET 10 SDK, Podman rootless, cgroups v2, kind, kubectl, curl, jq, openssl and the Linux libraries required by Avalonia. Docker Desktop is not required.
@@ -30,6 +36,18 @@ chmod +x dev.sh
 ./dev.sh setup
 ./dev.sh up
 ```
+
+Alternatively, `./dev.sh preview` runs the existing local deployment, bundles
+the verified native engine and launches the desktop client after a bounded API
+readiness check. Preview builds the API-only runtime target (no WASM workload);
+the ordinary `up` command still builds the full browser-enabled image.
+It requires the same prerequisites. CI 47500509636 (10/10 PASS) verified
+the actual rootless Podman/kind launcher and GUI workflow on Linux x64;
+Linux ARM64 native bundle and window startup passed separately. Physical
+owner-machine acceptance and full ARM64 E2E remain open. In preview mode the desktop client automatically
+creates a loopback-only port-forward for the authenticated account in
+`kind-gtm`; no manual expose-sync command is needed. The ordinary desktop
+command still uses manual or production endpoint configuration.
 
 This starts a development Kubernetes Control Plane at `http://127.0.0.1:5080` through a loopback-only port-forward. All three images are built on the local Podman. The first run downloads container images and may consume substantial disk space. No production cloud resources are created.
 
@@ -50,7 +68,14 @@ bash packaging/linux/bundle-syncthing.sh
 ./dev.sh desktop
 ```
 
-Register or log in using the same account as the backend. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then expose that tenant's Syncthing port via a **separate terminal**:
+Register or log in using the same account as the backend. For a genuinely new
+test folder explicitly generate its independent recovery code, export to an
+independent backup and paste it back to unlock the encrypted vault and confirm
+both Git copies. For an existing vault import its original recovery code.
+Legacy preview data without a vault is not migrated; preserve its original
+profile and keys and recover it separately. The vault is Development-only.
+See [Owner preview acceptance guide](docs/OWNER-PREVIEW.md) for the full local test. Wait until the tenant status becomes `Ready`, choose a folder for Markdown, then (only if you used the manual `desktop` command rather than `preview`)
+expose that tenant's Syncthing port via a **separate terminal**:
 
 ```bash
 ./dev.sh expose-sync ACCOUNT_UUID 22000

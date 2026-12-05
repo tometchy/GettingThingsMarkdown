@@ -13,3 +13,5 @@ Production access: private Scaleway workers, outbound NAT, no public Kubernetes 
 ## Revision: Git is also the delivery ledger
 
 New Kubernetes mail deliveries no longer create SQLite receipt/deduplication rows. The single tenant Git writer uses the deterministic digest filename and recent Git commits touching the inbox path for the 100/day cap, checks capacity and acknowledges only after successful replication. Retries re-push the previously committed envelope without consuming another daily slot. Existing legacy rows are retained, not deleted. Account and alias/public-key lookup still use the shared control-plane registry with an encrypted Git backup. The Git writer's private HTTP interface uses explicit Content-Length.
+
+The existing private tenant Git writer also has a development-only create-once /vault endpoint for the separate gtm-vault/vault.enc blob. It uses the same temporary Git index and normal push, not the mail branch or a new resident service. Exact-byte retry may finish a pending replication; a different envelope or remote-only/divergent state blocks. Full production fencing, rollback and rotation are not provided.

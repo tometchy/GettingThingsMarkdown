@@ -16,6 +16,8 @@ public record ResendVerificationPayload(string Email);
 public record LoginPayload(string Email, string Password);
 public record CheckoutPayload(string Plan, string BillingInterval = "month");
 public record PairDevicePayload(string DeviceId, string Name);
+public record VaultCreatePayload(string Ciphertext);
+public record VaultEnvelope(string Ciphertext, bool Replicated);
 public record StorageInfo(long LiveBytes, long HistoryBytes, long QuotaBytes, long HistoryBudgetBytes,
     long FreeBytes, long ReserveBytes, bool Blocked, string[] Reasons);
 public record TenantStatusInfo(string Status, string? ServerDeviceId, string? Detail,
@@ -38,6 +40,8 @@ public record MailMessagePayload(string Subject, string From, string Body, DateT
 [JsonSerializable(typeof(LoginPayload))]
 [JsonSerializable(typeof(CheckoutPayload))]
 [JsonSerializable(typeof(PairDevicePayload))]
+[JsonSerializable(typeof(VaultCreatePayload))]
+[JsonSerializable(typeof(VaultEnvelope))]
 [JsonSerializable(typeof(TenantStatusInfo))]
 [JsonSerializable(typeof(StorageInfo))]
 [JsonSerializable(typeof(MailInboxInfo))]
@@ -55,6 +59,7 @@ public partial class AccountJsonContext : JsonSerializerContext { }
 public sealed class AccountApi : IDisposable
 {
     private readonly HttpClient _http = new() { BaseAddress = ApiConfiguration.BaseAddress };
+    public Guid? AccountId { get; private set; }
 
     private async Task<T> RequestAsync<T>(HttpMethod method, string path,
         HttpContent? payload, JsonTypeInfo<T> responseType)
@@ -74,6 +79,7 @@ public sealed class AccountApi : IDisposable
         var result = await RequestAsync(HttpMethod.Post, "api/auth/register",
             payload, AccountJsonContext.Default.LoginResult);
         SetToken(result.AccessToken);
+        AccountId = result.Account.Id;
         return result.Account;
     }
 
@@ -84,6 +90,7 @@ public sealed class AccountApi : IDisposable
         var result = await RequestAsync(HttpMethod.Post, "api/auth/login",
             payload, AccountJsonContext.Default.LoginResult);
         SetToken(result.AccessToken);
+        AccountId = result.Account.Id;
         return result.Account;
     }
 
@@ -115,6 +122,28 @@ public sealed class AccountApi : IDisposable
         var result = await RequestAsync(HttpMethod.Post, "api/billing/portal",
             null, AccountJsonContext.Default.CheckoutUrl);
         return new Uri(result.Url);
+    }
+
+    public async Task<VaultEnvelope?> GetVaultAsync(CancellationToken ct = default)
+    {
+        using var response = await _http.GetAsync("api/vault", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync(AccountJsonContext.Default.VaultEnvelope, ct)
+            ?? throw new InvalidOperationException("Missing encrypted vault.");
+    }
+
+    public async Task CreateVaultAsync(string ciphertext, CancellationToken ct = default)
+    {
+        var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new VaultCreatePayload(ciphertext), AccountJsonContext.Default.VaultCreatePayload);
+        using var body = new ByteArrayContent(bytes);
+        body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        using var response = await _http.PostAsync("api/vault", body, ct);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync(AccountJsonContext.Default.VaultEnvelope, ct);
+        if (result is null || !result.Replicated || result.Ciphertext != ciphertext)
+            throw new InvalidOperationException("Encrypted vault replication not confirmed.");
     }
 
     public Task<StorageInfo> StorageAsync() =>
