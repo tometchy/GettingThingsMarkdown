@@ -17,14 +17,69 @@ cluster_up() {
   fi
 }
 
-forward_api() {
-  if [ -f .gtm/port-forward.pid ] && kill -0 "$(cat .gtm/port-forward.pid)" 2>/dev/null; then
-    echo "API port-forward already running"; return
+# Refuse to signal a recycled PID belonging to an unrelated process.
+forward_pid() {
+  local file="$1" service="$2" ports="$3" pid
+  local -a argv=()
+  [ -f "$file" ] || return 1
+  read -r pid < "$file" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  mapfile -d '' -t argv < "/proc/$pid/cmdline"
+  [ "${#argv[@]}" -eq 10 ] || return 1
+  [ "${argv[0]##*/}" = kubectl ] || return 1
+  [ "${argv[*]:1}" = "--context $context -n gtm-system port-forward --address 127.0.0.1 service/$service $ports" ] || return 1
+  printf '%s\n' "$pid"
+}
+
+stop_forward() {
+  local file="$1" service="$2" ports="$3" pid
+  if pid="$(forward_pid "$file" "$service" "$ports")"; then
+    kill "$pid" 2>/dev/null || true
   fi
-  nohup kubectl --context "$context" -n gtm-system port-forward --address 127.0.0.1 service/controlplane 5080:8080 \
-    >.gtm/port-forward.log 2>&1 </dev/null &
-  echo "$!" > .gtm/port-forward.pid
-  echo "API port forward started at http://127.0.0.1:5080"
+  rm -f "$file"
+}
+
+start_forward() {
+  local file="$1" log="$2" service="$3" ports="$4" pid
+  if pid="$(forward_pid "$file" "$service" "$ports")"; then
+    echo "Local $service port-forward already running"
+  else
+    rm -f "$file"
+    nohup kubectl --context "$context" -n gtm-system port-forward --address 127.0.0.1 "service/$service" "$ports" >"$log" 2>&1 </dev/null &
+    pid=$!
+    printf '%s\n' "$pid" > "$file"
+  fi
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "Local $service port-forward exited; inspect $log" >&2
+      return 1
+    fi
+    if grep -Fq "Forwarding from 127.0.0.1:${ports%:*} -> ${ports#*:}" "$log"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Local $service port-forward did not bind; inspect $log" >&2
+  stop_forward "$file" "$service" "$ports"
+  return 1
+}
+
+forward_api() {
+  start_forward .gtm/port-forward.pid .gtm/port-forward.log controlplane 5080:8080
+}
+
+# Standard archive import works without Docker or a separate registry.
+load_dev_image() {
+  local image="$1" archive
+  archive="$(mktemp -d)"
+  if ! podman save --format docker-archive -o "$archive/image.tar" "$image" ||
+     ! kind load image-archive --name "$cluster" "$archive/image.tar"; then
+    rm -rf "$archive"
+    return 1
+  fi
+  rm -rf "$archive"
 }
 
 case "${1:-help}" in
@@ -42,10 +97,13 @@ case "${1:-help}" in
     "$0" setup
     cluster_up
     echo "Building the control-plane and tenant images..."
-    podman build -f src/ControlPlane/Dockerfile -t gtm/controlplane:dev .
-    podman build -f server/sync/Dockerfile -t gtm/sync:dev .
-    podman build -f server/history/Dockerfile -t gtm/history:dev .
-    kind load docker-image --name "$cluster" gtm/controlplane:dev gtm/sync:dev gtm/history:dev
+    # Match containerd's normalized image names, not Podman's localhost/ default.
+    podman build -f src/ControlPlane/Dockerfile -t docker.io/gtm/controlplane:dev .
+    podman build -f server/sync/Dockerfile -t docker.io/gtm/sync:dev .
+    podman build -f server/history/Dockerfile -t docker.io/gtm/history:dev .
+    for image in controlplane sync history; do
+      load_dev_image "docker.io/gtm/$image:dev"
+    done
     local_kube apply -f infrastructure/kubernetes/control-plane.yaml
     if ! local_kube -n gtm-system get secret controlplane-secrets >/dev/null 2>&1; then
       local_kube -n gtm-system create secret generic controlplane-secrets \
@@ -80,8 +138,8 @@ case "${1:-help}" in
       echo "Run ./dev.sh up first." >&2; exit 1
     fi
     mkdir -p .gtm
-    podman build -f src/MailIngress/Dockerfile -t gtm/mail-ingress:dev .
-    kind load docker-image --name "$cluster" gtm/mail-ingress:dev
+    podman build -f src/MailIngress/Dockerfile -t docker.io/gtm/mail-ingress:dev .
+    load_dev_image docker.io/gtm/mail-ingress:dev
     if ! local_kube -n gtm-system get secret gtm-mail-tls >/dev/null 2>&1; then
       openssl req -new -newkey rsa:3072 -sha256 -days 14 -nodes -x509 \
         -subj "/CN=inbox.test.invalid" -keyout .gtm/mail-tls.key \
@@ -102,22 +160,12 @@ case "${1:-help}" in
     local_kube -n gtm-system rollout status deployment/controlplane --timeout=240s
     local_kube apply -f infrastructure/kubernetes/mail-ingress-dev.yaml
     local_kube -n gtm-system rollout status deployment/mail-ingress --timeout=240s
-    if [ -f .gtm/smtp-port-forward.pid ] &&
-       kill -0 "$(cat .gtm/smtp-port-forward.pid)" 2>/dev/null; then
-      echo "Local SMTP port-forward already running"
-    else
-      nohup kubectl --context "$context" -n gtm-system port-forward --address 127.0.0.1 \
-        service/mail-ingress 2525:2525 >.gtm/smtp-port-forward.log 2>&1 </dev/null &
-      echo "$!" >.gtm/smtp-port-forward.pid
-    fi
+    start_forward .gtm/smtp-port-forward.pid .gtm/smtp-port-forward.log mail-ingress 2525:2525
     echo "Development SMTP on 127.0.0.1:2525 (self-signed STARTTLS; do not expose publicly)."
     echo "Alias domain: inbox.test.invalid. No public mail DNS or MX configured."
     ;;
   mail-down)
-    if [ -f .gtm/smtp-port-forward.pid ]; then
-      kill "$(cat .gtm/smtp-port-forward.pid)" 2>/dev/null || true
-      rm -f .gtm/smtp-port-forward.pid
-    fi
+    stop_forward .gtm/smtp-port-forward.pid mail-ingress 2525:2525
     echo "Local SMTP port-forward stopped. Encrypted queue and pods retained."
     ;;
   api)
@@ -170,14 +218,8 @@ case "${1:-help}" in
     exec kubectl --context "$context" -n "gtm-${account//-/}" port-forward --address 127.0.0.1 svc/sync "$port:22000"
     ;;
   down)
-    if [ -f .gtm/port-forward.pid ]; then
-      kill "$(cat .gtm/port-forward.pid)" 2>/dev/null || true
-      rm -f .gtm/port-forward.pid
-    fi
-    if [ -f .gtm/smtp-port-forward.pid ]; then
-      kill "$(cat .gtm/smtp-port-forward.pid)" 2>/dev/null || true
-      rm -f .gtm/smtp-port-forward.pid
-    fi
+    stop_forward .gtm/port-forward.pid controlplane 5080:8080
+    stop_forward .gtm/smtp-port-forward.pid mail-ingress 2525:2525
     echo "Port-forwards stopped. Kubernetes cluster, workloads and data preserved."
     ;;
   destroy)

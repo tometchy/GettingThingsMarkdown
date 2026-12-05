@@ -20,8 +20,18 @@ cd GTMD-preview
 ./dev.sh preview
 ```
 
-Skrypt używa wyłącznie kontekstu kind-gtm, buduje trzy obrazy i uruchamia
-klienta z wbudowanym Syncthing. Nie podłączaj istniejących folderów ani
+Skrypt używa wyłącznie kontekstu kind-gtm, buduje trzy obrazy, ładuje
+je do kind przez standardowe archiwa Podmana i uruchamia klienta z
+wbudowanym Syncthing. Jeżeli kind zgłasza brak delegacji cgroup w sesji
+systemd, uruchom z terminala użytkownika (bez sudo):
+
+```bash
+systemd-run --scope --user -p Delegate=yes ./dev.sh preview
+```
+
+Zobacz [wymagania rootless kind](https://kind.sigs.k8s.io/docs/user/rootless/).
+Test CI rootless-preview uruchamia ten sam launcher i scenariusz GUI na
+ephemeral runnerze. Wynik najnowszego CI musi być zweryfikowany. Nie podłączaj istniejących folderów ani
 istniejącego klastra kind-gtm z danymi, których nie możesz stracić.
 Jeśli masz stary lokalny tenant bez sejfu, użyj nowego konta i folderu.
 

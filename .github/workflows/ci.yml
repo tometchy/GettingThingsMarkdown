@@ -40,6 +40,30 @@ jobs:
           bash packaging/linux/bundle-syncthing.sh
           find src/Client/Desktop/native -type f -name syncthing -exec {} --version \;
           GTM_GUI_STARTUP_ONLY=1 xvfb-run -a dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release -- --gui
+  rootless-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install rootless Podman and graphical test prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs xvfb xauth xdotool libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          command -v kubectl
+          if ! command -v kind; then
+            go install sigs.k8s.io/kind@v0.30.0
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          fi
+          sudo loginctl enable-linger "$(id -un)"
+      - name: Real owner launcher on rootless Podman and GUI recovery
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          test -S "$XDG_RUNTIME_DIR/bus"
+          systemd-run --scope --user -p Delegate=yes xvfb-run -a bash tests/integration/owner-preview-launcher.sh
   browser:
     runs-on: ubuntu-latest
     steps:

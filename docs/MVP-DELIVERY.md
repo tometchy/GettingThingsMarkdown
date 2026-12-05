@@ -36,8 +36,13 @@ X11/Avalonia smoke z rzeczywistym API i natywnym sync (routed Click, normalne
 pola ścieżek zamiast testu systemowego dialogu), osobne uruchomienia Linux
 x64/ARM64 i test weryfikacji bundlera. CI 47499296413: błąd kompilacji
 GetTextAsync w GUI smoke (Avalonia 12); poprawiono na TryGetTextAsync.
-CI nowego head oczekuje. Ręczny
-odbiór Podman/kind i sprzętu właściciela nadal wymaga jego środowiska.
+CI 47499438842 (15c0a50e): .NET, oba bundle + okno x64/ARM64 i pozostałe
+zadania poza images PASS; pełny GUI test jeszcze w toku przy ostatnim
+odczycie. Następny commit dodaje osobne real rootless-preview CI:
+`./dev.sh preview` + prawdziwe okno + rzeczywisty scenariusz GUI na tym
+samym backendzie. Ujednolicono tagi obrazów i import archiwum Podman,
+zabezpieczono PID port-forward. Odbiór na sprzęcie właściciela nadal
+wymaga jego środowiska.
 Pełny Stripe sandbox, PDF/keystore, mail keys, rotacja, rollback i produkcyjne
 gwarancje pozostają w zakresie etapów 2/3, nie są ukończone.
 

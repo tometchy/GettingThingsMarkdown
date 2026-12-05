@@ -22,4 +22,14 @@ grep -Fx 'get pods -A -o wide' "$TEST_KUBE_LOG"
 grep -Fx 'get pvc -A' "$TEST_KUBE_LOG"
 grep -Fx -- '-n gtm-system logs deploy/controlplane --tail=200' "$TEST_KUBE_LOG"
 grep -Fx -- '-n gtm-12345678123412341234123456789012 port-forward --address 127.0.0.1 svc/sync 22000:22000' "$TEST_KUBE_LOG"
-echo "PASS: local status/logs/expose-sync ignore current kubectl context"
+# A stale port-forward PID cannot kill a different process.
+sleep 120 &
+unrelated=$!
+trap 'kill "$unrelated" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+printf '%s\n' "$unrelated" > "$tmp/.gtm/port-forward.pid"
+printf '%s\n' "$unrelated" > "$tmp/.gtm/smtp-port-forward.pid"
+bash "$tmp/dev.sh" down
+kill -0 "$unrelated"
+[ ! -e "$tmp/.gtm/port-forward.pid" ]
+[ ! -e "$tmp/.gtm/smtp-port-forward.pid" ]
+echo "PASS: local context is pinned and stale PID never kills unrelated process"
