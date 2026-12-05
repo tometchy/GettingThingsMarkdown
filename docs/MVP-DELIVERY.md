@@ -47,13 +47,12 @@ własnym sprzęcie pozostaje otwarty i nie jest deklarowany w jego imieniu.
 Pełna niezależność chmur, selective quota, retention/purge, Git-only
 tenant state, pełny Stripe sandbox, PDF/keystore, mail keys, rotacja,
 rollback oraz produkcyjne gwarancje pozostają w etapach 2/3.
-Nie używać prawdziwych danych. Nie rozpocząć PR etapu 2 przed scaleniem
-PR #63 i weryfikacją main. Dokumentacyjny head d2c24e32 (CI 47504375888)
+Nie używać prawdziwych danych. PR #63 scalony po finalnym CI 47525451801 (10/10 PASS), head 1ebba4217f9e6e700816149af5e684589836a447; potwierdzony main b5aa061c2b71ebaf774a5f7df392b9dc033ec71b. Dokumentacyjny head d2c24e32 (CI 47504375888)
 9/10: images i rootless-preview ponownie PASS; storage-controller-kind FAIL
 na race testu namespace-fence-kind.py (pod/sync-0 jeszcze nie istniał).
 Naprawiono wyłącznie synchronizację fixture: bounded rollout status StatefulSet
 przed wait konkretnego poda. Wszystkie asercje fencing pozostają bez zmian.
-Przed merge wymagane pełne zielone CI najnowszego head.
+Finalne CI po tej poprawce zaliczone.
 
 
 ## Etap 2 — pełny backend MVP

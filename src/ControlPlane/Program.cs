@@ -1,4 +1,3 @@
-using System.ComponentModel.DataAnnotations;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -233,9 +232,9 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
     IPasswordHasher<Account> hasher, TokenService tokens,
     EmailVerificationService emailer, CancellationToken ct) =>
 {
-    var email = (input.Email ?? "").Trim().ToLowerInvariant();
+    var email = AccountEmail.Canonicalize(input.Email);
     var plan = (input.Plan ?? "").Trim().ToLowerInvariant();
-    if (!new EmailAddressAttribute().IsValid(email) || email.Length > 254 ||
+    if (email is null ||
         input.Password is null || input.Password.Length < 12 || input.Password.Length > 1024 ||
         !PlanCatalog.IsValid(plan))
         return Results.BadRequest(new { error = "Invalid email, plan or password (minimum 12 characters)." });
@@ -280,7 +279,8 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
 app.MapGet("/api/auth/verify-email", async (string email, string token,
     AppDb db, CancellationToken ct) =>
 {
-    var normalized = email.Trim().ToLowerInvariant();
+    var normalized = AccountEmail.Canonicalize(email);
+    if (normalized is null) return Results.BadRequest(new { error = "Link expired or invalid." });
     var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == normalized, ct);
     var now = clock.GetUtcNow();
     if (account is null || account.EmailVerifiedUtc is not null ||
@@ -298,7 +298,8 @@ app.MapGet("/api/auth/verify-email", async (string email, string token,
 app.MapPost("/api/auth/resend-verification", async (ResendVerificationRequest request,
     AppDb db, EmailVerificationService emailer, CancellationToken ct) =>
 {
-    var email = (request.Email ?? "").Trim().ToLowerInvariant();
+    var email = AccountEmail.Canonicalize(request.Email);
+    if (email is null) return Results.Ok(new { message = "Check your inbox if verification is needed." });
     var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == email, ct);
     if (account is null || account.EmailVerifiedUtc is not null)
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
@@ -318,7 +319,8 @@ app.MapPost("/api/auth/resend-verification", async (ResendVerificationRequest re
 app.MapPost("/api/auth/login", async (LoginRequest input, AppDb db,
     IPasswordHasher<Account> hasher, TokenService tokens, CancellationToken ct) =>
 {
-    var email = (input.Email ?? "").Trim().ToLowerInvariant();
+    var email = AccountEmail.Canonicalize(input.Email);
+    if (email is null) return Results.Unauthorized();
     var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == email, ct);
     if (account is null || input.Password is null ||
         hasher.VerifyHashedPassword(account, account.PasswordHash, input.Password)
@@ -989,7 +991,8 @@ app.MapGet("/api/admin/accounts", async (string? email, HttpContext context,
     var query = db.Accounts.AsNoTracking();
     if (!string.IsNullOrWhiteSpace(email))
     {
-        var normalized = email.Trim().ToLowerInvariant();
+        var normalized = AccountEmail.Canonicalize(email);
+        if (normalized is null) return Results.BadRequest(new { error = "Invalid email." });
         query = query.Where(a => a.Email == normalized);
     }
     var accounts = await query.OrderBy(x => x.Email).Take(50).ToListAsync(ct);
