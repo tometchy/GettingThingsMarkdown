@@ -22,7 +22,7 @@ trap 'rm -rf "$tmp"' EXIT
 curl --fail --location --retry 3 --output "$tmp/syncthing.tar.gz" "$url"
 # SHA-256 digests pinned to GitHub release asset metadata for v2.1.7.
 # Never accept an archive whose digest differs from this reviewed release.
-printf '%s  %s\\n' "$sha256" "$tmp/syncthing.tar.gz" | sha256sum -c -
+printf '%s  %s\n' "$sha256" "$tmp/syncthing.tar.gz" | sha256sum -c -
 tar -xzf "$tmp/syncthing.tar.gz" -C "$tmp" "$name/syncthing"
 install -m 0755 "$tmp/$name/syncthing" "$dest/syncthing"
 echo "Bundled Syncthing $version for $runtime"

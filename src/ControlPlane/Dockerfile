@@ -5,6 +5,16 @@ RUN dotnet restore src/ControlPlane/GettingThingsMarkdown.ControlPlane.csproj
 COPY src/ControlPlane/ src/ControlPlane/
 RUN dotnet publish src/ControlPlane/GettingThingsMarkdown.ControlPlane.csproj -c Release -o /out --no-restore
 
+# Local desktop preview needs only the actual backend, not a WASM SDK.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS api-runtime
+WORKDIR /app
+COPY --from=backend-build /out .
+RUN mkdir -p /app/data && chown -R 1000:1000 /app
+USER 1000:1000
+ENV ASPNETCORE_URLS=http://+:8080
+EXPOSE 8080
+ENTRYPOINT ["dotnet", "GettingThingsMarkdown.ControlPlane.dll"]
+
 # The account/subscription portal is the same Avalonia WebAssembly code used by
 # the desktop application. Bundle the browser build with the Control Plane API
 # so that public /app/ registration actually works on a fresh kind deployment.
@@ -26,12 +36,5 @@ COPY src/Client/Browser/ src/Client/Browser/
 RUN dotnet publish src/Client/Browser/GettingThingsMarkdown.Client.Browser.csproj \
     -c Release -o /browserout --no-restore
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0
-WORKDIR /app
-COPY --from=backend-build /out .
-COPY --from=browser-build /browserout/wwwroot ./wwwroot/app/
-RUN mkdir -p /app/data && chown -R 1000:1000 /app
-USER 1000:1000
-ENV ASPNETCORE_URLS=http://+:8080
-EXPOSE 8080
-ENTRYPOINT ["dotnet", "GettingThingsMarkdown.ControlPlane.dll"]
+FROM api-runtime AS full
+COPY --from=browser-build --chown=1000:1000 /browserout/wwwroot ./wwwroot/app/

@@ -4,6 +4,10 @@ command -v kubectl >/dev/null
 command -v jq >/dev/null
 command -v curl >/dev/null
 api="${GTM_LOCAL_API:-http://127.0.0.1:5080}"
+kube=(kubectl)
+if [ -n "${GTM_KUBE_CONTEXT:-}" ]; then
+  kube+=(--context "$GTM_KUBE_CONTEXT")
+fi
 tag="$(date +%s)-$RANDOM"
 register() {
   local email="$1"
@@ -28,7 +32,7 @@ echo "Created $ns_a and $ns_b"
 } >/tmp/gtm-kind-e2e-account.env
 chmod 600 /tmp/gtm-kind-e2e-account.env
 for ns in "$ns_a" "$ns_b"; do
-  kubectl get namespace "$ns" --request-timeout=10s || {
+  "${kube[@]}" get namespace "$ns" --request-timeout=10s || {
     echo "Tenant namespace creation is asynchronous, continuing to poll."
   }
 done
@@ -43,16 +47,16 @@ for i in $(seq 1 30); do
   sleep 5
 done
 [ "$a_status" = Ready ] && [ "$b_status" = Ready ] || {
-  kubectl -n gtm-system logs deploy/controlplane --tail=120 || true
-  kubectl get pods -A -o wide
+  "${kube[@]}" -n gtm-system logs deploy/controlplane --tail=120 || true
+  "${kube[@]}" get pods -A -o wide
   exit 1
 }
 
 for ns in "$ns_a" "$ns_b"; do
-  [ "$(kubectl -n "$ns" get statefulsets -o json | jq '.items|length')" = 2 ]
-  [ "$(kubectl -n "$ns" get pvc -o json | jq '.items|length')" = 2 ]
-  sync_node="$(kubectl -n "$ns" get pod sync-0 -o jsonpath='{.spec.nodeName}')"
-  history_node="$(kubectl -n "$ns" get pod history-0 -o jsonpath='{.spec.nodeName}')"
+  [ "$("${kube[@]}" -n "$ns" get statefulsets -o json | jq '.items|length')" = 2 ]
+  [ "$("${kube[@]}" -n "$ns" get pvc -o json | jq '.items|length')" = 2 ]
+  sync_node="$("${kube[@]}" -n "$ns" get pod sync-0 -o jsonpath='{.spec.nodeName}')"
+  history_node="$("${kube[@]}" -n "$ns" get pod history-0 -o jsonpath='{.spec.nodeName}')"
   [ -n "$sync_node" ] && [ -n "$history_node" ]
   [ "$sync_node" != "$history_node" ] || {
     echo "Anti-affinity FAILED in $ns: both on $sync_node" >&2; exit 1

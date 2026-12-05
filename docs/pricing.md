@@ -165,3 +165,5 @@ Paired physical staging reuses the already reserved volumes; no third copy, new 
 The integrated native paired-LVM test uses disposable CI loop volumes only, the pinned existing image and a short-lived source fixture. No permanent resources or customer price change; production sizing still requires measured full-scale recovery duration and capacity.
 
 Explicit paired checkpoint re-verification reuses the already prepared volumes and existing scrub/checkpoint scan; count its duration in pre-cutover RTO. No permanent resources or plan-price change.
+
+The three delivery milestones do not change plan prices or production cost assumptions. Stage 1 uses existing local development resources and synthetic data; no paid provisioning.

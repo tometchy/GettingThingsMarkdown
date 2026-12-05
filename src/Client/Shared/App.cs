@@ -16,14 +16,26 @@ public sealed class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = new Window
+            var view = new AccountView();
+            var window = new Window
             {
                 Title = "GettingThingsMarkdown",
-                Width = 720,
+                Width = 820,
                 Height = 760,
                 MinWidth = 420,
-                Content = new AccountView()
+                Content = view
             };
+            bool shuttingDown = false, closed = false;
+            window.Closing += async (_, args) =>
+            {
+                if (closed) return;
+                args.Cancel = true;
+                if (shuttingDown || !view.CanClose) return;
+                shuttingDown = true;
+                try { await view.ShutdownAsync(); }
+                finally { closed = true; window.Close(); }
+            };
+            desktop.MainWindow = window;
         }
         else if (ApplicationLifetime is ISingleViewApplicationLifetime browser)
         {

@@ -1,0 +1,93 @@
+# Trzy etapy ukończenia GTMD
+
+Decyzja właściciela 2026-12-04. Autorytatywne wymagania: [MVP-SPECIFICATION.md](MVP-SPECIFICATION.md).
+Nie zmieniamy wymagań, bezpieczeństwa, cen, provider-agnostic ani kryteriów
+samodzielnej obsługi. Celem jest jeden duży PR na etap; kontynuacja sesji
+nie oznacza nowego PR. Testy i dokumentacja są częścią każdego etapu.
+Nie oznaczaj checkboxa jako ukończony bez konkretnego dowodu.
+
+## Etap 1 — produkt do testów właściciela (automatyczne kryteria zaliczone)
+
+Lokalne środowisko rootless Podman/kind i desktop, dane testowe. Żadnych
+płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
+
+- [x] Jedno udokumentowane uruchomienie lokalnego backendu i klienta, z
+  diagnostyką i bez zmian w innych klastrach; przetestować Linux x64/ARM64
+  tam, gdzie sprzęt jest dostępny.
+- [x] Rejestracja i logowanie w UI, provisioning, status, parowanie i
+  synchronizacja E2EE; rzeczywisty test od utworzenia pliku do obu Git.
+- [x] Przeglądanie/edycja Markdown, podstawowe automatyzacje, historia i
+  lokalne odtworzenie wersji bez nadpisywania źródeł.
+- [x] Sejf i niezależny klucz recovery: eksport, weryfikacja i odzyskanie
+  w czystym profilu. Brak kluczy użytkownika na backendzie.
+- [x] Konto i podstawowy przepływ subskrypcji testowej; brak live charges
+  (prawdziwy API, syntetyczny transport Stripe, CI 47500189876 .NET PASS).
+- [x] Powtarzalny end-to-end smoke plus instrukcja dla właściciela,
+  lista ograniczeń, wyniki CI i samodzielna diagnoza (instrukcja, nie dowód
+  samodzielnego odbioru przez właściciela).
+
+Automatyczne kryteria etapu 1 zaliczone: dokładny head `de5311d3e79f381b4c49a0864f9d984f15efa35e`,
+[CI 47500509636](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47500509636)
+**10/10 PASS**, .NET 91/91. Job rootless-preview 145613311757 uruchomił
+rzeczywisty `./dev.sh preview` na Podman 4.9/kind (Ubuntu x64), okno Avalonia,
+rejestrację, eksport kodu, odmowę błędnego kodu, parowanie, edycję/podgląd
+i lokalne odtworzenie w czystym profilu. Job images 145613311606 potwierdził
+dwa identyczne zaszyfrowane commity Git, zaszyfrowany sejf w obu Git,
+automatyczne archiwum zadania, dokładne odszyfrowanie obu wersji i
+nienaruszone źródło, blokadę płatności API oraz SMTP STARTTLS dual Git.
+Osobne rzeczywiste Ubuntu x64/ARM64 jobs potwierdziły SHA-256 i start
+natywnego Syncthing 2.1.7 oraz okna Avalonia. Nie jest to pełne E2E ARM64
+ani odbiór fizycznego sprzętu właściciela. Test GUI korzysta z routed Click
+na rzeczywistych kontrolkach X11; systemowy picker i ergonomia wymagają
+ręcznej próby. BillingFlowTests używa syntetycznego transportu Stripe,
+bez rzeczywistego sandbox checkout lub opłat.
+Wszystkie sześć kryteriów engineering preview potwierdzone automatycznie.
+Instrukcja: [OWNER-PREVIEW.md](OWNER-PREVIEW.md). Odbiór użytkownika na
+własnym sprzęcie pozostaje otwarty i nie jest deklarowany w jego imieniu.
+Pełna niezależność chmur, selective quota, retention/purge, Git-only
+tenant state, pełny Stripe sandbox, PDF/keystore, mail keys, rotacja,
+rollback oraz produkcyjne gwarancje pozostają w etapach 2/3.
+Nie używać prawdziwych danych. Nie rozpocząć PR etapu 2 przed scaleniem
+PR #63 i weryfikacją main. Dokumentacyjny head d2c24e32 (CI 47504375888)
+9/10: images i rootless-preview ponownie PASS; storage-controller-kind FAIL
+na race testu namespace-fence-kind.py (pod/sync-0 jeszcze nie istniał).
+Naprawiono wyłącznie synchronizację fixture: bounded rollout status StatefulSet
+przed wait konkretnego poda. Wszystkie asercje fencing pozostają bez zmian.
+Przed merge wymagane pełne zielone CI najnowszego head.
+
+
+## Etap 2 — pełny backend MVP
+
+- [ ] Git-only tenant config, routing, unikalność i koordynacja, bez
+  centralnych prototypowych baz i niepotrzebnych LFS/S3.
+- [ ] Twarde selective quota, bezpieczna retencja 7 dni i dual purge,
+  reauth/cancel/hold, logiczne rozliczanie historii.
+- [ ] SMTP Git-only z dual ACK, attachment, cleanup i antyspam; Stripe
+  reconciliation, trial, billing i administracja.
+- [ ] Dwie niezależne domeny, wszystkie współdzielone usługi active-active,
+  automatyczny failover A↔B, replacement enrollment, fencing, routing,
+  cutover i bezpieczna emerytura repliki, pełny storage/autoscale,
+  realne pomiary recovery/retencji/transferu i limity checkpointu.
+- [ ] IAM, obserwowalność, niezależne sekrety i watermark, bezpieczeństwo,
+  testy awarii i koszt, kompletny runbook. Produkcyjne dowody zależne od
+  autoryzacji zasobów; nie zastępować ich symulacją.
+
+## Etap 3 — komplet klienta i odbiór MVP
+
+- [ ] Avalonia: Windows, Linux x64/ARM64 Flatpak, Android, iOS i WWW,
+  native bridges, keystore, bezpieczny recovery, pełny UX i parytet
+  z jawnymi ograniczeniami platform, PL/EN.
+- [ ] Historia, purge, rozliczenia, konta, mail, synchronizacja, automatyzacje,
+  billing i zarządzanie planem na platformach; testy utraty urządzenia.
+- [ ] Pakiety instalacyjne i podpisy, pełne E2E i bezpieczeństwo,
+  rzeczywiste testy platform, awarii chmur i wydajności, instrukcje
+  użytkownika/operatora, odbiór bez AI oraz koszt.
+- [ ] Wszystkie wymagania specyfikacji i release acceptance sprawdzone
+  indywidualnie, nie tylko powyższa skrócona lista.
+
+## Warunki pracy
+
+Przed każdym ref update sprawdź main i head, CAS. Utrzymuj jeden aktywny
+PR, aktualizuj handoff i checklistę, naprawiaj CI na tej samej gałęzi.
+Nie scalaj etapu 1 tylko dlatego, że launcher lub pojedynczy test działa.
+Etap 1 pozwala zacząć testy wcześniej, ale nie jest ukończonym MVP.

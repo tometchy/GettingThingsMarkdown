@@ -97,6 +97,10 @@ def main():
                 "metadata": {"name": "sync", "namespace": ns},
                 "spec": {"serviceName": "sync", "replicas": 1, "selector": {"matchLabels": labels},
                          "template": {"metadata": {"labels": labels}, "spec": spec}}})
+        # The StatefulSet controller creates the pod asynchronously. Waiting
+        # on a named pod before it exists fails immediately, even with a timeout.
+        # Wait on the existing StatefulSet, then verify the exact writer pod.
+        k("-n", ns, "rollout", "status", "statefulset/sync", "--timeout=90s")
         k("-n", ns, "wait", "--for=condition=Ready", "pod/sync-0", "--timeout=90s")
         pvc = {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
                "metadata": {"name": "sync-data", "namespace": ns},
