@@ -123,7 +123,7 @@ public static class GuiSmoke
         await Click(first, "generateRecovery");
         await Click(first, "recovery");
         var clipboard = window.Clipboard ?? throw new InvalidOperationException("gui_clipboard_missing");
-        var code = await clipboard.GetTextAsync() ?? throw new InvalidOperationException("gui_code_missing");
+        var code = await clipboard.TryGetTextAsync() ?? throw new InvalidOperationException("gui_code_missing");
         Check(Convert.FromBase64String(code).Length == 32, "recovery_export");
         await clipboard.SetTextAsync("");
         await Fill(first, "recoveryImport", Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));

@@ -34,7 +34,9 @@ dokładne wersje i nienaruszone źródło. SMTP STARTTLS dual Git PASS.
 Nie jest to test GUI ani niezależnych chmur. Następny commit dodaje realny
 X11/Avalonia smoke z rzeczywistym API i natywnym sync (routed Click, normalne
 pola ścieżek zamiast testu systemowego dialogu), osobne uruchomienia Linux
-x64/ARM64 i test weryfikacji bundlera. CI nowego head oczekuje. Ręczny
+x64/ARM64 i test weryfikacji bundlera. CI 47499296413: błąd kompilacji
+GetTextAsync w GUI smoke (Avalonia 12); poprawiono na TryGetTextAsync.
+CI nowego head oczekuje. Ręczny
 odbiór Podman/kind i sprzętu właściciela nadal wymaga jego środowiska.
 Pełny Stripe sandbox, PDF/keystore, mail keys, rotacja, rollback i produkcyjne
 gwarancje pozostają w zakresie etapów 2/3, nie są ukończone.
