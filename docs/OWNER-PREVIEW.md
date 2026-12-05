@@ -56,7 +56,10 @@ Jeśli masz stary lokalny tenant bez sejfu, użyj nowego konta i folderu.
    testowy backend musi być dostępny z jawnie skonfigurowanej sieci.
    Nie kasuj oryginalnego profilu, aby symulować utratę.
    Automatyczny OwnerPreviewSmoke sprawdza odzyskiwanie w osobnym profilu
-   na tej samej maszynie z rzeczywistym API i Syncthing.
+   na tej samej maszynie z rzeczywistym API i Syncthing. CI 47364263756
+   (head 0e517f5c) 7/7, w tym ten scenariusz PASS. Nowy test GUI używa
+   rzeczywistych kontrolek i X11/Xvfb, bez automatyzacji dialogu systemowego;
+   jego CI oraz x64/ARM64 bundle/window startup oczekują.
 8. Konto: sprawdź plan i trial, brak płatności. Stripe sandbox i pełna
    obsługa płatności pozostają częścią kolejnego etapu.
 

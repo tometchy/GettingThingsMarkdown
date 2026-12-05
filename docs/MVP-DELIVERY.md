@@ -18,35 +18,27 @@ płatnych zasobów ani prawdziwych danych. To nadal engineering preview.
   synchronizacja E2EE; rzeczywisty test od utworzenia pliku do obu Git.
 - [ ] Przeglądanie/edycja Markdown, podstawowe automatyzacje, historia i
   lokalne odtworzenie wersji bez nadpisywania źródeł.
-- [ ] Sejf i niezależny klucz recovery: eksport, weryfikacja i odzyskanie
+- [x] Sejf i niezależny klucz recovery: eksport, weryfikacja i odzyskanie
   w czystym profilu. Brak kluczy użytkownika na backendzie.
 - [ ] Konto i podstawowy przepływ subskrypcji testowej; brak live charges.
-- [ ] Powtarzalny end-to-end smoke plus instrukcja dla właściciela,
-  lista ograniczeń, wyniki CI i samodzielna diagnoza.
+- [x] Powtarzalny end-to-end smoke plus instrukcja dla właściciela,
+  lista ograniczeń, wyniki CI i samodzielna diagnoza (instrukcja, nie dowód
+  samodzielnego odbioru przez właściciela).
 
-Pierwszy commit (98c6654f), CI 47345469770 7/7: launcher, pin kontekstu i test.
-Kolejny commit: osobny profil native/klucze dla UUID konta, jawne generowanie,
-eksport i ponowne wprowadzenie/import klucza przed pairing, bez nadpisania.
-Test czystego profilu i odmowy zastąpienia klucza oczekuje CI. Kolejny commit
-dodaje rzeczywisty OwnerPreviewSmoke na disposable kind z kodem AccountApi,
-LocalSyncthingEngine i MarkdownWorkspace, dwiema wersjami w obu Git,
-odczytem history API, importem klucza do czystego profilu i dokładnym
-odzyskaniem obu wersji. CI oczekuje; nie jest to test interfejsu Avalonia
-ani pełnego sejfu/PDF. Kolejny commit: osobne zakładki Konto/Sync/Notatki/
-Historia/Poczta, automatyczne otwarcie notatek po pairing, jawne tworzenie
-pliku i odmowa nadpisania pliku zmienionego od otwarcia, bez rekurencji
-przez symlinki, zamykanie natywnego procesu przy zamknięciu okna.
-Tryb dev.sh preview sam uruchamia i zatrzymuje lokalny port-forward per
-konto w kind-gtm, bez ręcznego expose-sync; OwnerPreviewSmoke używa tej samej
-ścieżki. W następnym commicie istniejący prywatny writer Git obsługuje create-once
-gtm-vault/vault.enc (tylko Development, oba Git, retry identycznych bajtów,
-blokada legacy historii i konfliktu). Kryptografia klienta i onboarding: niezależny kod, HKDF/AES-GCM, potwierdzenie
-przez rzeczywisty unwrap i dual Git. Kompilacja .NET i testy na head 4ce3c0f1
-(run 47363544391) PASS; images/E2E w toku podczas odczytu. Kolejny commit
-zamyka ścieżkę UI preview: gotowy tenant i sejf, jeden folder, ponowne
-parowanie zachowuje konfigurację, lokalne płatności wyłączone, test triala
-i automatycznej archiwizacji, instrukcja [OWNER-PREVIEW.md](OWNER-PREVIEW.md).
-Najnowsze CI i ręczny odbiór nadal wymagane. Nie zamykać etapu.
+Dowód: head 0e517f5cea46644e965712c8afa55fa55496fc4f,
+[CI 47364263756](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47364263756)
+7/7 PASS, w tym rzeczywisty OwnerPreviewSmoke na kind: trial bez płatności,
+rejestracja/login/provisioning, niezależny kod/sejf w obu Git, dwie wersje
+Markdown w obu Git, archiwizacja zadania, native decrypt w czystym profilu,
+dokładne wersje i nienaruszone źródło. SMTP STARTTLS dual Git PASS.
+Nie jest to test GUI ani niezależnych chmur. Następny commit dodaje realny
+X11/Avalonia smoke z rzeczywistym API i natywnym sync (routed Click, normalne
+pola ścieżek zamiast testu systemowego dialogu), osobne uruchomienia Linux
+x64/ARM64 i test weryfikacji bundlera. CI nowego head oczekuje. Ręczny
+odbiór Podman/kind i sprzętu właściciela nadal wymaga jego środowiska.
+Pełny Stripe sandbox, PDF/keystore, mail keys, rotacja, rollback i produkcyjne
+gwarancje pozostają w zakresie etapów 2/3, nie są ukończone.
+
 
 ## Etap 2 — pełny backend MVP
 

@@ -21,6 +21,25 @@ jobs:
       - run: dotnet build src/Client/Desktop/GettingThingsMarkdown.Client.Desktop.csproj --configuration Release
       - run: dotnet build tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj --configuration Release
       - run: dotnet build src/MailIngress/GettingThingsMarkdown.MailIngress.csproj --configuration Release
+  desktop-linux:
+    # Public repository: standard GitHub-hosted runners; no paid cloud deployment.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify release-pinned native binary and launch real Avalonia window
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          bash packaging/linux/bundle-syncthing.sh
+          find src/Client/Desktop/native -type f -name syncthing -exec {} --version \;
+          GTM_GUI_STARTUP_ONLY=1 xvfb-run -a dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release -- --gui
   browser:
     runs-on: ubuntu-latest
     steps:
@@ -214,6 +233,10 @@ jobs:
           done
           curl -fsS http://127.0.0.1:5080/readyz >/dev/null
           GTM_SYNCTHING_BINARY="$bin/syncthing" dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release
+          # Actual Avalonia controls on an X11 window, same disposable API and native binary.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          GTM_SYNCTHING_BINARY="$bin/syncthing" xvfb-run -a dotnet run --project tests/OwnerPreviewSmoke/OwnerPreviewSmoke.csproj -c Release --no-build -- --gui
       - name: SMTP STARTTLS to encrypted Git mail over real kind networking
         run: |
           openssl req -new -newkey rsa:3072 -sha256 -days 1 -nodes -x509 \

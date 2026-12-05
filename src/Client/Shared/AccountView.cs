@@ -15,66 +15,68 @@ namespace GettingThingsMarkdown.Client.Shared;
 public sealed class AccountView : UserControl
 {
     private readonly AccountApi _api = new();
-    private readonly TabControl _tabs = new();
-    private readonly TabItem _accountTab = new();
-    private readonly TabItem _syncTab = new();
-    private readonly TabItem _notesTab = new();
-    private readonly TabItem _historyTab = new();
+    private readonly TabControl _tabs = new() { Name = "tabs" };
+    private readonly TabItem _accountTab = new() { Name = "accountTab" };
+    private readonly TabItem _syncTab = new() { Name = "syncTab" };
+    private readonly TabItem _notesTab = new() { Name = "notesTab" };
+    private readonly TabItem _historyTab = new() { Name = "historyTab" };
     private readonly TabItem _mailTab = new();
-    private readonly Button _newNote = new();
+    private readonly Button _newNote = new() { Name = "newNote" };
     private readonly TextBlock _title = new() { FontSize = 27, FontWeight = Avalonia.Media.FontWeight.Bold };
     private readonly TextBlock _description = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly TextBlock _status = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly TextBlock _account = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly TextBox _email = new() { PlaceholderText = "E-mail" };
-    private readonly TextBox _password = new() { PasswordChar = '●' };
+    private readonly TextBlock _status = new() { Name = "status", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+    private readonly TextBlock _account = new() { Name = "account", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+    private readonly TextBox _email = new() { Name = "email", PlaceholderText = "E-mail" };
+    private readonly TextBox _password = new() { Name = "password", PasswordChar = '●' };
     private readonly ComboBox _plan = new() { SelectedIndex = 0 };
     private readonly ComboBox _billingInterval = new() { SelectedIndex = 0 };
-    private readonly Button _register = new();
-    private readonly Button _login = new();
+    private readonly Button _register = new() { Name = "register" };
+    private readonly Button _login = new() { Name = "login" };
     private readonly Button _resendVerification = new();
-    private readonly Button _checkout = new();
-    private readonly Button _portal = new();
+    private readonly Button _checkout = new() { Name = "checkout" };
+    private readonly Button _portal = new() { Name = "portal" };
     private readonly Button _refresh = new();
     private readonly Button _language = new();
     private readonly Button _openLink = new();
     private readonly IEmbeddedSyncEngine? _sync = ClientRuntime.EmbeddedSyncEngineFactory?.Invoke();
-    private readonly TextBlock _tenantState = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+    private readonly TextBlock _tenantState = new() { Name = "tenantState", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly TextBlock _storageState = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly TextBlock _syncState = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly TextBox _folderPath = new() { PlaceholderText = "Path to notes folder" };
+    private readonly TextBox _folderPath = new() { Name = "folderPath", PlaceholderText = "Path to notes folder" };
     private readonly TextBox _syncAddress = new() { PlaceholderText = "tcp://127.0.0.1:22000",
         Text = "tcp://127.0.0.1:22000" };
     private readonly Button _browse = new();
-    private readonly Button _pair = new();
+    private readonly Button _pair = new() { Name = "pair" };
     private readonly Button _refreshSync = new();
     private string? _pairedPath;
     private bool _vaultConfirmed;
     private bool LocalPreview => _sync is not null &&
         Environment.GetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW") == "1";
-    private readonly Button _generateRecovery = new();
-    private readonly CheckBox _newKeyAcknowledged = new();
-    private readonly Button _recovery = new();
-    private readonly TextBox _recoveryImport = new() { PasswordChar = '●',
+    private readonly Button _generateRecovery = new() { Name = "generateRecovery" };
+    private readonly CheckBox _newKeyAcknowledged = new() { Name = "newKeyAcknowledged" };
+    private readonly Button _recovery = new() { Name = "recovery" };
+    private readonly TextBox _recoveryImport = new() { Name = "recoveryImport", PasswordChar = '●',
         PlaceholderText = "Paste recovery code from independent backup" };
-    private readonly Button _importRecovery = new();
-    private readonly Button _tenantRefresh = new();
+    private readonly Button _importRecovery = new() { Name = "importRecovery" };
+    private readonly Button _tenantRefresh = new() { Name = "tenantRefresh" };
     private readonly ListBox _devices = new() { MaxHeight = 160 };
     private readonly Button _refreshDevices = new();
     private readonly Button _revokeDevice = new();
-    private readonly TextBox _newDocument = new() { PlaceholderText = "Notes/new.md" };
-    private readonly ListBox _documents = new() { MaxHeight = 240 };
-    private readonly ListBox _historyItems = new() { MaxHeight = 160 };
-    private readonly TextBlock _historyStatus = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly Button _loadHistory = new();
-    private readonly Button _restoreHistory = new();
-    private readonly TextBox _editor = new() { AcceptsReturn = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+    private readonly TextBox _newDocument = new() { Name = "newDocument", PlaceholderText = "Notes/new.md" };
+    private readonly ListBox _documents = new() { Name = "documents", MaxHeight = 240 };
+    private readonly ListBox _historyItems = new() { Name = "historyItems", MaxHeight = 160 };
+    private readonly TextBlock _historyStatus = new() { Name = "historyStatus", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+    private readonly Button _loadHistory = new() { Name = "loadHistory" };
+    private readonly Button _restoreHistory = new() { Name = "restoreHistory" };
+    private readonly TextBox _restoreDestination = new() { Name = "restoreDestination" };
+    private readonly Button _browseRestoreDestination = new();
+    private readonly TextBox _editor = new() { Name = "editor", AcceptsReturn = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap,
         MinHeight = 180, MaxHeight = 500 };
     private readonly Button _listDocuments = new();
-    private readonly Button _openDocument = new();
-    private readonly Button _saveDocument = new();
-    private readonly Button _previewDocument = new();
-    private readonly ContentControl _previewContent = new();
+    private readonly Button _openDocument = new() { Name = "openDocument" };
+    private readonly Button _saveDocument = new() { Name = "saveDocument" };
+    private readonly Button _previewDocument = new() { Name = "previewDocument" };
+    private readonly ContentControl _previewContent = new() { Name = "previewContent" };
     private readonly TextBlock _mailStatus = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly Button _createMail = new();
     private readonly Button _refreshMail = new();
@@ -374,21 +376,30 @@ public sealed class AccountView : UserControl
             }
             _historyItems.ItemsSource = items;
         });
+        _browseRestoreDestination.Click += async (_, _) => await ExecuteAsync(async () =>
+        {
+            var top = TopLevel.GetTopLevel(this) ?? throw new InvalidOperationException("No desktop window.");
+            var selection = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions {
+                Title = T("Folder do odzyskania historii", "Choose restoration directory"),
+                AllowMultiple = false
+            });
+            var path = selection.FirstOrDefault()?.TryGetLocalPath();
+            if (!string.IsNullOrEmpty(path)) _restoreDestination.Text = path;
+        });
         _restoreHistory.Click += async (_, _) => await ExecuteAsync(async () =>
         {
             if (_sync is null) return;
             string value = _historyItems.SelectedItem as string ??
                 throw new InvalidOperationException("Select a historical Git revision.");
             string sha = value.Split(" | ", 2, StringSplitOptions.None)[0];
-            var top = TopLevel.GetTopLevel(this) ??
-                throw new InvalidOperationException("No desktop window.");
-            var selection = await top.StorageProvider.OpenFolderPickerAsync(
-                new FolderPickerOpenOptions {
-                    Title = T("Folder do odzyskania historii", "Choose restoration directory"),
-                    AllowMultiple = false
-                });
-            string dir = selection.FirstOrDefault()?.TryGetLocalPath() ?? "";
-            if (string.IsNullOrWhiteSpace(dir)) return;
+            if (string.IsNullOrWhiteSpace(_restoreDestination.Text))
+                throw new InvalidOperationException(T("Wybierz osobny folder odzyskiwania.", "Choose a separate restoration directory."));
+            var dir = Path.GetFullPath(_restoreDestination.Text);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (_pairedPath is not null &&
+                (Path.TrimEndingDirectorySeparator(dir).Equals(Path.TrimEndingDirectorySeparator(_pairedPath), comparison) ||
+                dir.StartsWith(Path.TrimEndingDirectorySeparator(_pairedPath) + Path.DirectorySeparatorChar, comparison)))
+                throw new InvalidOperationException(T("Odzyskaj poza synchronizowanym folderem.", "Restore outside the synchronized folder."));
             string restored = await _sync.RestoreSnapshotAsync(_api, sha, dir);
             _historyStatus.Text = T("Odzyskano zaszyfrowaną historię do: ",
                 "History decrypted locally into: ") + restored;
@@ -445,7 +456,8 @@ public sealed class AccountView : UserControl
                 _refreshDevices, _devices, _revokeDevice);
             _notesTab.Content = Panel(_listDocuments, _documents, _openDocument, _newNote,
                 _newDocument, _editor, _saveDocument, _previewDocument, _previewContent);
-            _historyTab.Content = Panel(_loadHistory, _historyItems, _restoreHistory, _historyStatus);
+            _historyTab.Content = Panel(_loadHistory, _historyItems, _restoreDestination,
+                _browseRestoreDestination, _restoreHistory, _historyStatus);
             _mailTab.Content = Panel(new TextBlock { Text =
                 "SMTP briefly sees plaintext before encrypting to the trusted device. Keep your private key backup.",
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap },
@@ -539,6 +551,8 @@ public sealed class AccountView : UserControl
         _importRecovery.Content = T("Odblokuj / potwierdź sejf kodem z niezależnej kopii", "Unlock / confirm vault using code from independent backup");
         _loadHistory.Content = T("Pokaż zapisane wersje Git", "List historical revisions");
         _restoreHistory.Content = T("Odszyfruj wybraną wersję lokalnie", "Restore selected version locally");
+        _restoreDestination.PlaceholderText = T("Osobny folder odzyskiwania", "Separate restoration directory");
+        _browseRestoreDestination.Content = T("Wybierz folder odzyskiwania", "Choose restoration directory");
         _createMail.Content = T("Utwórz adres lub dodaj klucz tego urządzenia",
             "Create forwarding address or add this device's key");
         _refreshMail.Content = T("Sprawdź adres i kolejkę wiadomości", "Check address and pending mail");

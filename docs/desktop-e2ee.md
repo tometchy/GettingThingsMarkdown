@@ -58,6 +58,10 @@ restore support. Restore now checks Git blob hashes and refuses duplicate file p
 native decrypt is stopped before cleanup. The disposable OwnerPreviewSmoke
 CI harness calls the actual desktop engine, account API and Markdown workspace,
 verifies two Git revisions and restores both in a clean account profile.
-New CI pending; the Avalonia browse/restore UI is not exercised by this harness.
+CI 47364263756 (head 0e517f5c) 7/7, real native history restore passed.
+A separate X11/Avalonia routed-control scenario now covers registration, clipboard,
+wrong-code gate, pairing, editor/preview, fresh login and history restore. Native
+bundle/window startup is exercised on x64/ARM64 in the new matrix; CI pending.
+System folder chooser and actual owner hardware/rootless environment are not tested by this harness.
 
 Desktop preview navigation: Account, Sync, Notes, History and Mail tabs. Pairing opens the selected workspace. New note saves never replace an existing file; editing checks the opened text before rename and refuses externally changed files. Reopen or save under a different name. The check is not a filesystem-wide transaction. Window close waits for the current operation to finish and stops the embedded daemon; forced process termination is not a recovery guarantee.

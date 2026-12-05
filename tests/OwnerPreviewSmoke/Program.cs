@@ -8,6 +8,11 @@ using GettingThingsMarkdown.Client.Shared;
 if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
     throw new InvalidOperationException("owner_preview_smoke_ci_only");
 ApiConfiguration.BaseAddress = new Uri("http://127.0.0.1:5080/");
+if (args.Contains("--gui"))
+{
+    GuiSmoke.Run();
+    return;
+}
 Environment.SetEnvironmentVariable("GTM_LOCAL_KIND_PREVIEW", "1");
 using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(8));
 var ct = timeout.Token;
