@@ -13,6 +13,8 @@ Stage 2 in progress: shared account email canonicalization and DNS-compatible HM
 
 Stage 2 billing increment: webhook queries the current Stripe subscription and paid invoice, checks owner/customer/subscription/price, rejects conflicts, leaves failed lookups retryable, and ignores one-off invoices. BillingFlowTests now exercises signed wrong-owner/customer, delayed cancellation events, old/new invoice reference forms and failed lookup/retry using the fake transport. Tests added, CI pending. SQLite transaction is preview-only; dual Git CAS, periodic reconciliation, real Stripe sandbox and cross-provider behavior remain open.
 
+Stage 2 SMTP: existing private writer now finishes earlier partial replication before new mail; exact remote and local ref equality is required before ACK, divergence/remote-only blocks. Pending count and 512 MiB current-tree queue cap plus physical Git reserve are independent of subscriber main limit; retry remains idempotent. Local real-Git regression tests cover failed push, unavailable B, retry, queue count/size, full plan quota and divergent B. CI pending. No claim of production fencing, independent watermark, cleanup after dual import or final cost.
+
 ## Newly hardened, but still not production redundancy
 
 - [x] Gitea reader is a separate, unprivileged collaborator. Only Sync holds

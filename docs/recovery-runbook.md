@@ -352,6 +352,10 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
+### SMTP: rozbieżność ref lub pełna kolejka (development)
+
+W środowisku testowym po bezpiecznym zatrzymaniu writerów sprawdź `git --git-dir "$SYNC_REPO" rev-parse --verify refs/heads/gtm-mail` oraz odpowiednik dla `$HISTORY_REPO`. Brak ref po obu stronach oznacza pusty transport; brak ref tylko w A lub rozbieżność wymagają diagnozy, nie force push. Porównaj `git --git-dir "$SYNC_REPO" merge-base --is-ancestor "$B_HEAD" "$A_HEAD"` (kod 0 oznacza B przodkiem A, 1 rozbieżność, >1 błąd). Nie uruchamiaj samodzielnie naprawy. Writer potwierdza exact dual ref, a nie sam exit code push. HTTP 507: sprawdź limit liczby/rozmiaru kolejki oraz wolne miejsce Git; 429: limit dobowy; 503: niedostępność lub rozbieżność kopii. W CI `python3 tests/integration/git-mail-writer.py` używa tylko tymczasowych repo. Retry tego samego maila nie przyjmuje ponownie ciphertext. Nie czyść obiektów ręcznie; bezpieczny cleanup po dual import pozostaje obowiązkowy i nieukończony.
+
 ## 12. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
