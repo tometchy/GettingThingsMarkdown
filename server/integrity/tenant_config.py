@@ -78,16 +78,19 @@ def validate_account(value):
                   "verificationExpiresUnix", "verificationSentUnix", "giftQuotaExpiresUnix",
                   "historyHoldUntilUnix", "paidUntilUnix"):
         n = value[field]
-        require((n is None and field not in ("createdUnix", "trialUntilUnix"))
+        require((n is None and field != "createdUnix")
                 or (type(n) is int and 0 < n <= 253402300799), "config_invalid_account_time")
-    require(value["trialUntilUnix"] >= value["createdUnix"], "config_invalid_account_trial")
+    verified, trial = value["emailVerifiedUnix"], value["trialUntilUnix"]
+    require((verified is None and trial is None)
+            or (verified is not None and trial is not None
+                and value["createdUnix"] <= verified < trial), "config_invalid_account_trial")
     token = value["verificationTokenHash"]
     expires = value["verificationExpiresUnix"]
     sent = value["verificationSentUnix"]
     require((token is None and expires is None)
             or (value["emailVerifiedUnix"] is None and isinstance(token, str)
                 and re.fullmatch(r"[0-9A-F]{64}", token)
-                and sent is not None and expires is not None and sent < expires),
+                and sent is not None and expires is not None and value["createdUnix"] <= sent < expires),
             "config_invalid_verification_state")
     gift = value["giftQuotaGiB"]
     require(type(gift) is int and 0 <= gift <= 1024

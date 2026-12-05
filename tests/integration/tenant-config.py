@@ -98,7 +98,7 @@ class Tests(unittest.TestCase):
         hashed = base64.b64encode(b"\x01" + struct.pack(">III", 2, 100000, 16)
                                   + secrets.token_bytes(48)).decode()
         return dict(email="User+tag@example.test", passwordHash=hashed, plan="basic",
-                    createdUnix=123456, trialUntilUnix=123456, emailVerifiedUnix=None,
+                    createdUnix=123456, trialUntilUnix=None, emailVerifiedUnix=None,
                     verificationTokenHash="A" * 64, verificationExpiresUnix=123999,
                     verificationSentUnix=123456, giftQuotaGiB=0, giftQuotaExpiresUnix=None,
                     historyHoldUntilUnix=None, paidUntilUnix=None, stripeCustomerId=None,
@@ -159,6 +159,12 @@ class Tests(unittest.TestCase):
                         dict(account, createdUnix=True),
                         dict(account, stripeSubscriptionId="sub_123"),
                         dict(account, emailVerifiedUnix=123500),
+                        dict(account, trialUntilUnix=123456),
+                        dict(account, emailVerifiedUnix=123455, trialUntilUnix=2720000,
+                             verificationTokenHash=None, verificationExpiresUnix=None),
+                        dict(account, emailVerifiedUnix=123500, trialUntilUnix=123500,
+                             verificationTokenHash=None, verificationExpiresUnix=None),
+                        dict(account, verificationSentUnix=123455),
                         dict(account, folderPassword="user-secret")):
             with self.subTest(fields=sorted(changed)):
                 with self.assertRaises(RecoveryError):

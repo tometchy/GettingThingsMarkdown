@@ -239,23 +239,8 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
     var now = clock.GetUtcNow();
     bool longTrial = app.Environment.IsDevelopment() &&
         builder.Configuration.GetValue<bool>("GTM_DEV_LONG_TRIAL");
-    var account = new Account
-    {
-        Email = email, Plan = plan, CreatedUtc = now,
-        EmailVerifiedUtc = app.Environment.IsDevelopment() ? now : null,
-        TrialUntilUtc = app.Environment.IsDevelopment()
-            ? TrialPolicy.NewTrialEnd(now, true, longTrial)
-            : DateTimeOffset.MinValue
-    };
-    string? verificationToken = null;
-    if (account.EmailVerifiedUtc is null)
-    {
-        verificationToken = EmailVerificationService.NewToken();
-        account.VerificationTokenHash = EmailVerificationService.Hash(verificationToken);
-        account.VerificationExpiresUtc = now.AddHours(24);
-        account.VerificationSentUtc = now;
-    }
-    account.PasswordHash = hasher.HashPassword(account, input.Password);
+    var (account, verificationToken) = AccountRegistration.Create(Guid.NewGuid(), email, plan,
+        input.Password, now, app.Environment.IsDevelopment(), longTrial, hasher);
     db.Accounts.Add(account);
     try { await db.SaveChangesAsync(ct); }
     catch (DbUpdateException) { return Results.Conflict(new { error = "Account already exists." }); }
@@ -280,14 +265,8 @@ app.MapGet("/api/auth/verify-email", async (string email, string token,
     if (normalized is null) return Results.BadRequest(new { error = "Link expired or invalid." });
     var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == normalized, ct);
     var now = clock.GetUtcNow();
-    if (account is null || account.EmailVerifiedUtc is not null ||
-        account.VerificationTokenHash is null || account.VerificationExpiresUtc <= now ||
-        !EmailVerificationService.Matches(token, account.VerificationTokenHash))
+    if (account is null || !AccountRegistration.TryVerify(account, token, now))
         return Results.BadRequest(new { error = "Link expired or invalid." });
-    account.EmailVerifiedUtc = now;
-    account.TrialUntilUtc = TrialPolicy.NewTrialEnd(now, false, false);
-    account.VerificationTokenHash = null;
-    account.VerificationExpiresUtc = null;
     await db.SaveChangesAsync(ct);
     return Results.Redirect("/app/?verified=1");
 }).RequireRateLimiting("auth");
@@ -303,10 +282,7 @@ app.MapPost("/api/auth/resend-verification", async (ResendVerificationRequest re
     var now = clock.GetUtcNow();
     if (account.VerificationSentUtc is { } last && now - last < TimeSpan.FromMinutes(10))
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
-    var token = EmailVerificationService.NewToken();
-    account.VerificationTokenHash = EmailVerificationService.Hash(token);
-    account.VerificationExpiresUtc = now.AddHours(24);
-    account.VerificationSentUtc = now;
+    var token = AccountRegistration.IssueVerification(account, now);
     await db.SaveChangesAsync(ct);
     try { await emailer.SendAsync(account.Email, token, ct); }
     catch (Exception) { return Results.Problem("Verification mail unavailable.", statusCode: 503); }
