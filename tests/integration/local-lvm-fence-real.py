@@ -20,6 +20,10 @@ import local_lvm_fence as f
 import lvm_mount_binding as binding
 import stage_mount_guard as stage_guard
 import stage_runner
+import account_host
+from account_alias import derive_alias
+from recovery_crypto import verify
+import shutil
 import sync_startup
 from controller import inventory as storage_inventory
 from recovery_crypto import RecoveryError, digest, sign
@@ -208,6 +212,52 @@ def main():
                 reject(verify_pair,"staging_live_mount_alias")
             finally:
                 run("umount",str(alias))
+            # Initialize the actual final Git path on a disposable whole LV.
+            # The native binder and admission are tested in the kind job;
+            # only API reservation/allocation and CRI are synthetic here.
+            replica_key, replica_pub = root/"replica-key", root/"replica-public"
+            run("openssl","genpkey","-algorithm","ED25519","-out",str(replica_key))
+            run("openssl","pkey","-in",str(replica_key),"-pubout","-out",str(replica_pub))
+            alias_value = derive_alias("ci@example.invalid", b"a"*32)
+            host_cfg = {"tenant":tenant,"alias":alias_value,"role":"sync","storageClass":"repair",
+                        "clouds":{"sync":"a","history":"b"},
+                        "requests":{"sync-data":1,"history-data":1},
+                        "volumes":{"sync-data":{k:v for k,v in live_cfg.items() if k!="incident"}},
+                        "sourceUrl":"https://sync.example.invalid/"+tenant+"/repo.git"}
+            class AccountWitness:
+                def call(self,request):
+                    assert request=={"action":"alias-status","alias":alias_value}
+                    return {"tenant":tenant,"state":"pending","expiresUnix":now+900,
+                            "routingAllowed":False}
+            host_result = {"state":"allocated","activationAllowed":False,
+                           "bindings":{"sync-data":{"pvcUid":live_pvc,"pvUid":live_cfg["pvUid"],
+                                      "nodeUid":node_uid,"cloud":"a"}}}
+            def account_sign(cri=Cri(),config=host_cfg):
+                with patch.object(account_host,"reconcile",return_value=host_result):
+                    return account_host.enroll_role(PairKube(),AccountWitness(),storage,config,
+                        backend,cri,cfg["machineId"],key,replica_pub,clock=lambda:now)
+            proof=account_sign()
+            claim=verify(proof,public)
+            assert claim["kind"]=="account_repo_allocation" and claim["emptyBareGit"]
+            assert claim["writersAbsent"] and claim["pvcUid"]==live_pvc and claim["nodeUid"]==node_uid
+            assert claim["role"]=="sync" and claim["alias"]==alias_value
+            repo=live_mount/"git"
+            assert run("git","--git-dir="+str(repo),"rev-parse","--is-bare-repository").stdout.strip()==b"true"
+            assert repo.stat().st_uid==1000
+            assert account_sign()==proof
+            class BusyCri:
+                def list(self):
+                    return [{"id":"a"*64,"metadata":{"namespace":tenant}}], []
+            reject(lambda:account_sign(BusyCri()),"account_runtime_writer_present")
+            reject(lambda:account_sign(config={**host_cfg,"volumes":{"sync-data":{
+                **host_cfg["volumes"]["sync-data"],"pvUid":uid()}}}),"account_host_binding_mismatch")
+            (repo/"objects"/"info"/"alternates").write_text("/tmp/unsafe\n")
+            reject(account_sign,"account_volume_not_empty")
+            (repo/"objects"/"info"/"alternates").unlink()
+            # Clean only the fixture repo so the existing paired tests keep
+            # their fresh live volume semantics.
+            shutil.rmtree(repo)
+            print("PASS: actual final bare Git on LVM and host authority signature; dirty repo, CRI and binding rejected.",flush=True)
             # The actual stage runner pins both mount FDs and locks. Use
             # synthetic recorded receipt/restore boundary, not tenant data.
             attempt=mount/"ci-op-1"

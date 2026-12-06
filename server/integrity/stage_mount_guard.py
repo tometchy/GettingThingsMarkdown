@@ -16,12 +16,12 @@ from startup_mounts import mount_entries
 from repair_allocator import reconcile as inspect_allocation
 
 
-def configuration(value):
+def volume_configuration(value):
     require(isinstance(value, dict) and set(value) == {
-        "tenant", "role", "incident", "machineId", "nodeName", "pvName", "pvUid",
+        "tenant", "role", "machineId", "nodeName", "pvName", "pvUid",
         "pvcUid", "mount", "vgName", "vgUuid", "lvUuid"}, "invalid_stage_binding_inventory")
     require(isinstance(value["tenant"], str) and TENANT.fullmatch(value["tenant"])
-            and value["role"] in ROLES and identifier(value["incident"])
+            and value["role"] in ROLES
             and isinstance(value["machineId"], str) and MACHINE.fullmatch(value["machineId"])
             and name(value["nodeName"]) and name(value["pvName"])
             and all(isinstance(value[k], str) and UID.fullmatch(value[k]) for k in ("pvUid", "pvcUid"))
@@ -29,6 +29,12 @@ def configuration(value):
             and all(isinstance(value[k], str) and LVM_UUID.fullmatch(value[k]) for k in ("vgUuid", "lvUuid"))
             and isinstance(value["mount"], str) and Path(value["mount"]).is_absolute()
             and Path(value["mount"]) != Path("/"), "invalid_stage_binding_inventory")
+    return value
+
+
+def configuration(value):
+    require(isinstance(value, dict) and identifier(value.get("incident")), "invalid_stage_binding_inventory")
+    volume_configuration({k: v for k, v in value.items() if k != "incident"})
     return value
 
 

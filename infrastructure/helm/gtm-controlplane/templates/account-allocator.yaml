@@ -7,6 +7,13 @@ metadata:
   namespace: {{ .Values.namespace | quote }}
 automountServiceAccountToken: false
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gtm-account-host-reader
+  namespace: {{ .Values.namespace | quote }}
+automountServiceAccountToken: false
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -14,7 +21,16 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [namespaces, persistentvolumeclaims]
-    verbs: [get, list, create]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gtm-account-host-reader
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, persistentvolumeclaims]
+    verbs: [get, list]
   - apiGroups: [""]
     resources: [nodes, persistentvolumes, pods]
     verbs: [get, list]
@@ -35,6 +51,22 @@ roleRef:
   kind: ClusterRole
   name: gtm-account-allocator
 subjects:
+  - kind: ServiceAccount
+    name: gtm-account-allocator
+    namespace: {{ .Values.namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gtm-account-host-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gtm-account-host-reader
+subjects:
+  - kind: ServiceAccount
+    name: gtm-account-host-reader
+    namespace: {{ .Values.namespace | quote }}
   - kind: ServiceAccount
     name: gtm-account-allocator
     namespace: {{ .Values.namespace | quote }}
@@ -61,6 +93,9 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: gtm-account-allocator
+    namespace: {{ .Values.namespace | quote }}
+  - kind: ServiceAccount
+    name: gtm-account-host-reader
     namespace: {{ .Values.namespace | quote }}
 ---
 # Until verified writer admission is implemented, a bootstrap namespace

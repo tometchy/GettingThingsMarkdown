@@ -18,6 +18,7 @@ from kube_client import Kube
 
 CLASS = "gtmd-ci-account"
 ACTOR = "system:serviceaccount:gtm-system:gtm-account-allocator"
+HOST = "system:serviceaccount:gtm-system:gtm-account-host-reader"
 POLICIES = ["gtmd-account-bootstrap-namespace", "gtmd-account-bootstrap-no-writers",
             "gtmd-account-bootstrap-claims"]
 
@@ -119,6 +120,9 @@ def main():
              "GTMD account allocator may only create marked namespaces")
         assert k("auth","can-i","patch","pv","--as="+ACTOR,check=False).stdout.strip() == b"no"
         assert k("auth","can-i","create","pods","-n",tenant,"--as="+ACTOR,check=False).stdout.strip() == b"no"
+        for resource in ("namespaces", "persistentvolumeclaims", "pods", "pv", "secrets"):
+            assert k("auth","can-i","create",resource,"--as="+HOST,check=False).stdout.strip() == b"no"
+        assert k("auth","can-i","get","secrets","--as="+HOST,check=False).stdout.strip() == b"no"
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             kc = json.loads(k("config","view","--raw","--minify","-o","json").stdout)["clusters"][0]["cluster"]
@@ -166,6 +170,12 @@ def main():
             assert result["state"] == "allocated" and not result["activationAllowed"]
             assert not result["physicalMountVerified"]
             assert result == reconcile() == reconcile(False)
+            host_token = root/"host-token"
+            host_token.write_bytes(k("-n","gtm-system","create","token","gtm-account-host-reader",
+                                     "--duration=10m").stdout)
+            host_api = Kube(kc["server"],str(ca),str(host_token))
+            assert a.reconcile(host_api,witness,cfg,CLASS,tenant,alias,
+                               {"sync":"a","history":"b"},requests,apply=False) == result
             b = result["bindings"]
             assert b["sync-data"]["pvcUid"] == first_uid
             assert b["sync-data"]["nodeUid"] == b["sync-live"]["nodeUid"] != b["history-data"]["nodeUid"]

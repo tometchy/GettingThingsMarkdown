@@ -97,3 +97,6 @@ Przed każdym ref update sprawdź main i head, CAS. Utrzymuj jeden aktywny
 PR, aktualizuj handoff i checklistę, naprawiaj CI na tej samej gałęzi.
 Nie scalaj etapu 1 tylko dlatego, że launcher lub pojedynczy test działa.
 Etap 1 pozwala zacząć testy wcześniej, ale nie jest ukończonym MVP.
+
+
+**Development — host enrollment finalnego Git (2026-12-06):** account_allocator head f9b448c96b54d9fe6e7101df82d2ce91bfce6972 [CI 47679266223](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47679266223) 9/10 PASS przy kontroli (real kind final claims/admission PASS; images w toku). `account_host.py` używa read-only native allocation, wspólnego guard PV/LV/mount, przypiętego FD/flock, CRI i braku workloadów. Przygotowuje empty bare Git na finalnym LV, podpisuje istniejący account_repo_allocation wyłącznie dla jednej roli, bez prywatnego klucza repliki. Read-only K8s actor, real loop-backed LV/Git/Ed25519 test z fixture API/CRI i kind RBAC test. Instrukcja i kody błędów: docs/recovery-runbook.md. Exact-head CI oczekuje. Zaufany operator utrzymuje admission/izolację hosta; rzeczywiste przygotowanie LV, wywołanie hostów przez koordynator, role-local Git/age na tych mountach, publiczne API, routing i live writer handoff nadal otwarte. Brak nowej stałej usługi/kopii/store, brak zmiany cen, brak deklaracji gotowości produkcyjnej ani zamknięcia bramki etapu 2.
