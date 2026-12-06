@@ -16,7 +16,7 @@ from startup_mounts import mount_entries
 from repair_allocator import reconcile as inspect_allocation
 
 
-def volume_configuration(value):
+def volume_configuration(value, *, allow_unallocated=False):
     require(isinstance(value, dict) and set(value) == {
         "tenant", "role", "machineId", "nodeName", "pvName", "pvUid",
         "pvcUid", "mount", "vgName", "vgUuid", "lvUuid"}, "invalid_stage_binding_inventory")
@@ -26,7 +26,9 @@ def volume_configuration(value):
             and name(value["nodeName"]) and name(value["pvName"])
             and all(isinstance(value[k], str) and UID.fullmatch(value[k]) for k in ("pvUid", "pvcUid"))
             and isinstance(value["vgName"], str) and VG.fullmatch(value["vgName"])
-            and all(isinstance(value[k], str) and LVM_UUID.fullmatch(value[k]) for k in ("vgUuid", "lvUuid"))
+            and isinstance(value["vgUuid"], str) and LVM_UUID.fullmatch(value["vgUuid"])
+            and ((allow_unallocated and value["lvUuid"] is None)
+                 or (isinstance(value["lvUuid"], str) and LVM_UUID.fullmatch(value["lvUuid"])))
             and isinstance(value["mount"], str) and Path(value["mount"]).is_absolute()
             and Path(value["mount"]) != Path("/"), "invalid_stage_binding_inventory")
     return value

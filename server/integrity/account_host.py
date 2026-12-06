@@ -162,7 +162,7 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
         if prepare_volumes and v.get("lvUuid") is None:
             # Validate the closed inventory before any native operation;
             # only the newly discovered LV UUID may be filled locally.
-            volume_configuration({**v,"lvUuid":"000000-0000-0000-0000-0000-0000-0000"})
+            volume_configuration(v,allow_unallocated=True)
             volumes[claim] = dict(v)
             pending.add(claim)
         else:

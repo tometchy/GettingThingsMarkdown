@@ -285,7 +285,7 @@ def main():
                             {**host_cfg,"volumes":{"sync-data":config}},backend,cri,
                             cfg["machineId"],key,replica_pub,clock=lambda:now,prepare_volumes=True)
                 try:
-                    reject(lambda:prepare_sign({**new_cfg,"vgUuid":"000000-0000-0000-0000-0000-0000-0000"}),
+                    reject(lambda:prepare_sign({**new_cfg,"vgUuid":"000000-0000-0000-0000-0000-0000-000000"}),
                            "account_pool_vg_mismatch")
                     reject(lambda:prepare_sign(cri=BusyCri()),"account_runtime_writer_present")
                     assert not (Path("/dev")/vg/("pvc-"+new_pvc)).exists()

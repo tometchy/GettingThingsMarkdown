@@ -4,7 +4,7 @@ Called by account_host under the existing host lock and repeated allocation
 guard. Never format an existing LV, even if an interrupted creation left
 it blank. No removal, forced mount, fallback VG or recovery override.
 """
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import stat
@@ -80,7 +80,12 @@ def prepare_volume(lvm, volume, capacity, guard):
                 "--addtag", "gtmd.role."+v["role"],
                 "--addtag", "gtmd.pvc."+pvc, vg)
         found = inspect_lv()
-    require(len(found) == 1 and Decimal(found[0]["lv_size"]) >= capacity,
+    require(len(found) == 1, "account_lv_size_or_segments_mismatch")
+    try:
+        actual_size = Decimal(found[0]["lv_size"])
+    except InvalidOperation:
+        require(False,"account_lv_size_or_segments_mismatch")
+    require(actual_size.is_finite() and actual_size >= capacity,
             "account_lv_size_or_segments_mismatch")
     v["lvUuid"] = found[0]["lv_uuid"]
     from stage_mount_guard import volume_configuration
