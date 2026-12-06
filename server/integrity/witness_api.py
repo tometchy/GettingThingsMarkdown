@@ -35,7 +35,7 @@ def dispatch(witness, data):
     tenant = data["tenant"]
     operation = data.get("action")
     base = {"tenant", "action"}
-    fields = {"status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
+    fields = {"account-enroll": {"alias", "allocations"}, "status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
               "anchor": {"sync", "history"},
               "frozen-anchor-challenge": set(),
               "frozen-anchor-commit": {"challenge","sync","history","expectedRefsDigest"},
@@ -58,6 +58,9 @@ def dispatch(witness, data):
         expected = expected | {"targetLivePvcUid"}
         require(data["targetLivePvcUid"] is not None, "invalid_live_repair_target")
     require(set(data) == expected, "invalid_request_fields")
+    if operation == "account-enroll":
+        from account_enrollment import enroll
+        return enroll(witness, tenant, data["alias"], data["allocations"])
     if operation in RETENTION_ACTIONS:
         from retention_protection import open_intent,cancel_intent,intent_status,extend_incident,HOLD_ID,PATH_DIGEST
         if operation=="retention-incident-extend":
@@ -248,6 +251,7 @@ def main():
     backend.add_argument("--state-dir")
     backend.add_argument("--etcd-config")
     p.add_argument("--watermark-dir", help="Independent durable directory for etcd rollback protection")
+    p.add_argument("--account-enrollment-config", help="Pinned independent allocation authorities")
     p.add_argument("--allow-unwatermarked-development", action="store_true",
                    help="Explicitly unsafe etcd development mode only")
     p.add_argument("--coordinator-fingerprint", action="append", required=True)
@@ -268,7 +272,10 @@ def main():
         store = WatermarkedStore(store, args.watermark_dir)
     require(not args.alias_client_fingerprint or bool(args.watermark_dir),
             "alias_requires_watermarked_quorum")
-    w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
+    from account_enrollment import authorities
+    enrollment = authorities(args.account_enrollment_config, args.key) if args.account_enrollment_config else None
+    w = Witness(args.state_dir, config(args.config, args.key, allow_empty=enrollment is not None),
+                args.key, store=store, account_authorities=enrollment)
     tls = tls_context(args.cert, args.tls_key, args.client_ca)
     with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint),
                      set(args.alias_client_fingerprint)) as server:

@@ -63,7 +63,7 @@ def view(witness, alias, raw):
     # This is a projection of the SAME watermarked tenant state, not a
     # second mutable alias/account authority. Unknown or absent enrollment
     # remains pending; a rollback or corrupt enrolled state fails closed.
-    if value["tenant"] in witness.cfg:
+    if value["tenant"] in witness.cfg or witness.account_authorities is not None:
         raw_state, _ = store_for(witness).read(value["tenant"])
         if raw_state is not None:
             tenant_state = witness.parse_state(raw_state, value["tenant"])

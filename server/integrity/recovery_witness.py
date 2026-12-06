@@ -106,7 +106,7 @@ def advance_account_watermark(w, state, manifest, sync, history):
                                       "recordDigest": a["recordDigest"]}, w.key)
 
 
-def config(path, witness_key):
+def config(path, witness_key, *, allow_empty=False):
     data = decode(read(path))
     require(isinstance(data, dict) and set(data) == {"tenants"}, "invalid_config")
     witness_fp = fingerprint(witness_key, True)
@@ -128,12 +128,12 @@ def config(path, witness_key):
             fps.add(fp)
             clouds.add(entry["cloud"])
             result[tenant][role] = {**entry, "publicKey": key, "fingerprint": fp}
-    require(bool(result), "empty_config")
+    require(bool(result) or allow_empty, "empty_config")
     return result
 
 
 class Witness:
-    def __init__(self, root, cfg, key, clock=time.time, store=None):
+    def __init__(self, root, cfg, key, clock=time.time, store=None, *, account_authorities=None):
         self.store = store
         if store is None:
             self.root = Path(root)
@@ -144,18 +144,34 @@ class Witness:
         else:
             require(root is None, "ambiguous_witness_backend")
         self.cfg, self.key, self.clock = cfg, key, clock
+        self.account_authorities = account_authorities
+        if account_authorities is not None:
+            from witness_watermark import WatermarkedStore
+            require(isinstance(store, WatermarkedStore), "account_enrollment_requires_watermarked_quorum")
 
     def now(self):
         return int(self.clock())
 
-    def trust_digest(self, tenant):
+    def trust(self, tenant, state=None):
+        if tenant in self.cfg:
+            require(state is None or state.get("accountEnrollment") is None,
+                    "account_enrollment_static_config_conflict")
+            return self.cfg[tenant]
+        require(self.account_authorities is not None, "unknown_tenant")
+        if state is None:
+            state = self.status(tenant)
+        from account_enrollment import trust
+        return trust(self, tenant, state)
+
+    def trust_digest(self, tenant, state=None, *, trust=None):
+        entries = self.trust(tenant, state) if trust is None else trust
         return digest({role: {k: entry[k] for k in ('cloud', 'sourceUrl', 'fingerprint')}
-                       for role, entry in self.cfg[tenant].items()})
+                       for role, entry in entries.items()})
 
     def parse_state(self, raw, tenant):
         state = verify(decode(raw), self.key, private=True)
         require(isinstance(state, dict) and state.get('schema') == 1 and state.get('tenant') == tenant
-                and state.get('trustDigest') == self.trust_digest(tenant), 'invalid_witness_state_or_trust_change')
+                and state.get('trustDigest') == self.trust_digest(tenant, state), 'invalid_witness_state_or_trust_change')
         if state.get("providerHandoff") is not None:
             h=verify(state["providerHandoff"],self.key,private=True)
             require(h["kind"]=="provider_trust_handoff" and h["tenant"]==tenant
@@ -182,15 +198,17 @@ class Witness:
     def read_state(self, path, tenant):
         return self.parse_state(read(path), tenant)
 
-    def genesis(self, tenant):
+    def genesis(self, tenant, *, trust=None):
         return {"schema": 1, "tenant": tenant, "generation": 0,
-                "trustDigest": self.trust_digest(tenant),
+                "trustDigest": self.trust_digest(tenant, trust=trust),
                 "refs": {}, "anchorDigest": None, "challenge": None,
                 "repair": None, "lastClosedRepair": None, "revision": 0}
 
     @contextlib.contextmanager
     def transaction(self, tenant, initialize=False):
-        require(tenant in self.cfg and TENANT.fullmatch(tenant), "unknown_tenant")
+        require(TENANT.fullmatch(tenant) and (tenant in self.cfg or self.account_authorities is not None),
+                "unknown_tenant")
+        require(not initialize or tenant in self.cfg, "account_dynamic_enrollment_required")
         if self.store is not None:
             raw, revision = self.store.read(tenant)
             require((raw is None) == initialize, "witness_state_missing_or_already_initialized")
@@ -256,7 +274,8 @@ class Witness:
 
     def status(self, tenant):
         # Read with same lock; no state-changing command required.
-        require(tenant in self.cfg and TENANT.fullmatch(tenant), "unknown_tenant")
+        require(TENANT.fullmatch(tenant) and (tenant in self.cfg or self.account_authorities is not None),
+                "unknown_tenant")
         if self.store is not None:
             raw, _ = self.store.read(tenant)
             require(raw is not None, "witness_state_missing")
@@ -271,6 +290,22 @@ class Witness:
             now = self.now()
             require(kind in ("anchor", "repair"), "invalid_challenge_kind")
             active = s["challenge"]
+            # Exact account retries recover the original challenge; never
+            # replace an active challenge or prolong the alias deadline.
+            enrollment = s.get("accountEnrollment")
+            if enrollment is not None and s.get("writerFence") is None:
+                require(kind == "anchor" and alias == enrollment["alias"],
+                        "account_enrollment_requires_alias_challenge")
+            if active is not None and active["expiresUnix"] > now and alias is not None:
+                require(kind == "anchor" and target_role is None and target_pvc is None
+                        and active.get("alias") == alias and s.get("writerFence") is None,
+                        "challenge_already_active")
+                from account_alias import status
+                reservation = status(self, alias)
+                require(reservation.get("tenant") == tenant
+                        and reservation["state"] == ("pending" if s["generation"] == 0 else "bound"),
+                        "account_reservation_or_enrollment_changed")
+                return sign(active, self.key)
             require(active is None or active["expiresUnix"] <= now, "challenge_already_active")
             require(s["repair"] is None, "repair_already_active")
             if kind == "repair":
@@ -308,7 +343,7 @@ class Witness:
     def evidence(self, s, role, envelope):
         challenge = s["challenge"]
         require(challenge is not None and self.now() < challenge["expiresUnix"], "challenge_expired")
-        entry = self.cfg[s["tenant"]][role]
+        entry = self.trust(s["tenant"], s)[role]
         data = verify(envelope, entry["publicKey"])
         fields = {"schema", "kind", "tenant", "role", "cloud",
                   "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}
@@ -403,7 +438,7 @@ class Witness:
                 t = repair["ticket"]
             else:
                 repair["attempt"] += 1
-                a, b = self.cfg[tenant][repair["sourceRole"]], self.cfg[tenant][repair["targetRole"]]
+                a, b = self.trust(tenant, s)[repair["sourceRole"]], self.trust(tenant, s)[repair["targetRole"]]
                 t = {"schema": 1, "operation": operation + "-" + str(repair["attempt"]), "tenant": tenant,
                      "generation": s["generation"], "issuedUnix": now, "expiresUnix": now + TICKET_TTL,
                      "sourceRole": repair["sourceRole"], "sourceCloud": a["cloud"], "sourceUrl": a["sourceUrl"],
@@ -420,7 +455,7 @@ class Witness:
             require(repair and repair["operation"] == operation and repair["state"] in ("ticket_issued", "staged_verified"),
                     "no_active_ticket")
             t = repair["ticket"]
-            data = verify(envelope, self.cfg[tenant][repair["targetRole"]]["publicKey"])
+            data = verify(envelope, self.trust(tenant, s)[repair["targetRole"]]["publicKey"])
             expected = {"schema": 1, "operation": t["operation"], "tenant": tenant,
                         "generation": t["generation"], "targetPvcUid": t["targetPvcUid"],
                         "ticketSha256": hashlib.sha256(canonical(t)).hexdigest(),
@@ -444,7 +479,7 @@ class Witness:
                     "no_active_ticket")
             ticket = repair["ticket"]
             require(ticket and self.now() >= ticket["expiresUnix"], "ticket_still_valid")
-            data = verify(envelope, self.cfg[tenant][repair["targetRole"]]["publicKey"])
+            data = verify(envelope, self.trust(tenant, s)[repair["targetRole"]]["publicKey"])
             expected = {"schema": 1, "kind": "attempt_retired", "operation": ticket["operation"],
                         "tenant": tenant, "generation": s["generation"],
                         "targetPvcUid": ticket["targetPvcUid"],
@@ -483,6 +518,7 @@ def main():
     backend.add_argument("--state-dir")
     backend.add_argument("--etcd-config")
     p.add_argument("--watermark-dir", help="Independent durable directory for etcd rollback protection")
+    p.add_argument("--account-enrollment-config", help="Pinned independent allocation authorities")
     p.add_argument("--allow-unwatermarked-development", action="store_true",
                    help="Explicitly unsafe etcd development mode only")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -545,7 +581,10 @@ def main():
             require(store is not None, "watermark_requires_etcd")
             from witness_watermark import WatermarkedStore
             store = WatermarkedStore(store, args.watermark_dir)
-        w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
+        from account_enrollment import authorities
+        enrollment = authorities(args.account_enrollment_config, args.key) if args.account_enrollment_config else None
+        w = Witness(args.state_dir, config(args.config, args.key, allow_empty=enrollment is not None),
+                    args.key, store=store, account_authorities=enrollment)
         tenant = args.tenant
         if args.cmd == "initialize":
             result = w.initialize(tenant)

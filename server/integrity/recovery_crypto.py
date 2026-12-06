@@ -61,6 +61,12 @@ def run(*args):
 
 
 def public_der(key, private=False):
+    # Dynamic tenant trust stores only canonical Ed25519 public DER inside
+    # the existing signed witness record, never a private key or key file.
+    if isinstance(key, bytes):
+        if private or len(key) != 44 or not key.startswith(PREFIX):
+            raise RecoveryError("expected_ed25519_key")
+        return key
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "key"
         p.write_bytes(read(key, 4096))
