@@ -16,7 +16,7 @@ import tempfile
 
 from recovery_crypto import RecoveryError, canonical, decode
 
-TENANT = re.compile(r"gtm-[0-9a-f]{32}\Z")
+from witness_etcd import COORDINATION_KEY
 MAX_STATE = 512 * 1024
 MAX_RECORD = 2 * MAX_STATE
 HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -47,7 +47,7 @@ class WatermarkedStore:
 
     @contextlib.contextmanager
     def locked(self, tenant):
-        require(isinstance(tenant, str) and TENANT.fullmatch(tenant), "invalid_watermark_tenant")
+        require(isinstance(tenant, str) and COORDINATION_KEY.fullmatch(tenant), "invalid_watermark_tenant")
         fd = os.open(self.root/(tenant+".lock"),
                      os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC, 0o600)
         try:

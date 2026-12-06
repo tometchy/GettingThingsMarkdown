@@ -25,7 +25,6 @@ public sealed class BillingFlowTests
         var settings = new Dictionary<string, string?>
         {
             ["GTM_DB"] = "Data Source=" + Path.Combine(root, "accounts.db"),
-            ["GTM_PROVISIONING_DB"] = "Data Source=" + Path.Combine(root, "provisioning.db"),
             ["GTM_JWT_SECRET"] = "test-only-signing-secret-with-over-32-characters",
             ["GTM_KUBE_ENABLED"] = "false",
             ["GTM_DEV_LONG_TRIAL"] = "false",
@@ -67,6 +66,7 @@ public sealed class BillingFlowTests
             const string customer = "cus_fixture";
             const string subscription = "sub_fixture";
             var metadata = new { gtm_account_id = login.Account.Id.ToString() };
+            transport.SetSubscription(subscription, customer, login.Account.Id, "active");
             var checkoutEvent = new { customer, subscription, client_reference_id = login.Account.Id.ToString() };
             using var completed = await Event(client, "evt_checkout", "checkout.session.completed", checkoutEvent);
             Assert.Equal(HttpStatusCode.OK, completed.StatusCode);
@@ -89,6 +89,30 @@ public sealed class BillingFlowTests
             Assert.Equal("paid", account.Entitlement);
             Assert.Equal("plus", account.Plan);
             Assert.Equal(75L * 1024 * 1024 * 1024, account.QuotaBytes);
+            // Signed events are notifications; conflicting UUID/customer and
+            // invoices for other subscriptions must never mutate this account.
+            using var wrongOwner = await Event(client, "evt_wrong_owner", "customer.subscription.updated",
+                new { id = subscription, customer, metadata = new { gtm_account_id = Guid.NewGuid().ToString() } });
+            Assert.Equal(HttpStatusCode.Conflict, wrongOwner.StatusCode);
+            using var wrongCustomer = await Event(client, "evt_wrong_customer", "customer.subscription.updated",
+                new { id = subscription, customer = "cus_other", metadata });
+            Assert.Equal(HttpStatusCode.Conflict, wrongCustomer.StatusCode);
+            using var oneOffInvoice = await Event(client, "evt_oneoff", "invoice.payment_failed", new { customer });
+            Assert.Equal(HttpStatusCode.OK, oneOffInvoice.StatusCode);
+            using var otherInvoice = await Event(client, "evt_other", "invoice.paid",
+                new { customer, subscription = "sub_unknown" });
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, otherInvoice.StatusCode);
+            Assert.Equal("paid", (await Current()).Entitlement);
+            // Simulate transient lookup failure; same event ID must be retryable.
+            transport.FailLookup = true;
+            using var unavailable = await Event(client, "evt_retry", "invoice.payment_failed",
+                new { customer, subscription });
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+            transport.FailLookup = false;
+            using var retry = await Event(client, "evt_retry", "invoice.payment_failed",
+                new { customer, subscription });
+            Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+            Assert.Equal("paid", (await Current()).Entitlement);
             using var duplicate = await Event(client, "evt_sub", "customer.subscription.created", subscriptionEvent);
             Assert.Contains("duplicate", await duplicate.Content.ReadAsStringAsync());
             Assert.Equal(account.PaidUntilUtc, (await Current()).PaidUntilUtc);
@@ -97,9 +121,18 @@ public sealed class BillingFlowTests
             Assert.Equal(HttpStatusCode.OK, portal.StatusCode);
             Assert.Contains("billing.stripe.com", await portal.Content.ReadAsStringAsync());
             Assert.Equal(1, transport.Portals);
+            transport.SetSubscription(subscription, customer, login.Account.Id, "canceled");
             using var canceled = await Event(client, "evt_cancel", "customer.subscription.deleted",
                 new { id = subscription, customer, metadata });
             Assert.Equal(HttpStatusCode.OK, canceled.StatusCode);
+            Assert.Equal("canceled", (await Current()).PaymentStatus);
+            Assert.Equal("trial", (await Current()).Entitlement);
+            // Delayed signed active/paid events must not resurrect a canceled subscription.
+            using var delayed = await Event(client, "evt_delayed", "customer.subscription.updated", subscriptionEvent);
+            Assert.Equal(HttpStatusCode.OK, delayed.StatusCode);
+            using var delayedInvoice = await Event(client, "evt_delayed_invoice", "invoice.paid",
+                new { customer, parent = new { subscription_details = new { subscription } } });
+            Assert.Equal(HttpStatusCode.OK, delayedInvoice.StatusCode);
             Assert.Equal("canceled", (await Current()).PaymentStatus);
             Assert.Equal("trial", (await Current()).Entitlement);
         }
@@ -130,6 +163,22 @@ public sealed class BillingFlowTests
     {
         public int Checkouts { get; private set; }
         public int Portals { get; private set; }
+        public bool FailLookup { get; set; }
+        private readonly Dictionary<string, string> subscriptions = new();
+        public void SetSubscription(string id, string customer, Guid accountId, string status)
+        {
+            subscriptions[id] = JsonSerializer.Serialize(new
+            {
+                id, customer, status, metadata = new { gtm_account_id = accountId.ToString() },
+                latest_invoice = new { status = "paid" },
+                items = new { data = new[] { new {
+                    quantity = 1,
+                    price = new { id = Price, currency = "usd", unit_amount = 599,
+                        recurring = new { interval = "month", interval_count = 1 } },
+                    current_period_end = DateTimeOffset.UtcNow.AddDays(40).ToUnixTimeSeconds()
+                } } }
+            });
+        }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Assert.Equal("api.stripe.com", request.RequestUri!.Host);
@@ -138,6 +187,13 @@ public sealed class BillingFlowTests
             string json;
             if (request.Method == HttpMethod.Get && path == "/v1/prices/" + Price)
                 json = "{\"id\":\"" + Price + "\",\"currency\":\"usd\",\"active\":true,\"unit_amount\":599,\"recurring\":{\"interval\":\"month\"}}";
+            else if (request.Method == HttpMethod.Get && path.StartsWith("/v1/subscriptions/"))
+            {
+                Assert.Contains("latest_invoice", request.RequestUri.Query);
+                if (FailLookup || !subscriptions.TryGetValue(path["/v1/subscriptions/".Length..], out var value))
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                json = value;
+            }
             else if (request.Method == HttpMethod.Post && path == "/v1/checkout/sessions")
             {
                 Checkouts++;

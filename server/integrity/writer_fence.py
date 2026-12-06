@@ -35,6 +35,8 @@ def enroll(w, tenant, writers):
     require(writers["sync"]["podUid"] != writers["history"]["podUid"]
             and not set(writers["sync"]["pvcUids"]) & set(writers["history"]["pvcUids"]), "writer_identity_collision")
     with w.transaction(tenant) as s:
+        require(s.get("accountEnrollment") is None,
+                "account_writer_enrollment_requires_verified_admission")
         require(s.get("writerFence") is None and s["repair"] is None and s["challenge"] is None,
                 "writer_fencing_already_enrolled_or_busy")
         s["writerFence"] = {"epoch": 1, "phase": "open", "writers": writers,
@@ -46,7 +48,7 @@ def permit(w, tenant, role, envelope):
     require(role in ROLES, "invalid_role")
     # The coordinator certificate alone cannot request a lease for an
     # arbitrary writer: require the independently pinned role key.
-    data = verify(envelope, w.cfg[tenant][role]["publicKey"])
+    data = verify(envelope, w.trust(tenant)[role]["publicKey"])
     require(isinstance(data, dict) and set(data) == {"schema", "kind", "tenant", "role",
             "epoch", "identity", "requestId", "issuedUnix"}, "invalid_lease_request")
     require(data["schema"] == 1 and data["kind"] == "writer_permit_request"
@@ -132,7 +134,7 @@ def freeze(w, tenant, incident, target_role=None, target_pvc=None, target_live_p
 
 def confirm_stop(w, tenant, role, envelope):
     require(role in ROLES, "invalid_role")
-    data = verify(envelope, w.cfg[tenant][role]["publicKey"])
+    data = verify(envelope, w.trust(tenant)[role]["publicKey"])
     with w.transaction(tenant) as s:
         require(s.get("providerHandoff") is None,"provider_handoff_pending_activation")
         f = state(s)

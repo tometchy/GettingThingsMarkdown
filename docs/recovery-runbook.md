@@ -352,6 +352,38 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
+### SMTP: rozbieżność ref lub pełna kolejka (development)
+
+W środowisku testowym po bezpiecznym zatrzymaniu writerów sprawdź `git --git-dir "$SYNC_REPO" rev-parse --verify refs/heads/gtm-mail` oraz odpowiednik dla `$HISTORY_REPO`. Brak ref po obu stronach oznacza pusty transport; brak ref tylko w A lub rozbieżność wymagają diagnozy, nie force push. Porównaj `git --git-dir "$SYNC_REPO" merge-base --is-ancestor "$B_HEAD" "$A_HEAD"` (kod 0 oznacza B przodkiem A, 1 rozbieżność, >1 błąd). Nie uruchamiaj samodzielnie naprawy. Writer potwierdza exact dual ref, a nie sam exit code push. HTTP 507: sprawdź limit liczby/rozmiaru kolejki oraz wolne miejsce Git; 429: limit dobowy; 503: niedostępność lub rozbieżność kopii. W CI `python3 tests/integration/git-mail-writer.py` używa tylko tymczasowych repo. Retry tego samego maila nie przyjmuje ponownie ciphertext. Nie czyść obiektów ręcznie; bezpieczny cleanup po dual import pozostaje obowiązkowy i nieukończony.
+
+### Konfiguracja konta i częściowa replikacja (development)
+
+`python3 tests/integration/tenant-config.py` odtwarza ścieżkę na dwóch
+lokalnych bare Git, z dwoma kluczami age i syntetycznym witness. W razie
+`config_candidate_review_changed`, `config_replica_diverged` lub
+`config_replication_state_changed` nie resetuj ani nie wykonuj force push.
+Porównaj aktualny witness i pełne refy (`git --git-dir=<repo> show-ref`),
+sprawdź obie kopie przez `git --git-dir=<repo> fsck --full --strict`.
+Po błędzie odbiorcy age ref docelowy pozostaje na poprzednim anchor;
+po udanym CAS retry jest dopuszczalne tylko dla identycznego reviewed
+kandydata i nadal aktualnego frozen witness. Nie drukuj odszyfrowanej
+konfiguracji ani haseł. Wynik candidate_replicated nie jest ACK ani
+pozwoleniem na uruchomienie. Zatwierdzenie wymaga dotychczasowego
+frozen final anchor z niezależnymi scan proofs obu ról. Brak live ścieżki.
+
+### Provisioning: status z zasobów zamiast SQLite (preview)
+
+`kubectl -n gtm-system logs deploy/controlplane -c controlplane` oraz
+`kubectl -n gtm-<uuid-bez-myślników> get statefulsets,pods,pvc` pozwalają
+sprawdzić gotowość dwóch ról. API /api/tenant nie odczytuje tenants.sqlite;
+Ready wymaga gotowych ról, odczytu main i natywnego Device ID oraz
+odpowiedniego stanu pauzy. Pending/Provisioning oznacza brak gotowości
+lub oczekiwanie na uzgodnienie pauzy; Failed z tenant_credentials_missing
+lub tenant_observation_failed oznacza odmowę dostępu do urządzeń, sprawdź
+istnienie Secret (nie jego wartości), usług i podów. Historia sprawdza
+osobno rolę B. Nie resetuj podów ani nie usuwaj PVC w celu wymuszenia Ready.
+Nadal jest accounts.sqlite, brak produkcyjnego failover i pełnego Git-only.
+
 ## 12. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
@@ -361,3 +393,37 @@ niezależnego witness, fizycznego scrubu, stop proofs ani kontroli retencji.
 Nie uruchamia się jako trzeci stały serwis. Produkcyjny runbook musi
 zostać uzupełniony o realne mount binding, enrollment, routing, odtworzenie
 konfiguracji i przetestowaną procedurę przerwanej operacji.
+
+
+### Prywatna rezerwacja aliasu konta (etap 2, development)
+
+W istniejącym witnessie, bez dodatkowego serwisu, stosuj wyłącznie etcd
+z niezależnym watermarkiem oraz odrębny certyfikat `--alias-client-fingerprint`.
+Na izolowanym środowisku testowym wyślij przez istniejący
+`server/integrity/witness_client.py --endpoint "$WITNESS" --ca "$CA" --cert "$ALIAS_CERT" --key "$ALIAS_KEY" --request request.json`
+żądanie `{"action":"alias-status","alias":"<54-character opaque DNS label>"}`.
+Nie zapisuj jawnego e-maila ani hasła do request.json, logów lub ticketów.
+`alias-reserve` wymaga dodatkowo `tenant` w postaci gtm- i 32 znaków hex;
+na razie nie uruchamiaj go poza fixture. Status pending / expired_pending
+oznacza zarezerwowany alias, a unreserved nie dowodzi braku tenanta w Git.
+Po niepewnym CAS sprawdź status, nie generuj drugiego UUID ani nie usuwaj
+watermarka. Identyczny retry nie wydłuża 15-minutowego terminu.
+Po wygaśnięciu zatrzymaj bootstrap do uzgodnienia obu repozytoriów;
+nie ma jeszcze procedury bezpiecznego release. Przy 403 sprawdź scope certyfikatu,
+przy 409 sprawdź kategorie alias_requires_watermarked_quorum,
+account_alias_reserved, account_alias_cas_conflict, watermark rollback
+oraz quorum. Nie przywracaj wcześniejszego stanu. routingAllowed jest zawsze false.
+Reprodukcja: `python3 tests/integration/witness-api.py` i istniejący
+`bash tests/integration/witness-etcd.sh` (disposable lokalny etcd, nie produkcja).
+
+### Zatwierdzenie podpisanej konfiguracji konta (zatrzymane repliki)
+
+Po istniejącym dual candidate CAS uzyskaj świeży frozen-anchor-challenge. Na każdej niezależnej, zatrzymanej replice wykonaj istniejący `replica_evidence.py attest` z dotychczasowymi argumentami oraz `--config-public "$CONFIG_PUBLIC" --age-key "$LOCAL_AGE_KEY"`. Klucze są lokalne i odrębne; nie przekazuj klucza age do witnessa. Wyślij oba dowody w istniejącym frozen-anchor-commit wraz z reviewed expectedRefsDigest. Zatwierdzenie zapisuje anchor i podpisany accountWatermark w tym samym watermarked CAS. Odczyt statusu i konfiguracji ma pokazać tę samą wersję i skrót. Przy `account_config_attestations_disagree`, `config_account_watermark_mismatch` lub `account_config_watermark_conflict` zatrzymaj operację i porównaj oba aktualne refy, podpisy, wersję i skrót; nigdy nie resetuj ani nie potwierdzaj wcześniejszego rekordu. Bez watermarka nie potwierdzaj konta. Nie jest to aktywacja ani publiczny bootstrap/API; zwykły anchor nie może zmienić gtm-tenant po zatwierdzeniu accountWatermark. Test: `python3 tests/integration/tenant-config.py` (w środowisku z git, age i openssl).
+
+### Bootstrap konta w dwóch istniejących Git (development, bez writerów)
+
+Po rezerwacji aliasu i zaufanym enrollment **trust** (nie writerów) oraz inicjalizacji witness dla UUID użyj dotychczasowego challenge (kind anchor, targetRole i targetPvcUid null) z polem alias. `tenant_config.bootstrap_candidate` jest wyłącznie lokalnym fixture dwóch prealokowanych bare repo. W docelowej ścieżce `bootstrap_source` wykonuje stage i podpisuje istniejący replica_scan wyłącznie kluczami roli sync; `recovery_source.verify_bootstrap_source` sprawdza proof, dokładne refs i RO mount przed użyciem istniejącego upload-pack. `bootstrap_target` pobiera exact commit z HTTPS URL enrollmentu z uwierzytelnionego statusu witnessa, samodzielnie odszyfrowuje i podpisuje scan roli history; nie dostaje klucza źródła. Nie uruchamiaj produkcyjnie wrappera z oboma kluczami. Przy bootstrap_role_key_mismatch, bootstrap_enrollment_mismatch lub bootstrap_source_account_proof_invalid porównaj publiczne fingerprinty/URL i challenge; zatrzymaj zapis, nie resetuj. Test `python3 tests/integration/tenant-config.py` obejmuje native Git/age i mTLS na loopback; bootstrap PASS w CI 47661943740; izolacja procesów i mountów nie jest jeszcze wdrożona. Ten sam wpis inicjalny powstaje w obu Git; retry zachowuje ciphertext i refy, odmawia zmienionego snapshotu lub rozbieżności. Uruchom oba niezależne `replica_evidence.py attest --config-public ... --age-key ...`, następnie istniejące anchor. Alias status bound jest pochodną zatwierdzonego watermarka, nie routowalnym DNS. Po zatwierdzeniu na roli sync wykonaj stage, potem verify_update_source na izolowanym RO mount z reviewed refs digest. Rola history wykonuje account_update_target z review i expected refs digest, używając tylko swojego age key i enrolled URL. Następnie uzyskaj challenge z aliasem, dwa niezależne scan proofs i anchor. Przy config_candidate_review_changed, config_replica_record_mismatch, config_replica_diverged lub config_replication_state_changed zatrzymaj transakcję; porównaj exact refs, podpisany watermark i digest bez ujawniania dokumentu. Nie resetuj i nie ACK. Lokalny replicate_candidate jest fixture, nie używaj obu kluczy produkcyjnie. `bootstrap_retry_conflict` / `bootstrap_replica_diverged` / `account_bootstrap_alias_mismatch`: zatrzymaj zapis, sprawdź status, oba pełne refy i dokładny snapshot bez ujawniania sekretów; nie resetuj i nie zwalniaj aliasu. Dynamiczny trust enrollment w witnessie jest dostępny (poniżej); faktyczna alokacja PVC, hostowe uruchomienie niezależnych ról, publiczne API i live routing jeszcze nie są podłączone. Test: `python3 tests/integration/tenant-config.py`.
+
+### Dynamiczny trust enrollment konta (bez writerów)
+
+W istniejącym witnessie skonfiguruj przypięte publiczne klucze niezależnych authority i szablony HTTPS zgodnie z WITNESS.md (`--account-enrollment-config`). Po prywatnej rezerwacji aliasu koordynator przekazuje `account-enroll` z tym samym tenant/alias i dwoma podpisanymi dowodami `allocations`. Dowody musi wytworzyć zaufana infrastruktura po sprawdzeniu rzeczywistej alokacji, nie klient ani operator ręcznie deklarujący stan. Nie uruchamiaj produkcji na podstawie fixture. Oczekuj `account_trust_enrolled` i `activationAllowed: false`. Przy `account_enrollment_conflict`, `account_enrollment_cas_conflict` lub `account_enrollment_outcome_uncertain` odczytaj status aliasu i tenanta, porównaj dokładny zestaw podpisanych dowodów, trustDigest i generację; tylko identyczny retry jest dozwolony. Nie resetuj witnessa ani PVC, nie zwalniaj aliasu po upływie deadline. `account_enrollment_reservation_expired_or_stale` wymaga uzgodnienia, nie przedłużenia. `account_writer_enrollment_requires_verified_admission` oznacza niezaimplementowaną bramkę, nie obchodź jej. Test odtworzenia: `python3 tests/integration/tenant-config.py` (git, age, openssl), `bash tests/integration/witness-etcd.sh` (kontenery testowego quorum, zgodnie z CI). Testy nie potwierdzają fizycznej niezależności dostawców ani rzeczywistego alokatora.

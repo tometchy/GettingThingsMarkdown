@@ -871,6 +871,15 @@ metadata types. Both stop proofs now required for checkpoints too. PR #44 CI 464
 coordination, dual replication/ack, fencing and production credential
 management are not implemented. No additional permanent storage.
 
+Development schema 2 adds a closed account snapshot to the same signed
+age blob; no account database replacement or live authorization yet.
+`tenant_config.replicate_candidate` checks the current frozen witness,
+reviewed full manifest, single-parent single-blob change and decrypts with
+the target recipient before native all-ref CAS. Exact retry is accepted;
+divergent refs block without reset. Existing independent frozen anchor
+remains the only authority; this helper does not acknowledge or activate.
+Real Git/age fixture with synthetic witness, CI pending.
+
 ## Operator diagnosis and shared primitive
 
 anchored_git.py now owns the common frozen snapshot, exact full manifest,
@@ -950,3 +959,37 @@ Paired physical staging (development): --live-binding-inventory is required when
 Integrated native paired-LVM experiment (development): the existing SIGKILL/reconnect fixture additionally runs on a private host mount/network namespace, two disposable ext4 LVs, real signed repair ticket/receipt and mTLS upload-pack, actual stage_runner and native Device ID verification plus retry. Kubernetes allocation/PV observations and old-volume stop proofs are fixtures; actual kind binder is tested separately. The test reconnects only a synthetic stopped device after staging, not a production writer or cutover. Stable source Git fixture is not proof of RO physical isolation. PR #61 CI 47322176030 7/7, merged.
 
 Before future replacement enrollment, the same stage_runner supports --verify-prepared-sync on an existing paired allocation only. It opens existing locks without creation, checks current frozen witness/receipt, both bindings and the same schema 3 checkpoint and native identity, refuses missing ready instead of preparing it, and returns sync_checkpoint_reverified without authorization. No target receipt-signing key required; no new witness action, ticket, receipt, ready marker or activation. Real paired-LVM regression pending CI.
+
+
+### Account alias coordination (development)
+
+The existing watermarked etcd witness accepts the disjoint HMAC base32
+alias key (e- plus 52 symbols) in the same coordination namespace. Only
+an explicitly pinned, separate `--alias-client-fingerprint` may call
+alias-status or alias-reserve. The latter requires a preselected tenant
+UUID, not enrollment or account contents; a signed reservation stores
+only the opaque alias, UUID and fixed deadline. The linearizable CAS and
+independent journal prevent competing owners and stale substitution.
+The 15-minute timeout leaves expired_pending, not reusable: release must
+wait for verified dual Git bootstrap reconciliation (not implemented).
+No public DNS, registration/login, activation or tenant-data authority is
+granted. Do not configure this scope in production yet. The same single
+authority / independent watermark limitation applies; separate directories
+are not safe HA. Real etcd and certificate-scope regressions use disposable
+fixtures. No additional permanent service, tenant data copy or price change.
+
+## Account config watermark (stage 2, frozen replicas)
+
+The existing frozen-anchor-commit accepts two replica_scan attestations augmented by independently decrypting the signed tenant.json.age via replica_evidence.py attest --config-public and --age-key. The accountConfig evidence contains only version, recordDigest, previousConfig and generation. The same signed witness state CAS, guarded by WatermarkedStore, commits the signed accountWatermark and anchor; no extra key/store or business data. Once committed, an ordinary anchor cannot advance gtm-tenant and a frozen anchor cannot change it without both matching proofs. Config reads and later candidate writes reject unwatermarked account records. Generic pre-enrollment anchors are not account admission; never use them to publish an initial account candidate. This is still isolated/stopped operation, not live account API. Test in tests/integration/tenant-config.py uses real Git/age, replica signatures and watermark with local CAS fixture; production quorum/HA and API integration remain open.
+
+### Pre-writer account genesis and updates
+
+An explicitly pre-enrolled tenant trust may request the existing anchor challenge with an opaque reserved alias before writer enrollment. Generation 0 requires a pending watermarked reservation for the same UUID; the challenge cannot outlive its deadline. The two independent role agents attest the exact four-ref initial Git layout, empty root and signed schema 2 account record (generation/version 1, routingAlias, unverified). Same witness CAS commits the anchor, accountWatermark and alias binding. Alias status bound is derived from the signed tenant state; the reservation is never released by time and bound does not authorize DNS. Subsequent pre-writer updates use existing config stage/replicate_candidate and an alias-bound anchor challenge; no ordinary anchor or account email change is allowed before enrollment. No additional service/state store, no workload before the bootstrap. Preallocated bare paths remain a development prerequisite. Trust may now be enrolled dynamically as described below; actual provisioning, public API and live writer admission remain open.
+
+### Dynamic account trust enrollment (pre-writer)
+
+Configure the existing witness API with `--account-enrollment-config` pointing to JSON keyed by both roles (`sync` and `history`), each with `cloud`, `publicKey` (pinned allocation authority PEM path), and `sourceUrlTemplate` (HTTPS with exactly one `{tenant}` and ending `/repo.git`). Authorities, clouds and hosts must differ; no private role keys in the witness. The coordinator-only `account-enroll` request carries `tenant`, `alias`, and `allocations` (both independently signed `account_repo_allocation` envelopes). The alias-only certificate cannot invoke it. Claims bind exact role, UUID, alias, cloud, PVC/node UID, replica Ed25519 public DER, source URL, issued time and affirmative emptyBareGit/writersAbsent observations. The first call requires the still-pending reservation and existing WatermarkedStore; one CAS creates signed genesis including accountEnrollment, not a second store. Exact retry returns the committed state without rewriting or extending deadlines; conflicts or ambiguous results fail closed. A new witness process reconstructs tenant trust from the signed watermarked state with the same pinned authority digest. Existing alias-bound bootstrap/anchor handles account data, not account-enroll. This operation grants no activation, routing or writer permit; dynamic writer enrollment and provider handoff remain explicitly blocked. Tests use synthetic allocation observations, not proof of actual mount binding or physical cloud independence. Real allocation and trusted local signer/role execution remain necessary before public API integration. No new resident service or permanent replica.
+
+#### Role-local account bootstrap transfer (development)
+
+The existing private status response exposes only public accountEnrollment bindings; no account or private keys. The source and receiver reuse the existing signed replica_scan contract and exact Git CAS. The receiver verifies the source proof with the enrolled public key/trust digest, uses the enrolled HTTPS source URL, fetches the exact commit, independently decrypts and signs its own scan. The existing read-only recovery_source upload-pack server can export the verified bootstrap candidate (not an anchor), including an exact tenant-prefixed repository path. The local two-key wrapper is fixture-only. The final anchor operation and accountWatermark remain the sole acknowledgment. Native Git/age/mTLS step PASS in CI 47661943740. Pre-writer update reuses the same stage, exact candidate validation, local-key source review (verify_update_source), enrolled HTTPS receiver (account_update_target), shared fetch and Git CAS. The receiver verifies the prior watermark and next signed record with its own age key; the review alone never grants ACK. Both existing independent scan proofs and alias-bound anchor are still required. Incorrect age key or digest leaves old receiver refs; retry must match exactly. CI 47662527491 for the update regression awaits verification. No production mount/process admission, final PVC allocator or public registration integration yet.

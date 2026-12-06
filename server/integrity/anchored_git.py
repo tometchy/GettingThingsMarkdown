@@ -56,19 +56,38 @@ def git(repo, *args, data=None, index=None, worktree=None):
                    data=data, env=env, operation="git_" + args[0].replace("-", "_"))
 
 
-def current(api, public, tenant):
+def current(api, public, tenant, *, include_account_watermark=False):
     require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_recovery_tenant")
     state = api.call({"action": "status", "tenant": tenant})
     require(isinstance(state, dict) and isinstance(state.get("retentionDigest"), str),
             "recovery_status_missing_retention_digest")
     require("refs" in state and "trustDigest" in state, "recovery_status_missing_manifest")
-    snap = snapshot(state, frozen=True, retention_hash=state["retentionDigest"])
+    # Account metadata may be read/staged on the two existing bare Git
+    # replicas BEFORE any writer is enrolled. Do not synthesize stop proofs
+    # or open a pre-enrollment bypass for ordinary recovery callers.
+    if include_account_watermark and state.get("accountBootstrapAlias") is not None and state.get("writerFence") is None:
+        from recovery_witness import refmap
+        from account_alias import check_alias
+        check_alias(state["accountBootstrapAlias"])
+        require(state["generation"] > 0 and state["repair"] is None
+                and state["challenge"] is None and state.get("providerHandoff") is None
+                and state.get("accountWatermark") is not None,
+                "account_pre_enrollment_not_current")
+        snap = {"generation": state["generation"], "refs": refmap(state["refs"]),
+                "anchorDigest": state["anchorDigest"], "trustDigest": state["trustDigest"],
+                "retentionDigest": state["retentionDigest"]}
+    else:
+        snap = snapshot(state, frozen=True, retention_hash=state["retentionDigest"])
     anchor = verify(state["anchor"], public)
     require(anchor.get("schema") == 1 and anchor.get("kind") == "generation"
             and anchor.get("tenant") == tenant
             and anchor.get("generation") == snap["generation"]
             and anchor.get("refsDigest") == digest(snap["refs"])
             and digest(anchor) == snap["anchorDigest"], "recovery_anchor_mismatch")
+    if include_account_watermark:
+        from recovery_witness import account_watermark
+        snap["accountWatermark"] = account_watermark(state.get("accountWatermark"), public, tenant)
+        snap["accountBootstrapAlias"] = state.get("accountBootstrapAlias")
     return anchor, snap
 
 
@@ -105,6 +124,16 @@ def publish_existing_refs(repo, before, after):
     txn += ["prepare", "commit"]
     git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
     require(refs(repo)==after, "recovery_refs_changed")
+
+
+def publish_initial_refs(repo, manifest):
+    """Create the four initial branches, never overwrite existing refs."""
+    from recovery_witness import REQUIRED
+    require(set(manifest) == REQUIRED and not refs(repo), "bootstrap_refs_not_empty")
+    txn = ["start"] + ["create " + name + " " + oid for name, oid in sorted(manifest.items())]
+    txn += ["prepare", "commit"]
+    git(repo, "update-ref", "--stdin", data=("\n".join(txn) + "\n").encode())
+    require(refs(repo) == manifest, "bootstrap_refs_changed")
 
 
 def stage_blob(repo, manifest, filename, encrypted, message, check_current,

@@ -15,8 +15,7 @@ public sealed class LegacyQuotaMigrationTests
     public async Task ExistingFifteenTwoHundredAndThousandTwentyFourGiBUsersKeepTheirQuotas()
     {
         var file = Path.Combine(Path.GetTempPath(), "gtm-old-" + Guid.NewGuid() + ".sqlite");
-        var provFile = Path.Combine(Path.GetTempPath(), "gtm-prov-" + Guid.NewGuid() + ".sqlite");
-        var keys = new[] { "GTM_DB", "GTM_PROVISIONING_DB", "GTM_JWT_SECRET", "GTM_KUBE_ENABLED" };
+        var keys = new[] { "GTM_DB", "GTM_JWT_SECRET", "GTM_KUBE_ENABLED" };
         var old = keys.ToDictionary(x => x, Environment.GetEnvironmentVariable);
         try
         {
@@ -47,7 +46,6 @@ public sealed class LegacyQuotaMigrationTests
                     "ALTER TABLE Accounts DROP COLUMN GiftQuotaExpiresUtc");
             }
             Environment.SetEnvironmentVariable("GTM_DB", "Data Source=" + file);
-            Environment.SetEnvironmentVariable("GTM_PROVISIONING_DB", "Data Source=" + provFile);
             Environment.SetEnvironmentVariable("GTM_JWT_SECRET",
                 "legacy-migration-test-uses-a-unique-key-over-32-bytes");
             Environment.SetEnvironmentVariable("GTM_KUBE_ENABLED", "false");
@@ -77,7 +75,7 @@ public sealed class LegacyQuotaMigrationTests
         {
             foreach (var key in keys)
                 Environment.SetEnvironmentVariable(key, old[key]);
-            foreach (var fileName in new[] { file, provFile })
+            foreach (var fileName in new[] { file })
                 foreach (var suffix in new[] { "", "-wal", "-shm" })
                     if (File.Exists(fileName + suffix)) File.Delete(fileName + suffix);
         }

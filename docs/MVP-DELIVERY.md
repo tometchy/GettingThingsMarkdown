@@ -47,13 +47,12 @@ własnym sprzęcie pozostaje otwarty i nie jest deklarowany w jego imieniu.
 Pełna niezależność chmur, selective quota, retention/purge, Git-only
 tenant state, pełny Stripe sandbox, PDF/keystore, mail keys, rotacja,
 rollback oraz produkcyjne gwarancje pozostają w etapach 2/3.
-Nie używać prawdziwych danych. Nie rozpocząć PR etapu 2 przed scaleniem
-PR #63 i weryfikacją main. Dokumentacyjny head d2c24e32 (CI 47504375888)
+Nie używać prawdziwych danych. PR #63 scalony po finalnym CI 47525451801 (10/10 PASS), head 1ebba4217f9e6e700816149af5e684589836a447; potwierdzony main b5aa061c2b71ebaf774a5f7df392b9dc033ec71b. Dokumentacyjny head d2c24e32 (CI 47504375888)
 9/10: images i rootless-preview ponownie PASS; storage-controller-kind FAIL
 na race testu namespace-fence-kind.py (pod/sync-0 jeszcze nie istniał).
 Naprawiono wyłącznie synchronizację fixture: bounded rollout status StatefulSet
 przed wait konkretnego poda. Wszystkie asercje fencing pozostają bez zmian.
-Przed merge wymagane pełne zielone CI najnowszego head.
+Finalne CI po tej poprawce zaliczone.
 
 
 ## Etap 2 — pełny backend MVP
@@ -71,6 +70,13 @@ Przed merge wymagane pełne zielone CI najnowszego head.
 - [ ] IAM, obserwowalność, niezależne sekrety i watermark, bezpieczeństwo,
   testy awarii i koszt, kompletny runbook. Produkcyjne dowody zależne od
   autoryzacji zasobów; nie zastępować ich symulacją.
+
+Przyrost etapu 2: poprzedni head b008ca7c492fed43b3aae644f383a672ff396e03
+CI 47560891265 10/10 PASS; main CI 47559946086 10/10 PASS. Dodano schema 2
+podpisanego account snapshot i replikację dokładnego kandydata w istniejącym
+Git/age (frozen development, CI 47571022943 safety i dotnet PASS, 9/10 przy kontroli). Następny commit usuwa działającą bazę provisioningu i zastępuje ją obserwacją native; backup preview zawiera tylko accounts.sqlite. Nowe testy statusu i kind oczekują na CI. Dodano prywatną rezerwację aliasu w istniejącym witnessie: podpis, quorum CAS, niezależny watermark i osobny scope mTLS; timeout nie zwalnia aliasu. Testy realnego etcd/mTLS: safety PASS CI 47572502879. Wydzielono wspólną faktycznie używaną logikę register/verify/resend oraz adapter closed account snapshot (null trial przed weryfikacją, identyczny kontrakt Python/.NET). CI 47572858128 10/10 PASS dla f40e9e2. Następny commit integruje zatwierdzanie accountWatermark w tym samym frozen-anchor CAS z dwoma niezależnymi podpisanymi odczytami Git/age; odczyt i kolejny zapis wymagają zgodnego watermarka. Następny commit: bootstrap generation 1 w dwóch istniejących bare Git na podstawie rezerwacji aliasu, bez writerów, zatwierdzenie przez dotychczasowe challenge/anchor i watermark, odczyt oraz update weryfikacji przed enrollmentem. Test real Git/age + lokalny CAS; poprzedni head c2562362 CI 47654074103 10/10 PASS. Dynamiczny trust enrollment account-enroll w istniejącym witness API: podpisy niezależnych authority, powiązanie z aliasem i alokacją, exact genesis CAS i trust odtwarzany z watermarked state, bez statycznego wpisu tenanta. CI 47658194181 safety real etcd/mTLS PASS; 9/10 przy kontroli. Testy alokacji używają syntetycznych obserwacji. Bootstrap source/target współdzieli dotychczasowe operacje Git/age i scan proof; odbiorca pobiera z HTTPS URL enrollmentu i używa wyłącznie swojego klucza. Test real Git/age i mTLS PASS w CI 47661943740. Aktualizacja przed writer enrollment: wspólny candidate_record/review_candidate/receive_candidate w tenant_config, verify_update_source dla RO Git i account_update_target z enrolled HTTPS URL. Odbiorca sprawdza poprzedni podpisany accountWatermark i podpis/parent/tree/generation następnego rekordu przed CAS, retry bez ACK; dopiero dotychczasowe dwa scan proofs i anchor potwierdzają nową wersję. Wspólny fetch_candidate dla bootstrap i update, bez dwóch prywatnych kluczy w role-local funkcjach. Wrapper replicate_candidate wyłącznie fixture. Test mTLS z błędnym age key i digest oraz retry; exact-head CI 47662527491 do sprawdzenia. Brak faktycznej alokacji finalnych PVC/repo, hostowej izolacji wykonania ról i podłączenia rezerwacji/dual bootstrap do register/verify/resend/login, DNS, bezpiecznego zwalniania, live writer flow i usunięcia AppDb. Żadna bramka
+etapu 2 nie jest jeszcze ukończona: live bootstrap, routing, koordynacja i
+usunięcie SQLite pozostają obowiązkowe.
 
 ## Etap 3 — komplet klienta i odbiór MVP
 

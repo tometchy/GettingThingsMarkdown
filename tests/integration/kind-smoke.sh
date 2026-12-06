@@ -63,5 +63,6 @@ for ns in "$ns_a" "$ns_b"; do
   }
   echo "$ns: Sync=$sync_node, History=$history_node"
 done
-echo "PASS: distinct tenants, two ready isolated StatefulSets, protected data volumes."
+"${kube[@]}" -n gtm-system exec deploy/controlplane -c controlplane -- test ! -e /app/data/tenants.sqlite
+echo "PASS: distinct tenants, two ready isolated StatefulSets, protected data volumes, no provisioning SQLite."
 echo "NOTE: this smoke test does NOT yet validate file transfer, E2EE or history restore."

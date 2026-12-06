@@ -19,15 +19,23 @@ from recovery_witness import Witness, config, require, TENANT
 
 
 RETENTION_ACTIONS={"retention-intent-open","retention-intent-cancel","retention-intent-status","retention-incident-extend"}
+ACCOUNT_ALIAS_ACTIONS={"alias-reserve", "alias-status"}
 
 
 def dispatch(witness, data):
+    if isinstance(data, dict) and isinstance(data.get("action"), str) and data["action"] in ACCOUNT_ALIAS_ACTIONS:
+        from account_alias import reserve, status
+        if data["action"] == "alias-status":
+            require(set(data) == {"action", "alias"}, "invalid_request_fields")
+            return status(witness, data["alias"])
+        require(set(data) == {"action", "alias", "tenant"}, "invalid_request_fields")
+        return reserve(witness, data["alias"], data["tenant"])
     require(isinstance(data, dict) and isinstance(data.get("tenant"), str)
             and TENANT.fullmatch(data["tenant"]), "invalid_request")
     tenant = data["tenant"]
     operation = data.get("action")
     base = {"tenant", "action"}
-    fields = {"status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
+    fields = {"account-enroll": {"alias", "allocations"}, "status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
               "anchor": {"sync", "history"},
               "frozen-anchor-challenge": set(),
               "frozen-anchor-commit": {"challenge","sync","history","expectedRefsDigest"},
@@ -43,10 +51,16 @@ def dispatch(witness, data):
               "retention-intent-status": {"holdId","pathDigest"}, "retention-incident-extend": {"untilUnix"}}
     require(isinstance(operation, str) and operation in fields, "invalid_request_fields")
     expected = base | fields[operation]
+    if operation == "challenge" and "alias" in data:
+        expected = expected | {"alias"}
+        require(data["alias"] is not None, "invalid_account_alias")
     if operation == "plan-repair" and "targetLivePvcUid" in data:
         expected = expected | {"targetLivePvcUid"}
         require(data["targetLivePvcUid"] is not None, "invalid_live_repair_target")
     require(set(data) == expected, "invalid_request_fields")
+    if operation == "account-enroll":
+        from account_enrollment import enroll
+        return enroll(witness, tenant, data["alias"], data["allocations"])
     if operation in RETENTION_ACTIONS:
         from retention_protection import open_intent,cancel_intent,intent_status,extend_incident,HOLD_ID,PATH_DIGEST
         if operation=="retention-incident-extend":
@@ -101,6 +115,9 @@ def dispatch(witness, data):
                 "refs": s["refs"], "trustDigest": s["trustDigest"],
                 "retentionDigest": retention_digest(s),
                 "anchorDigest": s["anchorDigest"], "anchor": s.get("anchor"), "repair": s["repair"],
+                "accountWatermark": s.get("accountWatermark"),
+                "accountBootstrapAlias": s.get("accountBootstrapAlias"),
+                "accountEnrollment": s.get("accountEnrollment"),
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}
     if operation == "frozen-anchor-challenge":
@@ -114,7 +131,8 @@ def dispatch(witness, data):
         return finalize(witness,tenant,data["challenge"],data["sync"],data["history"],
                         apply=True,expected_refs_digest=expected)
     if operation == "challenge":
-        return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"])
+        args = {"alias": data["alias"]} if "alias" in data else {}
+        return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"], **args)
     if operation == "anchor":
         return witness.anchor(tenant, data["sync"], data["history"])
     if operation == "start-repair":
@@ -161,8 +179,12 @@ class BoundedServer(ThreadingHTTPServer):
             self.slots.release()
 
 
-def make_server(address, tls, witness, fingerprints, retention_fingerprints=None):
+def make_server(address, tls, witness, fingerprints, retention_fingerprints=None, alias_fingerprints=None):
     retention_fingerprints=set(retention_fingerprints or ())
+    alias_fingerprints=set(alias_fingerprints or ())
+    require(not alias_fingerprints & (set(fingerprints) | retention_fingerprints)
+            and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in alias_fingerprints),
+            "invalid_alias_certificate_fingerprint")
     require(not set(fingerprints)&retention_fingerprints and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in retention_fingerprints),"invalid_retention_certificate_fingerprint")
     require(bool(fingerprints) and all(re.fullmatch(r"[0-9a-f]{64}", fp) for fp in fingerprints),
             "invalid_coordinator_certificate_fingerprint")
@@ -190,7 +212,7 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                 # CA-valid but unapproved cert, avoiding TCP reset on unread
                 # payload. Never parse or dispatch unauthorized requests.
                 fp=hashlib.sha256(cert).hexdigest() if cert else None
-                if fp not in fingerprints and fp not in retention_fingerprints:
+                if fp not in fingerprints and fp not in retention_fingerprints and fp not in alias_fingerprints:
                     self.send_json(403, {"error": "coordinator_not_authorized"})
                     return
                 if self.path != "/v1/recovery":
@@ -199,6 +221,11 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                 data=decode(raw)
                 if fp in retention_fingerprints and (not isinstance(data,dict) or data.get("action") not in RETENTION_ACTIONS):
                     self.send_json(403,{"error":"retention_client_scope_denied"})
+                    return
+                action = data.get("action") if isinstance(data,dict) else None
+                is_alias = isinstance(action,str) and action in ACCOUNT_ALIAS_ACTIONS
+                if (fp in alias_fingerprints) != is_alias:
+                    self.send_json(403,{"error":"alias_client_scope_denied"})
                     return
                 self.send_json(200, dispatch(witness, data))
             except (RecoveryError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -225,10 +252,12 @@ def main():
     backend.add_argument("--state-dir")
     backend.add_argument("--etcd-config")
     p.add_argument("--watermark-dir", help="Independent durable directory for etcd rollback protection")
+    p.add_argument("--account-enrollment-config", help="Pinned independent allocation authorities")
     p.add_argument("--allow-unwatermarked-development", action="store_true",
                    help="Explicitly unsafe etcd development mode only")
     p.add_argument("--coordinator-fingerprint", action="append", required=True)
     p.add_argument("--retention-client-fingerprint",action="append",default=[])
+    p.add_argument("--alias-client-fingerprint",action="append",default=[])
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8443)
     args = p.parse_args()
@@ -242,9 +271,17 @@ def main():
         require(store is not None, "watermark_requires_etcd")
         from witness_watermark import WatermarkedStore
         store = WatermarkedStore(store, args.watermark_dir)
-    w = Witness(args.state_dir, config(args.config, args.key), args.key, store=store)
+    require(not args.alias_client_fingerprint or bool(args.watermark_dir),
+            "alias_requires_watermarked_quorum")
+    enrollment = None
+    if args.account_enrollment_config:
+        from account_enrollment import authorities
+        enrollment = authorities(args.account_enrollment_config, args.key)
+    w = Witness(args.state_dir, config(args.config, args.key, allow_empty=enrollment is not None),
+                args.key, store=store, account_authorities=enrollment)
     tls = tls_context(args.cert, args.tls_key, args.client_ca)
-    with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint)) as server:
+    with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint),
+                     set(args.alias_client_fingerprint)) as server:
         server.serve_forever()
 
 

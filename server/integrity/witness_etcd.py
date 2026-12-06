@@ -4,6 +4,7 @@ Compare mod_revision, never blindly overwrite. No transaction retry on an
 ambiguous transport failure; caller must read current state again.
 """
 import base64
+import re
 import ssl
 import urllib.error
 import urllib.parse
@@ -14,6 +15,8 @@ from recovery_crypto import RecoveryError, canonical, decode, read
 PREFIX = b"/gtmd/recovery/v1/"
 MAX_VALUE = 512 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
+# Disjoint, bounded coordination keys in the existing witness namespace.
+COORDINATION_KEY = re.compile(r"(?:gtm-[0-9a-f]{32}|e-[a-z2-7]{51}[aq])\Z")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -73,8 +76,7 @@ class EtcdStore:
             raise RecoveryError("etcd_unavailable") from exc
 
     def key(self, tenant):
-        import re
-        if not isinstance(tenant, str) or not re.fullmatch(r"gtm-[0-9a-f]{32}",tenant):
+        if not isinstance(tenant, str) or not COORDINATION_KEY.fullmatch(tenant):
             raise RecoveryError("invalid_etcd_key")
         return b64(PREFIX + tenant.encode("ascii"))
 
