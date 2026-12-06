@@ -581,8 +581,10 @@ def main():
             require(store is not None, "watermark_requires_etcd")
             from witness_watermark import WatermarkedStore
             store = WatermarkedStore(store, args.watermark_dir)
-        from account_enrollment import authorities
-        enrollment = authorities(args.account_enrollment_config, args.key) if args.account_enrollment_config else None
+        enrollment = None
+        if args.account_enrollment_config:
+            from account_enrollment import authorities
+            enrollment = authorities(args.account_enrollment_config, args.key)
         w = Witness(args.state_dir, config(args.config, args.key, allow_empty=enrollment is not None),
                     args.key, store=store, account_authorities=enrollment)
         tenant = args.tenant

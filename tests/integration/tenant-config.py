@@ -262,7 +262,16 @@ class Tests(unittest.TestCase):
             load(other, self.f.age[1])
 
     def test_alias_bound_git_bootstrap_and_verification_before_writers(self):
-        from recovery_crypto import fingerprint
+        self.alias_bound_bootstrap(dynamic=False)
+
+    def test_dynamic_account_trust_bootstrap_and_verification_before_writers(self):
+        self.alias_bound_bootstrap(dynamic=True)
+
+    def alias_bound_bootstrap(self, *, dynamic):
+        import base64
+        from recovery_crypto import fingerprint, public_der, sign
+        from account_enrollment import authorities
+        from writer_fence import enroll as enroll_writers
         from recovery_witness import Witness
         from witness_api import dispatch
         from witness_watermark import WatermarkedStore
@@ -293,13 +302,30 @@ class Tests(unittest.TestCase):
         directory.mkdir(mode=0o700)
         now = 123500
         tenant = self.f.tenant
-        w = Witness(None, {tenant: roles}, self.f.witness_key, lambda: now,
-                    store=WatermarkedStore(CAS(), directory))
+        store = WatermarkedStore(CAS(), directory)
+        authority_config, authority_keys = {}, {}
+        if dynamic:
+            for role in roles:
+                key, pub = self.root / (role + "-authority.key"), self.root / (role + "-authority.pub")
+                run("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key))
+                run("openssl", "pkey", "-in", str(key), "-pubout", "-out", str(pub))
+                authority_keys[role] = key
+                authority_config[role] = {"cloud": role, "publicKey": str(pub),
+                    "sourceUrlTemplate": "https://" + role + ".example.test/{tenant}/repo.git"}
+            path = self.root / "authorities.json"
+            import json
+            path.write_text(json.dumps(authority_config))
+            authority_config = authorities(path, self.f.witness_key)
+        else:
+            authority_config = None
+        def witness():
+            return Witness(None, {} if dynamic else {tenant: roles}, self.f.witness_key, lambda: now,
+                           store=store, account_authorities=authority_config)
+        w = witness()
         account = dict(self.account(), verificationExpiresUnix=123456 + 86400)
         routing_key = b"r" * 32
         alias = derive_alias(account["email"], routing_key)
         reserve(w, alias, tenant)
-        w.initialize(tenant)
         class API:
             def call(self, request):
                 return dispatch(w, request)
@@ -307,12 +333,54 @@ class Tests(unittest.TestCase):
         a, b = self.root / "bootstrap-a.git", self.root / "bootstrap-b.git"
         for repo in (a, b):
             git(None, "init", "--bare", str(repo))
+        if dynamic:
+            with self.assertRaisesRegex(RecoveryError, "account_dynamic_enrollment_required"):
+                w.initialize(tenant)
+            claims = {r: {"schema": 1, "kind": "account_repo_allocation", "tenant": tenant,
+                "alias": alias, "role": r, "cloud": r, "pvcUid": r + "-pvc", "nodeUid": r + "-node",
+                "publicKeyDer": base64.b64encode(public_der(roles[r]["publicKey"])).decode(),
+                "sourceUrl": authority_config[r]["sourceUrlTemplate"].replace("{tenant}", tenant),
+                "issuedUnix": now, "emptyBareGit": True, "writersAbsent": True}
+                for r in roles}
+            def request(values, *, wrong_signer=False):
+                return {"action": "account-enroll", "tenant": tenant, "alias": alias,
+                    "allocations": {r: sign(v, authority_keys["sync"] if wrong_signer else authority_keys[r])
+                                    for r, v in values.items()}}
+            with self.assertRaises(RecoveryError):
+                api.call(request(claims, wrong_signer=True))
+            for bad in (dict(claims["history"], pvcUid=claims["sync"]["pvcUid"]),
+                        dict(claims["history"], publicKeyDer=claims["sync"]["publicKeyDer"]),
+                        dict(claims["history"], sourceUrl="https://attacker.example.test/repo.git"),
+                        dict(claims["history"], alias="e-" + "a" * 52),
+                        dict(claims["history"], issuedUnix=now - 901),
+                        dict(claims["history"], writersAbsent=False)):
+                with self.assertRaises(RecoveryError):
+                    api.call(request(dict(claims, history=bad)))
+            self.assertEqual(store.read(tenant), (None, 0))
+            enrollment_request = request(claims)
+            first = api.call(enrollment_request)
+            self.assertEqual(first["generation"], 0)
+            self.assertFalse(first["activationAllowed"])
+            before = store.read(tenant)
+            w = witness()  # No UUID file or in-memory enrollment survives restart.
+            self.assertEqual(w.cfg, {})
+            self.assertEqual(api.call(enrollment_request), first)
+            self.assertEqual(store.read(tenant), before)
+            with self.assertRaisesRegex(RecoveryError, "account_enrollment_conflict"):
+                api.call(request(dict(claims, history=dict(claims["history"], pvcUid="other-pvc"))))
+            with self.assertRaisesRegex(RecoveryError, "account_enrollment_requires_alias_challenge"):
+                w.challenge(tenant, "anchor")
+        else:
+            w.initialize(tenant)
         def challenge(alias):
             return api.call({"action": "challenge", "tenant": tenant, "kind": "anchor",
                              "targetRole": None, "targetPvcUid": None, "alias": alias})
-        with self.assertRaisesRegex(RecoveryError, "account_bootstrap_alias_mismatch"):
+        with self.assertRaisesRegex(RecoveryError, "account_(bootstrap_alias_mismatch|enrollment_requires_alias_challenge)"):
             challenge("e-" + "a" * 52)
         ch = challenge(alias)
+        before = store.read(tenant)
+        self.assertEqual(challenge(alias), ch)
+        self.assertEqual(store.read(tenant), before)
         technical = {"historyPasswords": self.passwords}
         def bootstrap(key, state=account):
             return cfg.bootstrap_candidate(a, b, api, self.f.witness_pub, ch, tenant,
@@ -351,8 +419,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(load(b, self.f.age[1])["routingAlias"], alias)
         now += 901  # Alias reservation deadline must not invalidate committed account.
         self.assertEqual(status(w, alias)["state"], "bound")
-        with self.assertRaisesRegex(RecoveryError, "account_pre_enrollment_requires_alias_challenge"):
+        with self.assertRaisesRegex(RecoveryError, "account_(pre_enrollment|enrollment)_requires_alias_challenge"):
             w.challenge(tenant, "anchor")
+        if dynamic:
+            self.assertEqual(api.call(enrollment_request)["generation"], 1)
+            with self.assertRaisesRegex(RecoveryError, "account_writer_enrollment_requires_verified_admission"):
+                enroll_writers(w, tenant, {r: {"podUid": r + "-pod", "nodeUid": r + "-node",
+                    "pvcUids": [r + "-pvc"]} for r in roles})
         changed = dict(account, emailVerifiedUnix=now, verificationTokenHash=None,
                        verificationExpiresUnix=None, trialUntilUnix=now + 2628000)
         with self.assertRaisesRegex(RecoveryError, "config_email_change_requires_alias_transaction"):

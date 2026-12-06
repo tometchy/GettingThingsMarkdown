@@ -119,6 +119,48 @@ def main():
         assert store.cas(alias,store.read(alias)[1],before_alias[0])
         assert status(aw2,alias)["tenant"]==winner["tenant"]
         before_alias=store.read(alias)
+        # Dynamic trust genesis uses the same real etcd/watermark CAS and
+        # can be reloaded by a fresh witness with no per-tenant config.
+        import base64
+        from account_enrollment import authorities
+        from recovery_crypto import public_der
+        from witness_api import dispatch
+        dynamic_tenant, dynamic_alias = "gtm-" + "9"*32, "e-" + "c"*51 + "q"
+        authority_path = root/"account-authorities.json"
+        authority_path.write_text(json.dumps({r: {"cloud": r, "publicKey": str(keys[r][1]),
+            "sourceUrlTemplate": "https://" + r + ".example.invalid/{tenant}/repo.git"}
+            for r in ("sync","history")}))
+        trusted = authorities(authority_path,keys["witness"][0])
+        def dynamic_witness(backend):
+            return Witness(None,{},keys["witness"][0],clock=lambda:now[0],
+                           store=WatermarkedStore(backend,alias_journal),account_authorities=trusted)
+        dw1,dw2=dynamic_witness(store),dynamic_witness(EtcdStore(a.endpoint,insecure_test=True,timeout=3))
+        reserve(dw1,dynamic_alias,dynamic_tenant)
+        proofs={}
+        for r in ("sync","history"):
+            key=root/(r+"-tenant.key")
+            subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],check=True)
+            proofs[r]=sign({"schema":1,"kind":"account_repo_allocation","tenant":dynamic_tenant,
+                "alias":dynamic_alias,"role":r,"cloud":r,"pvcUid":r+"-data","nodeUid":r+"-node",
+                "publicKeyDer":base64.b64encode(public_der(key,True)).decode(),
+                "sourceUrl":trusted[r]["sourceUrlTemplate"].replace("{tenant}",dynamic_tenant),
+                "issuedUnix":now[0],"emptyBareGit":True,"writersAbsent":True},keys[r][0])
+        request={"action":"account-enroll","tenant":dynamic_tenant,"alias":dynamic_alias,"allocations":proofs}
+        def enroll(w):
+            try:
+                return dispatch(w,request)
+            except RecoveryError as exc:
+                assert str(exc)=="account_enrollment_cas_conflict",str(exc)
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(enroll,[dw1,dw2]))
+        assert any(outcomes)
+        enrolled=store.read(dynamic_tenant)
+        assert dw2.status(dynamic_tenant)["generation"]==0
+        assert dispatch(dw2,request)==next(x for x in outcomes if x is not None)
+        assert store.read(dynamic_tenant)==enrolled
+        assert status(dw2,dynamic_alias)["state"]=="pending"
+        assert not dw2.cfg
         before=store.read(OTHER)
         subprocess.run(["docker","stop",*a.stop],check=True,stdout=subprocess.DEVNULL)
         try:
@@ -138,7 +180,8 @@ def main():
             minority=Witness(None,cfg,keys["witness"][0],
                 store=WatermarkedStore(single,alias_journal))
             for operation in (lambda:status(minority,alias),
-                              lambda:reserve(minority,"e-"+"b"*51+"q",loser)):
+                              lambda:reserve(minority,"e-"+"b"*51+"q",loser),
+                              lambda:dispatch(dynamic_witness(single),request)):
                 try:
                     operation()
                 except RecoveryError:
@@ -158,6 +201,9 @@ def main():
         assert after==before
         assert store.read(alias)==before_alias
         assert status(aw2,alias)["tenant"]==winner["tenant"]
+        assert store.read(dynamic_tenant)==enrolled
+        assert dispatch(dw2,request)["generation"]==0
+        print("PASS: dynamic account trust quorum genesis, concurrent retry, restart and minority refusal")
         print("PASS: watermarked alias reservation race, retry, expiry without reuse, substitution and minority refusal")
         print("PASS: real three-member etcd CAS, concurrent witnesses, minority refuses reads/writes, recovery preserves signed state")
         # Independent directory is outside the disposable etcd cluster.

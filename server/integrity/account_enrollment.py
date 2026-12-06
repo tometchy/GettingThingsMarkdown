@@ -29,7 +29,7 @@ def authorities(path, witness_key):
         require(u.scheme == "https" and u.hostname and not u.username and not u.password
                 and not u.query and not u.fragment and u.path.endswith("/repo.git"),
                 "invalid_account_source_template")
-        key = str(Path(entry["publicKey"]).resolve(strict=True))
+        key = public_der(Path(entry["publicKey"]).resolve(strict=True))
         fp = fingerprint(key)
         require(fp not in fps and entry["cloud"] not in clouds and u.hostname not in hosts,
                 "account_authorities_not_independent")

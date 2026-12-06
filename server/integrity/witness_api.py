@@ -272,8 +272,10 @@ def main():
         store = WatermarkedStore(store, args.watermark_dir)
     require(not args.alias_client_fingerprint or bool(args.watermark_dir),
             "alias_requires_watermarked_quorum")
-    from account_enrollment import authorities
-    enrollment = authorities(args.account_enrollment_config, args.key) if args.account_enrollment_config else None
+    enrollment = None
+    if args.account_enrollment_config:
+        from account_enrollment import authorities
+        enrollment = authorities(args.account_enrollment_config, args.key)
     w = Witness(args.state_dir, config(args.config, args.key, allow_empty=enrollment is not None),
                 args.key, store=store, account_authorities=enrollment)
     tls = tls_context(args.cert, args.tls_key, args.client_ca)

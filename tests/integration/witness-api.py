@@ -143,7 +143,7 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 self.connect(name).call({"action":"alias-reserve","alias":alias,"tenant":TENANT})
         c=self.connect("alias")
-        for action in ("status","anchor","writer-permit","retention-intent-open","initialize"):
+        for action in ("status","anchor","writer-permit","retention-intent-open","initialize","account-enroll"):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 c.call({"action":action,"tenant":TENANT})
         for request in ({"action":"alias-status","alias":alias},
@@ -165,6 +165,8 @@ class Tests(unittest.TestCase):
         for action in ("initialize","activate","fence"):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
                 c.call({"tenant":TENANT,"action":action})
+        with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
+            c.call({"tenant":TENANT,"action":"account-enroll","alias":"e-"+"a"*52,"allocations":{}})
 
 
 if __name__=="__main__":
