@@ -54,6 +54,57 @@ def refmap(value):
     return value
 
 
+def account_watermark(envelope, key, tenant, *, private=False):
+    """Independently signed account version; never contains account data."""
+    if envelope is None:
+        return None
+    record = verify(envelope, key, private=private)
+    require(isinstance(record, dict)
+            and set(record) == {"schema", "kind", "tenant", "version", "recordDigest"}
+            and type(record["schema"]) is int and record["schema"] == 1
+            and record["kind"] == "account_config_watermark" and record["tenant"] == tenant
+            and type(record["version"]) is int and record["version"] > 0
+            and isinstance(record["recordDigest"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", record["recordDigest"]),
+            "invalid_account_watermark")
+    return record
+
+
+def advance_account_watermark(w, state, manifest, sync, history):
+    """Called inside the existing frozen-anchor CAS, after both signatures
+    and complete Git manifests have been checked. No separate write/ACK.
+    """
+    prior = account_watermark(state.get("accountWatermark"), w.key, state["tenant"], private=True)
+    a, b = sync.get("accountConfig"), history.get("accountConfig")
+    require(a == b, "account_config_attestations_disagree")
+    tenant_ref = "refs/heads/gtm-tenant"
+    if a is None:
+        require(prior is None or manifest[tenant_ref] == state["refs"][tenant_ref],
+                "account_config_attestation_required")
+        return
+    from witness_watermark import WatermarkedStore
+    require(isinstance(w.store, WatermarkedStore), "account_requires_watermarked_quorum")
+    require(isinstance(a, dict)
+            and set(a) == {"version", "recordDigest", "previousConfig", "generation"}
+            and type(a["version"]) is int and a["version"] > 0
+            and type(a["generation"]) is int and 1 < a["generation"] <= state["generation"] + 1
+            and isinstance(a["recordDigest"], str) and re.fullmatch(r"[a-f0-9]{64}", a["recordDigest"])
+            and (a["previousConfig"] is None or isinstance(a["previousConfig"], str)
+                 and re.fullmatch(r"[a-f0-9]{64}", a["previousConfig"])),
+            "invalid_account_config_attestation")
+    if prior and a["version"] == prior["version"]:
+        require(a["recordDigest"] == prior["recordDigest"], "account_config_substitution")
+        return
+    require(a["generation"] == state["generation"] + 1
+            and manifest[tenant_ref] != state["refs"][tenant_ref]
+            and (prior is None or (a["version"] == prior["version"] + 1
+                                   and a["previousConfig"] == prior["recordDigest"])),
+            "account_config_watermark_conflict")
+    state["accountWatermark"] = sign({"schema": 1, "kind": "account_config_watermark",
+                                      "tenant": state["tenant"], "version": a["version"],
+                                      "recordDigest": a["recordDigest"]}, w.key)
+
+
 def config(path, witness_key):
     data = decode(read(path))
     require(isinstance(data, dict) and set(data) == {"tenants"}, "invalid_config")
@@ -114,6 +165,7 @@ class Witness:
                     and h["freezeDigest"]==digest(state["writerFence"]["freeze"])
                     and h["activationAllowed"] is False and h["sourceDeletionAllowed"] is False,
                     "invalid_frozen_provider_handoff")
+        account_watermark(state.get("accountWatermark"), self.key, tenant, private=True)
         if state['generation']:
             anchor = verify(state['anchor'], self.key, private=True)
             require(anchor['generation'] == state['generation'] and anchor['tenant'] == tenant
@@ -234,8 +286,11 @@ class Witness:
         require(challenge is not None and self.now() < challenge["expiresUnix"], "challenge_expired")
         entry = self.cfg[s["tenant"]][role]
         data = verify(envelope, entry["publicKey"])
-        require(isinstance(data, dict) and set(data) == {"schema", "kind", "tenant", "role", "cloud",
-                "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}, "invalid_evidence_schema")
+        fields = {"schema", "kind", "tenant", "role", "cloud",
+                  "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}
+        if challenge.get("purpose") == "frozen_final_anchor" and isinstance(data, dict) and "accountConfig" in data:
+            fields.add("accountConfig")
+        require(isinstance(data, dict) and set(data) == fields, "invalid_evidence_schema")
         require(data["schema"] == 1 and data["kind"] == "replica_scan" and data["tenant"] == s["tenant"]
                 and data["role"] == role and data["cloud"] == entry["cloud"]
                 and data["challengeDigest"] == digest(challenge), "evidence_identity_mismatch")
@@ -251,6 +306,9 @@ class Witness:
             require(ch is not None and ch["kind"] == "anchor" and s["repair"] is None, "no_anchor_challenge")
             a, b = self.evidence(s, "sync", sync), self.evidence(s, "history", history)
             require(a == b, "replicas_disagree")
+            require(s.get("accountWatermark") is None
+                    or a["refs/heads/gtm-tenant"] == s["refs"]["refs/heads/gtm-tenant"],
+                    "account_config_requires_frozen_anchor")
             # No branch deletion or non-head rewrite in this phase. Actual
             # ancestry is attested by both independent agents.
             for ref, oid in s["refs"].items():

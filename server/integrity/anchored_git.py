@@ -56,7 +56,7 @@ def git(repo, *args, data=None, index=None, worktree=None):
                    data=data, env=env, operation="git_" + args[0].replace("-", "_"))
 
 
-def current(api, public, tenant):
+def current(api, public, tenant, *, include_account_watermark=False):
     require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_recovery_tenant")
     state = api.call({"action": "status", "tenant": tenant})
     require(isinstance(state, dict) and isinstance(state.get("retentionDigest"), str),
@@ -69,6 +69,9 @@ def current(api, public, tenant):
             and anchor.get("generation") == snap["generation"]
             and anchor.get("refsDigest") == digest(snap["refs"])
             and digest(anchor) == snap["anchorDigest"], "recovery_anchor_mismatch")
+    if include_account_watermark:
+        from recovery_witness import account_watermark
+        snap["accountWatermark"] = account_watermark(state.get("accountWatermark"), public, tenant)
     return anchor, snap
 
 

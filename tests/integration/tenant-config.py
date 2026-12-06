@@ -133,6 +133,9 @@ class Tests(unittest.TestCase):
         with self.assertRaises((RecoveryError, IntegrityError)):
             self.f.load(other, self.f.age[1])
         self.f.anchor(staged["refs"])
+        with self.assertRaisesRegex(RecoveryError, "config_account_watermark_mismatch"):
+            self.f.load(other, self.f.age[1])
+        self.f.anchor(staged["refs"], account=True)
         self.assertEqual(self.f.load(other, self.f.age[1])["account"], account)
         self.assertEqual(self.f.load()["schema"], 2)
         with self.assertRaisesRegex(RecoveryError, "config_account_removal"):
@@ -145,9 +148,118 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError, "config_candidate_review_changed"):
             self.replicate_config(other, staged)
         self.replicate_config(other, second)
-        self.f.anchor(second["refs"])
+        self.f.anchor(second["refs"], account=True)
         self.assertEqual(self.f.load(other, self.f.age[1])["account"], changed)
         self.assertEqual(self.f.load()["version"], 2)
+
+    def test_real_frozen_anchor_commits_account_watermark_with_dual_git(self):
+        # Real Git/age, independent replica signing keys and real witness
+        # transaction/watermark code; local CAS fixture, not a cloud quorum.
+        import frozen_anchor
+        from recovery_crypto import canonical, sign
+        from recovery_witness import Witness
+        from witness_api import dispatch
+        from witness_watermark import WatermarkedStore
+        from replica_evidence import attest
+        from tenant_config_fixture import run
+
+        class CAS:
+            raw, revision = None, 0
+            def read(self, tenant):
+                return self.raw, self.revision
+            def cas(self, tenant, revision, raw):
+                if revision != self.revision:
+                    return False
+                self.raw, self.revision = raw, self.revision + 1
+                return True
+
+        role_keys, roles = {}, {}
+        from recovery_crypto import fingerprint
+        for role in ("sync", "history"):
+            key, pub = self.root / (role + ".key"), self.root / (role + ".pub")
+            run("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key))
+            run("openssl", "pkey", "-in", str(key), "-pubout", "-out", str(pub))
+            role_keys[role] = key
+            roles[role] = {"cloud": role, "publicKey": str(pub), "fingerprint": fingerprint(pub),
+                           "sourceUrl": "https://" + role + ".example.test/repo"}
+        watermark = self.root / "watermark"
+        watermark.mkdir(mode=0o700)
+        backend = CAS()
+        w = Witness(None, {self.f.tenant: roles}, self.f.witness_key, lambda: 123500,
+                    store=WatermarkedStore(backend, watermark))
+        tenant = self.f.tenant
+        w.initialize(tenant)
+        other = self.root / "b.git"
+        self.f.replicate(other)
+
+        class API:
+            def call(self, request):
+                return dispatch(w, request)
+
+        api = API()
+        def scans(ch, *, keys=True):
+            def one(repo, role, age):
+                return attest(repo, ch, self.f.witness_pub, role_keys[role], tenant,
+                              role, role, lambda: 123500, 60,
+                              config_public=self.f.config_pub if keys else None,
+                              age_key=age if keys else None)
+            return one(self.repo, "sync", self.f.age[0]), one(other, "history", self.f.age[1])
+
+        ch = w.challenge(tenant, "anchor")
+        w.anchor(tenant, *scans(ch, keys=False))
+        # Existing writer-stop state machine is separately exercised by
+        # recovery-witness.py. Only its completed fixture is installed here.
+        with w.transaction(tenant) as s:
+            s["writerFence"] = {"phase": "frozen", "epoch": 1, "freeze": {
+                "plan": None, "challenge": {"notBeforeUnix": 123500},
+                "proofs": {role: {"payload": {"verifiedUnix": 123500}} for role in roles}}}
+
+        def stage(version, account):
+            return cfg.stage(self.repo, api, self.f.witness_pub, tenant, self.f.config_pub,
+                             self.f.config_key, self.f.age[0], self.f.recipients, version,
+                             {"historyPasswords": self.passwords}, account=account)
+        def replicate(candidate):
+            return cfg.replicate_candidate(self.repo, other, api, self.f.witness_pub, tenant,
+                        self.f.config_pub, self.f.age[0], self.f.age[1], digest(candidate["refs"]))
+        def load(repo, key):
+            return cfg.load(repo, api, self.f.witness_pub, tenant, self.f.config_pub, key)
+        def commit(ch, a, b):
+            return dispatch(w, {"action": "frozen-anchor-commit", "tenant": tenant,
+                               "challenge": ch, "sync": a, "history": b,
+                               "expectedRefsDigest": digest(a["payload"]["refs"])})
+
+        first = stage(0, self.account())
+        replicate(first)
+        ch = frozen_anchor.challenge(w, tenant)
+        a, b = scans(ch)
+        before = w.status(tenant)
+        with self.assertRaisesRegex(RecoveryError, "account_config_attestations_disagree"):
+            commit(ch, a, scans(ch, keys=False)[1])
+        self.assertEqual(w.status(tenant), before)
+        with self.assertRaises((RecoveryError, IntegrityError)):
+            load(other, self.f.age[1])
+        commit(ch, a, b)
+        self.assertEqual(load(other, self.f.age[1])["version"], 1)
+        committed = backend.raw
+        changed = dict(self.account(), emailVerifiedUnix=123500, verificationTokenHash=None,
+                       verificationExpiresUnix=None, trialUntilUnix=2720000)
+        second = stage(1, changed)
+        replicate(second)
+        ch = frozen_anchor.challenge(w, tenant)
+        a, b = scans(ch)
+        with self.assertRaisesRegex(RecoveryError, "account_config_attestation_required"):
+            commit(ch, *scans(ch, keys=False))
+        forged = dict(b["payload"])
+        forged["accountConfig"] = dict(forged["accountConfig"], recordDigest="0" * 64)
+        with self.assertRaisesRegex(RecoveryError, "account_config_attestations_disagree"):
+            commit(ch, a, sign(forged, role_keys["history"]))
+        commit(ch, a, b)
+        self.assertEqual(load(self.repo, self.f.age[0])["account"], changed)
+        self.assertEqual(load(other, self.f.age[1])["version"], 2)
+        # Full etcd rollback cannot resurrect the previously committed account.
+        backend.raw, backend.revision = committed, backend.revision + 1
+        with self.assertRaisesRegex(RecoveryError, "witness_state_rollback_or_substitution"):
+            load(other, self.f.age[1])
 
     def test_account_schema_rejects_plaintext_and_unsafe_values(self):
         account = self.account()

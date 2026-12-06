@@ -34,7 +34,7 @@ class Fixture:
         assert request == {"action": "status", "tenant": self.tenant}
         return self.state
 
-    def anchor(self, manifest):
+    def anchor(self, manifest, *, account=False):
         generation = self.state.get("generation", 0) + 1
         a = {"schema": 1, "kind": "generation", "tenant": self.tenant,
              "generation": generation, "previousDigest": self.state.get("anchorDigest"),
@@ -44,6 +44,12 @@ class Fixture:
                       "trustDigest": "f" * 64, "retentionDigest": "d" * 64, "repair": None, "challenge": None,
                       "writerFence": {"phase": "frozen", "epoch": 1,
                                       "freeze": {"plan": None, "proofs": {"sync": {}, "history": {}}}}}
+        if account:
+            record = config.read_record(self.repo, manifest[config.TENANT], a, self.tenant,
+                                        self.config_pub, self.age[0])
+            self.state["accountWatermark"] = sign({"schema": 1, "kind": "account_config_watermark",
+                "tenant": self.tenant, "version": record["version"], "recordDigest": digest(record)},
+                self.witness_key)
 
     def stage(self, version, passwords):
         return config.stage(self.repo, self, self.witness_pub, self.tenant,

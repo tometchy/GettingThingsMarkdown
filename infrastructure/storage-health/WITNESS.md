@@ -977,3 +977,7 @@ granted. Do not configure this scope in production yet. The same single
 authority / independent watermark limitation applies; separate directories
 are not safe HA. Real etcd and certificate-scope regressions use disposable
 fixtures. No additional permanent service, tenant data copy or price change.
+
+## Account config watermark (stage 2, frozen replicas)
+
+The existing frozen-anchor-commit accepts two replica_scan attestations augmented by independently decrypting the signed tenant.json.age via replica_evidence.py attest --config-public and --age-key. The accountConfig evidence contains only version, recordDigest, previousConfig and generation. The same signed witness state CAS, guarded by WatermarkedStore, commits the signed accountWatermark and anchor; no extra key/store or business data. Once committed, an ordinary anchor cannot advance gtm-tenant and a frozen anchor cannot change it without both matching proofs. Config reads and later candidate writes reject unwatermarked account records. Generic pre-enrollment anchors are not account admission; never use them to publish an initial account candidate. This is still isolated/stopped operation, not live API or dynamic enrollment. Test in tests/integration/tenant-config.py uses real Git/age, replica signatures and watermark with local CAS fixture; production quorum/HA and API integration remain open.

@@ -188,14 +188,24 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
     return record
 
 
+def check_account_watermark(record, snapshot):
+    watermark = snapshot["accountWatermark"]
+    if record is None or "account" not in record:
+        require(watermark is None, "config_account_watermark_missing_record")
+        return
+    require(watermark is not None and watermark["version"] == record["version"]
+            and watermark["recordDigest"] == digest(record), "config_account_watermark_mismatch")
+
+
 def load(repo, api, witness_public, tenant, config_public, age_key):
     """Read only from exact current anchored refs. Never print the returned secrets."""
     repo = Path(repo).resolve(strict=True)
-    anchor, snap = current(api, witness_public, tenant)
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
     manifest = anchored_manifest(repo, snap)
     record = read_record(repo, manifest[TENANT], anchor, tenant, config_public, age_key)
     require(record is not None, "config_missing")
-    require(refs(repo) == manifest and current(api, witness_public, tenant) == (anchor, snap),
+    check_account_watermark(record, snap)
+    require(refs(repo) == manifest and current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap),
             "config_state_changed")
     return record
 
@@ -208,10 +218,11 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
         validate_account(account)
     require(type(expected_version) is int and expected_version >= 0, "config_invalid_expected_version")
     repo = Path(repo).resolve(strict=True)
-    anchor, snap = current(api, witness_public, tenant)
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
     manifest = anchored_manifest(repo, snap)
     old = manifest[TENANT]
     prior = read_record(repo, old, anchor, tenant, config_public, age_key)
+    check_account_watermark(prior, snap)
     require(expected_version == (prior["version"] if prior else 0), "config_version_conflict")
     require(prior is None or prior["recipients"] == sorted(recipients), "config_recipient_rotation_unsupported")
     require(prior is None or "account" not in prior or account is not None,
@@ -234,7 +245,7 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
     require(0 < len(encrypted) <= MAX_CIPHER, "config_ciphertext_size")
     candidate, expected = stage_blob(repo, manifest, BLOB, encrypted,
                                      "Signed encrypted tenant configuration candidate",
-                                     lambda: current(api, witness_public, tenant) == (anchor, snap))
+                                     lambda: current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap))
     return {"version": record["version"], "generation": record["generation"], "refs": expected,
             "configCommit": candidate, "acknowledged": False, "activationAllowed": False}
 
@@ -255,7 +266,7 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
     require(all(git(p, "rev-parse", "--is-bare-repository").strip() == b"true"
                 for p in (source, target)), "config_replica_must_be_bare")
     require(type(timeout) is int and timeout > 0, "config_invalid_timeout")
-    anchor, snap = current(api, witness_public, tenant)
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
     base = snap["refs"]
     candidate = refs(source)
     require(digest(candidate) == expected_refs_digest, "config_candidate_review_changed")
@@ -263,6 +274,8 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
             and all(candidate[k] == base[k] for k in base if k != TENANT),
             "config_candidate_refs_invalid")
     head = candidate[TENANT]
+    prior = read_record(source, base[TENANT], anchor, tenant, config_public, source_key)
+    check_account_watermark(prior, snap)
     require(parents(source, head) == [base[TENANT]], "config_candidate_parent_invalid")
     require(git(source, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
                 base[TENANT], head) == BLOB.encode() + b"\0",
@@ -277,7 +290,7 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
     scan(target, before, timeout)
 
     def check():
-        require(current(api, witness_public, tenant) == (anchor, snap)
+        require(current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap)
                 and refs(source) == candidate, "config_replication_state_changed")
 
     check()

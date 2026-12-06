@@ -415,3 +415,7 @@ account_alias_reserved, account_alias_cas_conflict, watermark rollback
 oraz quorum. Nie przywracaj wcześniejszego stanu. routingAllowed jest zawsze false.
 Reprodukcja: `python3 tests/integration/witness-api.py` i istniejący
 `bash tests/integration/witness-etcd.sh` (disposable lokalny etcd, nie produkcja).
+
+### Zatwierdzenie podpisanej konfiguracji konta (zatrzymane repliki)
+
+Po istniejącym dual candidate CAS uzyskaj świeży frozen-anchor-challenge. Na każdej niezależnej, zatrzymanej replice wykonaj istniejący `replica_evidence.py attest` z dotychczasowymi argumentami oraz `--config-public "$CONFIG_PUBLIC" --age-key "$LOCAL_AGE_KEY"`. Klucze są lokalne i odrębne; nie przekazuj klucza age do witnessa. Wyślij oba dowody w istniejącym frozen-anchor-commit wraz z reviewed expectedRefsDigest. Zatwierdzenie zapisuje anchor i podpisany accountWatermark w tym samym watermarked CAS. Odczyt statusu i konfiguracji ma pokazać tę samą wersję i skrót. Przy `account_config_attestations_disagree`, `config_account_watermark_mismatch` lub `account_config_watermark_conflict` zatrzymaj operację i porównaj oba aktualne refy, podpisy, wersję i skrót; nigdy nie resetuj ani nie potwierdzaj wcześniejszego rekordu. Bez watermarka nie potwierdzaj konta. Nie jest to aktywacja ani publiczny bootstrap/API; zwykły anchor nie może zmienić gtm-tenant po zatwierdzeniu accountWatermark. Test: `python3 tests/integration/tenant-config.py` (w środowisku z git, age i openssl).

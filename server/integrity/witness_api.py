@@ -109,6 +109,7 @@ def dispatch(witness, data):
                 "refs": s["refs"], "trustDigest": s["trustDigest"],
                 "retentionDigest": retention_digest(s),
                 "anchorDigest": s["anchorDigest"], "anchor": s.get("anchor"), "repair": s["repair"],
+                "accountWatermark": s.get("accountWatermark"),
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}
     if operation == "frozen-anchor-challenge":
