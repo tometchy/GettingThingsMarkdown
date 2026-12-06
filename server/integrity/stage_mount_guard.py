@@ -91,7 +91,7 @@ def verify_binding(kube, witness, public, storage_inventory, repair_class, host_
     return primary
 
 
-def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
+def verify_pv(kube, storage_inventory, identity, cfg):
     pv = kube.get("/api/v1/persistentvolumes/" + cfg["pvName"])
     where = mapping(pv, storage_inventory[1])
     node = storage_inventory[1].get(cfg["nodeName"])
@@ -102,6 +102,11 @@ def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
             and pv["spec"]["local"]["path"] == cfg["mount"]
             and pv["spec"]["claimRef"]["uid"] == cfg["pvcUid"]
             and pv["status"]["phase"] == "Bound", "staging_pv_or_host_mapping_mismatch")
+    return pv
+
+
+def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
+    verify_pv(kube, storage_inventory, identity, cfg)
     # The trusted host has already provisioned/tagged the exact LV for this
     # PVC. Never derive a device from a mutable major:minor alone.
     lv_cfg = {"tenant": cfg["tenant"], "role": cfg["role"],

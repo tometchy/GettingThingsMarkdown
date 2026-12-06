@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """One-shot trusted host bootstrap of the final repository for ONE role.
 
-No writer permit, mounting, LVM changes, API writes or private replica key.
+No writer permit, API writes or private replica key. Explicit development
+volume preparation can create a new linear LV in a pinned single-PV VG.
 The host owns the pinned inventory and authority key; the public API must
 never be allowed to select these files or execute this command directly.
 """
@@ -14,18 +15,22 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import time
 from urllib.parse import urlsplit
 
 from account_allocator import reconcile, reservation_guard
+from account_alias import check_alias
+from account_volume import prepare_volume
+from recovery_binding import size
 from anchored_git import command, git
 from controller import inventory
 from host_runtime_fence import Cri, CID
 from kube_client import ApiError, Kube
-from local_lvm_fence import Lvm
+from local_lvm_fence import Lvm, host_lock
 from recovery_crypto import RecoveryError, decode, public_der, read, sign
-from recovery_witness import require
-from stage_mount_guard import verify_target, volume_configuration
+from recovery_witness import require, TENANT
+from stage_mount_guard import verify_pv, verify_target, volume_configuration
 from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
 from witness_client import Client
 
@@ -141,7 +146,7 @@ def prepare_repository(root, role, check):
 
 
 def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key, replica_public,
-                *, clock=time.time):
+                *, clock=time.time, prepare_volumes=False):
     require(isinstance(cfg, dict) and set(cfg) == {"tenant", "alias", "role", "storageClass",
             "clouds", "requests", "volumes", "sourceUrl"}, "invalid_account_host_inventory")
     tenant, alias, role = cfg["tenant"], cfg["alias"], cfg["role"]
@@ -151,7 +156,17 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
     if role == "sync" and "sync-live" in cfg["requests"]:
         expected.add("sync-live")
     require(set(cfg["volumes"]) == expected, "account_host_volume_set_mismatch")
-    volumes = {k: volume_configuration(v) for k,v in cfg["volumes"].items()}
+    volumes = {}
+    pending = set()
+    for claim, v in cfg["volumes"].items():
+        if prepare_volumes and v.get("lvUuid") is None:
+            # Validate the closed inventory before any native operation;
+            # only the newly discovered LV UUID may be filled locally.
+            volume_configuration({**v,"lvUuid":"000000-0000-0000-0000-0000-0000-0000"})
+            volumes[claim] = dict(v)
+            pending.add(claim)
+        else:
+            volumes[claim] = volume_configuration(v)
     require(all(v["tenant"] == tenant and v["role"] == role and v["machineId"] == machine_id
                 and v["nodeName"] == volumes[primary]["nodeName"] for v in volumes.values()),
             "account_host_identity_mismatch")
@@ -167,6 +182,32 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
     require(node and node["cloud"] == cloud, "account_host_node_mismatch")
     initial = reservation_guard(witness, tenant, alias, clock())
 
+    def check_allocation():
+        result = reconcile(kube, witness, storage, cfg["storageClass"], tenant, alias,
+                           cfg["clouds"], cfg["requests"], apply=False, clock=clock)
+        require(result["state"] == "allocated" and not result["activationAllowed"],
+                "account_final_allocation_not_verified")
+        require(reservation_guard(witness, tenant, alias, clock()) == initial,
+                "account_reservation_changed_during_allocation")
+        runtime_empty(cri, tenant)
+        for claim, v in volumes.items():
+            require(result["bindings"][claim] == {"pvcUid":v["pvcUid"], "pvUid":v["pvUid"],
+                    "nodeUid":node["uid"], "cloud":cloud}, "account_host_binding_mismatch")
+            verify_pv(kube, storage, {"target_cloud":cloud}, v)
+        return result
+
+    observed = check_allocation()
+    for claim in sorted(pending):
+        v = volumes[claim]
+        def capacity():
+            pv = verify_pv(kube,storage,{"target_cloud":cloud},v)
+            return size(pv["spec"]["capacity"]["storage"])
+        expected_capacity = capacity()
+        def guard():
+            require(check_allocation() == observed and capacity() == expected_capacity,
+                    "account_host_binding_changed")
+        volumes[claim] = prepare_volume(lvm,v,expected_capacity,guard)
+
     with ExitStack() as stack:
         fds = {}
         for claim, v in sorted(volumes.items()):
@@ -175,18 +216,11 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
             fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
             fds[claim] = fd
         def check():
-            result = reconcile(kube, witness, storage, cfg["storageClass"], tenant, alias,
-                               cfg["clouds"], cfg["requests"], apply=False, clock=clock)
-            require(result["state"] == "allocated" and not result["activationAllowed"],
-                    "account_final_allocation_not_verified")
-            require(reservation_guard(witness, tenant, alias, clock()) == initial,
-                    "account_reservation_changed_during_allocation")
-            runtime_empty(cri, tenant)
+            result = check_allocation()
+            require(result == observed, "account_host_binding_changed")
             raw = Path("/proc/self/mountinfo").read_text()
             entries = mount_entries(raw)
             for claim, v in volumes.items():
-                require(result["bindings"][claim] == {"pvcUid":v["pvcUid"], "pvUid":v["pvUid"],
-                        "nodeUid":node["uid"], "cloud":cloud}, "account_host_binding_mismatch")
                 mounted = verify_target(kube, storage, {"target_cloud":cloud}, v, lvm, raw)
                 require(sum(e["device"] == mounted["device"] for e in entries) == 1
                         and mounted["mountId"] == fd_mount_id(fds[claim])
@@ -213,14 +247,33 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for field in ("inventory","host-inventory","authority-key","replica-public","cri-socket",
+    for field in ("inventory","authority-key","cri-socket",
                   "kube-endpoint","kube-ca","kube-token","witness-endpoint","witness-ca",
                   "witness-cert","witness-key"):
         p.add_argument("--"+field, required=True)
+    host = p.add_mutually_exclusive_group(required=True)
+    host.add_argument("--host-inventory")
+    host.add_argument("--host-inventory-root")
+    public = p.add_mutually_exclusive_group(required=True)
+    public.add_argument("--replica-public")
+    public.add_argument("--replica-public-root")
+    p.add_argument("--prepare-development-volumes", action="store_true")
     p.add_argument("--apply-development-enrollment", action="store_true", required=True)
     a = p.parse_args()
     try:
         require(os.geteuid() == 0, "trusted_host_root_required")
+        request = None
+        if a.host_inventory_root:
+            require(a.replica_public_root is not None, "account_host_public_root_required")
+            request = decode(sys.stdin.buffer.read(4097))
+            require(isinstance(request,dict) and set(request) == {"tenant","alias"}
+                    and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
+                    "invalid_account_host_request")
+            check_alias(request["alias"])
+            a.host_inventory = str(Path(a.host_inventory_root)/(request["tenant"]+".json"))
+            a.replica_public = str(Path(a.replica_public_root)/(request["tenant"]+".pem"))
+        else:
+            require(a.replica_public is not None, "account_host_public_file_required")
         paths = (a.inventory,a.host_inventory,a.authority_key,a.replica_public,a.kube_ca,
                  a.kube_token,a.witness_ca,a.witness_cert,a.witness_key)
         for path in paths:
@@ -229,16 +282,19 @@ def main():
                     and all(parent.stat().st_uid == 0 and not parent.stat().st_mode&0o022
                             for parent in p.parents), "untrusted_account_host_directory")
         cfg = decode(read(a.host_inventory))
+        if request is not None:
+            require(all(cfg[k] == request[k] for k in request), "account_host_request_mismatch")
         require(all(Path(v["mount"]) not in Path(path).parents
                     for v in cfg["volumes"].values() for path in paths),
                 "account_trust_file_on_tenant_volume")
         for path in (a.authority_key,a.kube_token,a.witness_key):
             require(not Path(path).stat().st_mode & 0o077, "insecure_host_credential")
-        proof = enroll_role(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),
-            Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key),
-            inventory(decode(read(a.inventory))), cfg, Lvm(),
-            Cri(a.cri_socket), Path("/etc/machine-id").read_text().strip(),
-            a.authority_key,a.replica_public)
+        with host_lock():
+            proof = enroll_role(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),
+                Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key),
+                inventory(decode(read(a.inventory))), cfg, Lvm(),
+                Cri(a.cri_socket), Path("/etc/machine-id").read_text().strip(),
+                a.authority_key,a.replica_public,prepare_volumes=a.prepare_development_volumes)
         print(json.dumps(proof, separators=(",",":")))
     except (RecoveryError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
             RuntimeError,subprocess.SubprocessError) as exc:

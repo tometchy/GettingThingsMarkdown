@@ -121,6 +121,20 @@ class Tests(unittest.TestCase):
         self.assertEqual(refs(b),manifest)
         self.assertFalse(result["activationAllowed"])
 
+    def test_explicit_missing_status_is_not_any_conflict(self):
+        c=self.connect("coordinator")
+        def missing(tenant):
+            raise crypto.RecoveryError("witness_state_missing")
+        self.fake.status=missing
+        self.assertIsNone(c.call({"action":"status","tenant":TENANT},missing_ok=True))
+        with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
+            c.call({"action":"status","tenant":TENANT})
+        def corrupt(tenant):
+            raise crypto.RecoveryError("invalid_witness_state_or_trust_change")
+        self.fake.status=corrupt
+        with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
+            c.call({"action":"status","tenant":TENANT},missing_ok=True)
+
     def test_other_valid_certificate_denied(self):
         with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
             self.connect("other").call({"tenant":TENANT,"action":"status"})

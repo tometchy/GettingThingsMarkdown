@@ -258,6 +258,51 @@ def main():
             # their fresh live volume semantics.
             shutil.rmtree(repo)
             print("PASS: actual final bare Git on LVM and host authority signature; dirty repo, CRI and binding rejected.",flush=True)
+            # Same signer now creates the exact final LV, filesystem and mount
+            # from a trusted empty PV slot, and retries without reformatting.
+            with tempfile.TemporaryDirectory(prefix="gtmd-account-slot-",dir="/run") as slot:
+                slot_root=Path(slot)
+                final_mount=slot_root/"final"
+                final_mount.mkdir()
+                new_pvc=uid()
+                new_cfg={**host_cfg["volumes"]["sync-data"],"pvName":"ci-new",
+                         "pvUid":uid(),"pvcUid":new_pvc,"mount":str(final_mount),"lvUuid":None}
+                new_pv={**live_pv,"metadata":{**live_pv["metadata"],"uid":new_cfg["pvUid"],"name":"ci-new"},
+                        "spec":{**live_pv["spec"],"local":{"path":str(final_mount)},
+                                "claimRef":{"uid":new_pvc},"capacity":{"storage":"32Mi"}}}
+                new_storage=storage_inventory({"storageClasses":["repair"],"nodes":[
+                    {"name":"ci-node","uid":node_uid,"hostname":"ci-host","cloud":"a",
+                     "disks":[{"id":"a"*24,"mount":str(slot_root)}]}]})
+                class NewKube:
+                    def get(self,path):
+                        assert path=="/api/v1/persistentvolumes/ci-new"
+                        return new_pv
+                result={**host_result,"bindings":{"sync-data":{"pvcUid":new_pvc,"pvUid":new_cfg["pvUid"],
+                         "nodeUid":node_uid,"cloud":"a"}}}
+                def prepare_sign(config=new_cfg,cri=Cri()):
+                    with patch.object(account_host,"reconcile",return_value=result):
+                        return account_host.enroll_role(NewKube(),AccountWitness(),new_storage,
+                            {**host_cfg,"volumes":{"sync-data":config}},backend,cri,
+                            cfg["machineId"],key,replica_pub,clock=lambda:now,prepare_volumes=True)
+                try:
+                    reject(lambda:prepare_sign({**new_cfg,"vgUuid":"000000-0000-0000-0000-0000-0000-0000"}),
+                           "account_pool_vg_mismatch")
+                    reject(lambda:prepare_sign(cri=BusyCri()),"account_runtime_writer_present")
+                    assert not (Path("/dev")/vg/("pvc-"+new_pvc)).exists()
+                    created=prepare_sign()
+                    assert verify(created,public)["pvcUid"]==new_pvc
+                    assert (final_mount/"git"/"HEAD").read_text()=="ref: refs/heads/main\\n"
+                    assert prepare_sign()==created
+                    created_lv=lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]
+                    run("umount",str(final_mount))
+                    assert prepare_sign()==created
+                    assert lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]==created_lv
+                    (final_mount/"unexpected").write_text("do not format")
+                    reject(prepare_sign,"account_volume_not_empty")
+                    assert (final_mount/"unexpected").read_text()=="do not format"
+                finally:
+                    run("umount",str(final_mount),check=False)
+                print("PASS: real final LV creation, ext4 UUID, native mount, same bare Git retry and remount; dirty data preserved.",flush=True)
             # The actual stage runner pins both mount FDs and locks. Use
             # synthetic recorded receipt/restore boundary, not tenant data.
             attempt=mount/"ci-op-1"

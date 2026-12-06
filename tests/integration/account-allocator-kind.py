@@ -12,6 +12,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
 import account_allocator as a
+import account_coordinator as coordinator
+from unittest.mock import patch
 from account_alias import derive_alias
 from recovery_crypto import RecoveryError
 from kube_client import Kube
@@ -195,7 +197,56 @@ def main():
                  json.dumps(misuse).encode())
             assert get("-n",tenant,"get","pods")["items"] == []
             assert get("get","pv",names[3])["status"]["phase"] == "Available"
-            print("PASS: pending alias, final PVCs, actual binder, independent role placement, interrupted retry and writer admission denied.")
+            # Keep actual native PVC allocation/guards in the coordinator.
+            # The SSH endpoints and witness here are fixtures; independent
+            # mTLS/watermark and native LVM checks run in their own jobs.
+            hosts={b[role+"-data"]["nodeUid"]:{"destination":"gtmd@"+role+".invalid",
+                   "identityFile":role+"-key","knownHostsFile":role+"-known"}
+                   for role in ("sync","history")}
+            coord_cfg={"storageClass":CLASS,"clouds":{"sync":"a","history":"b"},
+                       "requests":requests,"hosts":hosts}
+            class Enrollment:
+                state=None
+                def call(self,request,*,missing_ok=False):
+                    if request["action"]=="status":
+                        assert missing_ok or self.state is not None
+                        return self.state
+                    assert request["action"]=="account-enroll" and self.state is None
+                    assert request["tenant"]==tenant and request["alias"]==alias
+                    self.state={"tenant":tenant,"generation":0,"activationAllowed":False,
+                        "writerFence":None,"trustDigest":"f"*64,
+                        "accountEnrollment":{"alias":alias,"allocations":{
+                            role:proof["payload"] for role,proof in request["allocations"].items()}}}
+                    return {"tenant":tenant,"state":"account_trust_enrolled","generation":0,
+                            "trustDigest":"f"*64,"activationAllowed":False}
+            enrollment=Enrollment()
+            calls=[]
+            def remote(host,t,a_value):
+                assert t==tenant and a_value==alias
+                role=host["destination"].split("@")[1].split(".")[0]
+                calls.append(role)
+                return {"payload":{"kind":"account_repo_allocation","tenant":t,"alias":a_value,
+                    "role":role,"emptyBareGit":True,"writersAbsent":True,**b[role+"-data"]},
+                    "signature":"fixture"}
+            def wrong(host,t,a_value):
+                proof=remote(host,t,a_value)
+                proof["payload"]["pvcUid"]="wrong"
+                return proof
+            with patch.object(coordinator,"host_command",return_value=["ssh"]):
+                try:
+                    coordinator.enroll(api,witness,enrollment,cfg,coord_cfg,tenant,alias,remote=wrong)
+                    raise AssertionError("incorrect host proof accepted")
+                except RecoveryError as exc:
+                    assert str(exc)=="account_host_proof_binding_mismatch"
+                assert enrollment.state is None and calls==["sync"]
+                calls.clear()
+                answer=coordinator.enroll(api,witness,enrollment,cfg,coord_cfg,tenant,alias,remote=remote)
+                assert answer["state"]=="account_trust_enrolled" and not answer["activationAllowed"]
+                assert calls==["sync","history"]
+                assert coordinator.enroll(api,witness,enrollment,cfg,coord_cfg,tenant,alias,remote=remote)==answer
+                assert calls==["sync","history"] # lost ACK: status, not new host proofs
+                assert reconcile(False)==result
+            print("PASS: pending alias, final PVCs, actual binder, independent role placement, interrupted retry and writer admission denied; coordinator drives exact bindings and no re-sign after enrollment.")
     finally:
         k("delete","validatingadmissionpolicybinding",*POLICIES,"--ignore-not-found",check=False)
         k("delete","validatingadmissionpolicy",*POLICIES,"--ignore-not-found",check=False)

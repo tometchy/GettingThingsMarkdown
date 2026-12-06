@@ -449,6 +449,71 @@ Po `account_allocator.py` i rzeczywistym bindzie finalnych PVC użyj `server/int
 
 Host inventory: `tenant, alias, role, storageClass, clouds, requests, volumes, sourceUrl`. Clouds i requests identyczne jak przy alokacji (bytes); volumes mapuje tylko claims tej roli (sync-data i ewentualnie sync-live albo history-data) na obiekt `tenant, role, machineId, nodeName, pvName, pvUid, pvcUid, mount, vgName, vgUuid, lvUuid`. Wymagany rzeczywisty przygotowany i oznaczony LV, cały ext4/xfs, dokładny local PV mount i niezmienny marker namespace. sourceUrl musi odpowiadać przypiętemu szablonowi witnessa. Operator ma obowiązek utrzymywać admission włączone i izolację hosta, bez niezaufanych lokalnych writerów lub alternatywnych mount namespace. Narzędzie nie tworzy ani nie montuje LV i nie dowodzi niezależności dostawców.
 
-Signer czyta aktualny pending alias, ponownie sprawdza binding, zdrowie, role i brak workloadów, lokalny CRI i mount FD; blokuje role-volume flock. Tworzy tylko pusty native bare Git w finalnym `git` lub `git/repositories/archive/history.git`, UID/GID 1000, sprawdza dokładny HEAD, refy, obiekty (także unreachable), konfigurację i brak dodatkowej treści, fsync. Nie nadpisuje niepustej ścieżki; nie resetuje Git ani aliasu. Zwraca istniejący format podpisanego `account_repo_allocation`, nigdy writer permit. Po obu dowodach koordynator używa istniejącego `account-enroll`; zachowaj dokładne envelope do retry, a po niepewnym ACK odczytaj witness — nie twórz nowej alokacji. Powtórne podpisanie ma nowy czas i nie zastąpi już zaakceptowanego dowodu. `account_host_binding_mismatch`, `account_runtime_writer_present`, `account_volume_not_empty`, `account_host_mount_alias`: zatrzymaj i sprawdź PVC/PV/LV UID, CRI, mountinfo i Git. Nie usuwaj treści ani markerów.
+Signer czyta aktualny pending alias, ponownie sprawdza binding, zdrowie, role i brak workloadów, lokalny CRI i mount FD; blokuje role-volume flock. Tworzy tylko pusty native bare Git w finalnym `git` lub `git/repositories/archive/history.git`, UID/GID 1000, sprawdza dokładny HEAD, refy, obiekty (także unreachable), konfigurację i brak dodatkowej treści, fsync. Nie nadpisuje niepustej ścieżki; nie resetuje Git ani aliasu. Zwraca istniejący format podpisanego `account_repo_allocation`, nigdy writer permit. Po obu dowodach koordynator używa istniejącego `account-enroll`; po niepewnym ACK odczytuje istniejący enrollment i porównuje binding — nie tworzy nowej alokacji. Powtórne podpisanie ma nowy czas i nie zastąpi już zaakceptowanego dowodu. `account_host_binding_mismatch`, `account_runtime_writer_present`, `account_volume_not_empty`, `account_host_mount_alias`: zatrzymaj i sprawdź PVC/PV/LV UID, CRI, mountinfo i Git. Nie usuwaj treści ani markerów.
 
 Test `tests/integration/local-lvm-fence-real.py`: disposable loop-backed LV, native Git i Ed25519, odrzucenie dirty repo/CRI/binding; K8s i CRI fixture. Osobny real kind test finalnych claims/admission i read-only actor. CI dokładnego head do sprawdzenia. Brak podłączenia produkcyjnego wykonania hostowego, bootstrap/update Git/age na mountach, API, routingu, live writer admission i AppDb removal. Bez nowych stałych usług, kopii, magazynów i bez zmiany cen.
+
+
+### Development: przygotowanie finalnego LV i wywołanie dwóch hostów
+
+Opcja `--prepare-development-volumes` w account_host wymaga istniejącego,
+niezmiennego native bind i zaufanego hostowego inventory. Dla każdej nowej
+pozycji w volumes podaj `lvUuid: null`, dokładne pvName/pvUid/pvcUid/nodeName,
+machineId, mount oraz vgName/vgUuid; mountpoint i rodzice muszą być
+root-owned, bez symlinków i group/world write; pusty mountpoint musi już
+istnieć. VG musi mieć dokładnie jeden PV. Nie wskazuj VG z cudzymi danymi
+ani nie zamawiaj zasobów. Po natywnym lvcreate w tej samej operacji mkfs
+ustawia UUID ext4 równy PVC UID; istniejący LV NIGDY nie jest formatowany.
+Podaj null ponownie po przerwaniu: exact tagged LV, UUID filesystemu,
+pojemność i pojedynczy mount są weryfikowane, a poprawny mount odtwarzany.
+Niekompletny LV bez filesystemu blokuje się; brak automatycznego reclaim.
+
+Na każdym niezależnym hoście skonfiguruj istniejący OpenSSH z oddzielnym
+kluczem transportowym i przypiętym host key. W authorized_keys klucz ma
+`restrict,command="... account_host.py ... --host-inventory-root /etc/gtmd/account-host/tenants --replica-public-root /etc/gtmd/account-host/public --apply-development-enrollment --prepare-development-volumes"`.
+Wstaw pełną stałą komendę z powyższymi obowiązkowymi ścieżkami i parametrami
+Kube/witness/CRI, środowiskiem PYTHONPATH oraz zaufaną ścieżką do Pythona;
+nie interpoluj SSH_ORIGINAL_COMMAND. Wyłącznie zaufany root, nie ogólny
+shell ani dostęp root dla publicznego API. Pliki `<tenant>.json` i
+`<tenant>.pem` są root-owned i przygotowywane przez zaufaną infrastrukturę;
+nie przez klienta. Klucze authority i prywatne klucze replik nigdy nie są
+przekazywane koordynatorowi. SSH stdin zawiera tylko tenant/alias.
+
+Koordynator korzysta z istniejącego RBAC account-allocator oraz osobnych
+mTLS scopes alias i coordinator. Przykład zamkniętego coordinator inventory
+(wartości przykładowe, requests w bajtach):
+
+```json
+{"storageClass":"gtmd-local-hdd","clouds":{"sync":"a","history":"b"},"requests":{"sync-data":10737418240,"history-data":10737418240,"sync-live":10737418240},"hosts":{"NODE_UID_A":{"destination":"root@sync.internal","identityFile":"/etc/gtmd/ssh/a","knownHostsFile":"/etc/gtmd/ssh/a.known"},"NODE_UID_B":{"destination":"root@history.internal","identityFile":"/etc/gtmd/ssh/b","knownHostsFile":"/etc/gtmd/ssh/b.known"}}}
+```
+
+```sh
+PYTHONPATH=server/integrity:server/storage-controller python3 server/integrity/account_coordinator.py \\
+  --inventory /etc/gtmd/storage.json --coordinator-inventory /etc/gtmd/account-coordinator.json \\
+  --tenant "$TENANT" --alias "$ALIAS" --kube-endpoint "$KUBE" \\
+  --kube-ca /etc/gtmd/kube-ca --kube-token /etc/gtmd/kube-token \\
+  --witness-endpoint "$WITNESS" --witness-ca /etc/gtmd/witness-ca \\
+  --alias-cert /etc/gtmd/alias.crt --alias-key /etc/gtmd/alias.key \\
+  --coordinator-cert /etc/gtmd/coordinator.crt --coordinator-key /etc/gtmd/coordinator.key \\
+  --apply-development-enrollment
+```
+
+Oczekuj waiting_for_capacity/waiting_for_binding albo account_trust_enrolled;
+nie oznacza to ACK publicznej rejestracji, routingAllowed ani writer permit.
+Po niepewnym wyniku ponów tę samą parę tenant/alias; tylko uwierzytelniony
+witness_state_missing uprawnia do pierwszej alokacji, inny konflikt blokuje.
+Po istniejącym enrollment koordynator porównuje przypięte bindingi i nie
+wywołuje ponownie signerów. `account_host_command_failed`: sprawdź na
+zaufanym hoście konfigurację forced command, known_hosts, scope i lokalny
+kod odmowy (stderr nie jest przekazywany publicznie). `account_pool_vg_mismatch`,
+`account_lv_filesystem_mismatch`, `account_mountpoint_or_lv_busy`: stop,
+read-only `lvs --segments -o vg_name,vg_uuid,lv_name,lv_uuid,lv_tags,lv_size,segtype,seg_count`,
+`vgs -o vg_name,vg_uuid,pv_count`, `lsblk -o NAME,MAJ:MIN,FSTYPE,UUID,MOUNTPOINTS`,
+`findmnt --mountpoint "$MOUNT"`, dokładny `kubectl get pvc -n "$TENANT" -o json`
+i PV UID; porównaj z trusted inventory. Nie wykonuj ręcznego mkfs, lvremove,
+force/lazy umount, reset Git lub usuwania markerów w razie niezgodności.
+Reprodukcja: storage-lvm CI uruchamia local-lvm-fence-real.py na jednorazowym
+loop, storage-controller-kind uruchamia account-allocator-kind.py z real
+binder i fixture hostów/witnessa; safety witness-api.py sprawdza real mTLS.
+Nie udowodniono rzeczywistego SSH między hostami, automatycznego tworzenia
+inventory/kluczy, trwałej konfiguracji mount po restarcie i publicznego API.
