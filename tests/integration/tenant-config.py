@@ -334,6 +334,43 @@ class Tests(unittest.TestCase):
         for repo in (a, b):
             git(None, "init", "--bare", str(repo))
         if dynamic:
+            # The existing private HTTPS upload-pack transport is exercised
+            # over loopback, with distinct role keys and a real pinned TLS CA.
+            import hashlib
+            import os
+            import ssl
+            import threading
+            from unittest.mock import patch
+            from recovery_source import make_source, tls_context, verify_bootstrap_source
+            def tls_run(*args):
+                run("openssl", *args)
+            ca, ca_key = self.root / "ca.crt", self.root / "ca.key"
+            tls_run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=CI CA", "-keyout", str(ca_key), "-out", str(ca),
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+            for n in ("server", "target"):
+                key, csr, cert = (self.root / (n + suffix) for suffix in (".key", ".csr", ".crt"))
+                tls_run("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + n,
+                        "-keyout", str(key), "-out", str(csr))
+                ext = self.root / (n + ".ext")
+                ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n" +
+                    ("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" if n == "server"
+                     else "extendedKeyUsage=clientAuth\n"))
+                tls_run("x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+                        "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-out", str(cert))
+            fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.root / "target.crt").read_text())).hexdigest()
+            export = {}
+            tls = tls_context(self.root / "server.crt", self.root / "server.key", ca)
+            server = make_source(("127.0.0.1", 0), tls, a, export, {fp}, 60,
+                                 repo_path="/" + tenant + "/repo.git")
+            self.addCleanup(server.server_close)
+            # Update the fixture's pinned authority BEFORE any enrollment.
+            # No state is rewritten after a proof or trust is committed.
+            authority_config["sync"]["sourceUrlTemplate"] = (
+                "https://127.0.0.1:" + str(server.server_address[1]) + "/{tenant}/repo.git")
+            w = witness()
+            reserve(w, alias, tenant)
             with self.assertRaisesRegex(RecoveryError, "account_dynamic_enrollment_required"):
                 w.initialize(tenant)
             claims = {r: {"schema": 1, "kind": "account_repo_allocation", "tenant": tenant,
@@ -386,13 +423,50 @@ class Tests(unittest.TestCase):
             return cfg.bootstrap_candidate(a, b, api, self.f.witness_pub, ch, tenant,
                        self.f.config_pub, self.f.config_key, self.f.age[0], key,
                        self.f.recipients, routing_key, technical, state, clock=lambda: now)
-        with self.assertRaises(RecoveryError):
-            bootstrap(self.f.age[2])
-        self.assertEqual(refs(b), {})
-        self.assertEqual(w.status(tenant)["generation"], 0)
-        candidate = bootstrap(self.f.age[1])
-        self.assertFalse(candidate["acknowledged"])
-        self.assertEqual(bootstrap(self.f.age[1]), candidate)
+        if dynamic:
+            def source_proof(key=keys["sync"]):
+                return cfg.bootstrap_source(a, api, self.f.witness_pub, ch, tenant,
+                    self.f.config_pub, self.f.config_key, self.f.age[0], key,
+                    self.f.recipients, routing_key, technical, account, clock=lambda: now)
+            with self.assertRaisesRegex(RecoveryError, "bootstrap_role_key_mismatch"):
+                source_proof(keys["history"])
+            self.assertEqual(refs(a), {})
+            proof = source_proof()
+            with self.assertRaisesRegex(RecoveryError, "source_mount_not_readonly"):
+                verify_bootstrap_source(a, api, self.f.witness_pub, ch, tenant, proof, clock=lambda: now)
+            _, manifest = verify_bootstrap_source(a, api, self.f.witness_pub, ch, tenant, proof,
+                                                  readonly=False, clock=lambda: now)
+            export.update(manifest)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            def target_proof(age_key=self.f.age[1], replica_key=keys["history"], evidence=proof):
+                return cfg.bootstrap_target(b, api, self.f.witness_pub, ch, tenant,
+                    self.f.config_pub, age_key, replica_key, evidence, clock=lambda: now)
+            env = {k: str(self.root / v) for k, v in (
+                ("GIT_SSL_CAINFO", "ca.crt"), ("GIT_SSL_CERT", "target.crt"),
+                ("GIT_SSL_KEY", "target.key"))}
+            with patch.dict(os.environ, env):
+                with self.assertRaisesRegex(RecoveryError, "bootstrap_role_key_mismatch"):
+                    target_proof(replica_key=keys["sync"])
+                with self.assertRaises(RecoveryError):
+                    target_proof(evidence=sign(dict(proof["payload"], role="history"), keys["sync"]))
+                with self.assertRaises(RecoveryError):
+                    target_proof(age_key=self.f.age[2])
+                self.assertEqual(refs(b), {})
+                target_scan = target_proof()
+                self.assertEqual(target_proof(), target_scan)
+            self.assertEqual(refs(a), refs(b))
+            self.assertEqual(w.status(tenant)["generation"], 0)
+            self.assertEqual(proof["payload"]["accountConfig"], target_scan["payload"]["accountConfig"])
+            self.assertEqual(source_proof(), proof)
+        else:
+            with self.assertRaises(RecoveryError):
+                bootstrap(self.f.age[2])
+            self.assertEqual(refs(b), {})
+            self.assertEqual(w.status(tenant)["generation"], 0)
+            candidate = bootstrap(self.f.age[1])
+            self.assertFalse(candidate["acknowledged"])
+            self.assertEqual(bootstrap(self.f.age[1]), candidate)
         with self.assertRaisesRegex(RecoveryError, "bootstrap_retry_conflict"):
             bootstrap(self.f.age[1], dict(account, passwordHash=self.account()["passwordHash"]))
         def scans(ch, *, with_keys=True):

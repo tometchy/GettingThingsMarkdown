@@ -54,6 +54,24 @@ def refmap(value):
     return value
 
 
+def verify_scan_evidence(challenge, tenant, role, entry, envelope, now):
+    """Verify the existing replica scan contract without a witness private key."""
+    require(challenge is not None and now < challenge["expiresUnix"], "challenge_expired")
+    data = verify(envelope, entry["publicKey"])
+    fields = {"schema", "kind", "tenant", "role", "cloud",
+              "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}
+    if challenge.get("purpose") in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment") and isinstance(data, dict) and "accountConfig" in data:
+        fields.add("accountConfig")
+    require(isinstance(data, dict) and set(data) == fields, "invalid_evidence_schema")
+    require(data["schema"] == 1 and data["kind"] == "replica_scan" and data["tenant"] == tenant
+            and data["role"] == role and data["cloud"] == entry["cloud"]
+            and data["challengeDigest"] == digest(challenge), "evidence_identity_mismatch")
+    require(type(data["verifiedUnix"]) is int and challenge["issuedUnix"] <= data["verifiedUnix"] <= now
+            and now - data["verifiedUnix"] <= EVIDENCE_MAX_AGE,
+            "evidence_time_invalid")
+    require(data["appendOnlyVerified"] is True, "append_only_not_verified")
+    return refmap(data["refs"])
+
 def account_watermark(envelope, key, tenant, *, private=False):
     """Independently signed account version; never contains account data."""
     if envelope is None:
@@ -341,23 +359,8 @@ class Witness:
             return sign(challenge, self.key)
 
     def evidence(self, s, role, envelope):
-        challenge = s["challenge"]
-        require(challenge is not None and self.now() < challenge["expiresUnix"], "challenge_expired")
-        entry = self.trust(s["tenant"], s)[role]
-        data = verify(envelope, entry["publicKey"])
-        fields = {"schema", "kind", "tenant", "role", "cloud",
-                  "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}
-        if challenge.get("purpose") in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment") and isinstance(data, dict) and "accountConfig" in data:
-            fields.add("accountConfig")
-        require(isinstance(data, dict) and set(data) == fields, "invalid_evidence_schema")
-        require(data["schema"] == 1 and data["kind"] == "replica_scan" and data["tenant"] == s["tenant"]
-                and data["role"] == role and data["cloud"] == entry["cloud"]
-                and data["challengeDigest"] == digest(challenge), "evidence_identity_mismatch")
-        require(type(data["verifiedUnix"]) is int and challenge["issuedUnix"] <= data["verifiedUnix"] <= self.now()
-                and self.now() - data["verifiedUnix"] <= EVIDENCE_MAX_AGE,
-                "evidence_time_invalid")
-        require(data["appendOnlyVerified"] is True, "append_only_not_verified")
-        return refmap(data["refs"])
+        return verify_scan_evidence(s["challenge"], s["tenant"], role,
+                                    self.trust(s["tenant"], s)[role], envelope, self.now())
 
     def anchor(self, tenant, sync, history):
         with self.transaction(tenant) as s:

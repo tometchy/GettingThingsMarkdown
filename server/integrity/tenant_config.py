@@ -12,8 +12,8 @@ import struct
 import time
 
 from git_integrity import OID, refs, scan, complete_repo, git as transfer_git
-from recovery_crypto import canonical, decode, digest, sign, verify
-from recovery_witness import require, REQUIRED
+from recovery_crypto import canonical, decode, digest, fingerprint, public_der, sign, verify
+from recovery_witness import require, REQUIRED, ROLES, refmap, verify_scan_evidence
 from account_alias import check_alias, derive_alias
 from anchored_git import (command, git, MAIN, TENANT, current, anchored_manifest,
                           encrypt, stage_blob, publish_existing_refs, publish_initial_refs)
@@ -374,23 +374,13 @@ def bootstrap_record(repo, manifest, tenant, alias, config_public, age_key):
     return record
 
 
-def bootstrap_candidate(source, target, api, witness_public, challenge, tenant,
-                        config_public, config_signing, source_key, target_key,
-                        recipients, routing_key, technical, account, *, clock=time.time):
-    """Create the first account in the two allocated bare Git replicas.
-    No workload, account DB, new permanent copy, or activation. Both
-    replicas must subsequently attest to the live bootstrap challenge.
-    Retry only the exact existing signed candidate; never reset either Git.
-    """
-    source, target = replica_paths(source, target)
-    validate_initial_account(account)
-    validate_technical(technical)
-    alias = derive_alias(account["email"], routing_key)
+def bootstrap_guard(api, witness_public, challenge, tenant, clock):
     ch = verify(challenge, witness_public)
-    require(ch.get("purpose") == "account_bootstrap" and ch.get("tenant") == tenant
-            and ch.get("alias") == alias and ch.get("generation") == 0
+    require(ch.get("kind") == "anchor" and ch.get("purpose") == "account_bootstrap"
+            and ch.get("tenant") == tenant and ch.get("generation") == 0
             and ch.get("previousRefs") == {} and ch.get("anchorDigest") is None,
             "bootstrap_challenge_mismatch")
+    check_alias(ch.get("alias"))
 
     def check():
         require(ch["issuedUnix"] <= clock() < ch["expiresUnix"], "bootstrap_challenge_expired")
@@ -399,49 +389,206 @@ def bootstrap_candidate(source, target, api, witness_public, challenge, tenant,
                 and state["challenge"] == ch and state["repair"] is None
                 and state["writerFence"] is None and state.get("accountWatermark") is None,
                 "bootstrap_state_changed")
-        return True
+        return state
 
+    return ch, check
+
+
+def bare_replica(repo):
+    repo = Path(repo)
+    require(repo.is_absolute() and repo.resolve(strict=True) == repo and repo.is_dir(),
+            "config_replica_path_invalid")
+    require(git(repo, "rev-parse", "--is-bare-repository").strip() == b"true",
+            "config_replica_must_be_bare")
+    complete_repo(repo)
+    return repo
+
+
+def prepare_bootstrap(repo, ch, check, config_public, config_signing, age_key,
+                      recipients, routing_key, technical, account):
+    """Prepare only the source replica. Return refs and a digest, never plaintext."""
+    repo = bare_replica(repo)
+    validate_initial_account(account)
+    validate_technical(technical)
+    alias = derive_alias(account["email"], routing_key)
+    require(ch["alias"] == alias, "bootstrap_challenge_mismatch")
     check()
-    for repo in (source, target):
-        complete_repo(repo)
-    a, b = refs(source), refs(target)
-    if not a:
-        require(not b, "bootstrap_replica_diverged")
-        tree = git(source, "mktree", data=b"").decode().strip()
-        root = git(source, "commit-tree", tree, "-m", "GTMD empty tenant").decode().strip()
-        a = {ref: root for ref in REQUIRED}
-        git(source, "symbolic-ref", "HEAD", MAIN)
+    manifest = refs(repo)
+    if not manifest:
+        tree = git(repo, "mktree", data=b"").decode().strip()
+        root = git(repo, "commit-tree", tree, "-m", "GTMD empty tenant").decode().strip()
+        manifest = {ref: root for ref in REQUIRED}
+        git(repo, "symbolic-ref", "HEAD", MAIN)
         check()
-        publish_initial_refs(source, a)
-    require(set(a) == REQUIRED and b in ({}, a), "bootstrap_replica_diverged")
-    root = a[MAIN]
-    if all(oid == root for oid in a.values()):
-        require(not b and parents(source, root) == []
-                and git(source, "ls-tree", root) == b"", "bootstrap_manifest_invalid")
-        record = {"schema": 2, "kind": "development_account_config", "tenant": tenant,
+        publish_initial_refs(repo, manifest)
+    require(set(manifest) == REQUIRED, "bootstrap_replica_diverged")
+    root = manifest[MAIN]
+    if all(oid == root for oid in manifest.values()):
+        require(parents(repo, root) == [] and git(repo, "ls-tree", root) == b"",
+                "bootstrap_manifest_invalid")
+        record = {"schema": 2, "kind": "development_account_config", "tenant": ch["tenant"],
                   "version": 1, "generation": 1, "previousAnchor": None,
                   "previousTenant": root, "previousConfig": None,
                   "recipients": sorted(recipients), "technical": technical,
                   "account": account, "routingAlias": alias}
         encrypted = encrypted_record(record, config_public, config_signing, recipients)
-        _, a = stage_blob(source, a, BLOB, encrypted, "Initial signed account configuration", check)
-    record = bootstrap_record(source, a, tenant, alias, config_public, source_key)
+        _, manifest = stage_blob(repo, manifest, BLOB, encrypted,
+                                 "Initial signed account configuration", check)
+    record = bootstrap_record(repo, manifest, ch["tenant"], alias, config_public, age_key)
     require(record["technical"] == technical and record["account"] == account
             and record["recipients"] == sorted(recipients), "bootstrap_retry_conflict")
-    scan(source, a, 120)
+    scan(repo, manifest, 120)
     check()
-    if not b:
-        transfer_git(target, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
-                     "--no-write-fetch-head", "--", str(source), a[TENANT], timeout=120)
-        require(not refs(target) and refs(source) == a, "bootstrap_replica_changed")
-        require(bootstrap_record(target, a, tenant, alias, config_public, target_key) == record,
-                "bootstrap_replica_record_mismatch")
-        git(target, "symbolic-ref", "HEAD", MAIN)
+    return {"refs": manifest, "recordDigest": digest(record)}
+
+
+def receive_bootstrap(repo, source, ch, check, review, config_public, age_key):
+    """Fetch and verify only on the receiving replica, before publishing any refs.
+
+    The caller supplies the source from authenticated enrollment or the local
+    integration fixture. A digest is not ACK: both independent scan signatures
+    must still be committed by the existing witness anchor operation.
+    """
+    repo = bare_replica(repo)
+    manifest = refmap(review["refs"])
+    require(set(manifest) == REQUIRED and HASH.fullmatch(review["recordDigest"]),
+            "bootstrap_manifest_invalid")
+    before = refs(repo)
+    require(before in ({}, manifest), "bootstrap_replica_diverged")
+
+    def verify_record():
+        record = bootstrap_record(repo, manifest, ch["tenant"], ch["alias"],
+                                  config_public, age_key)
+        require(digest(record) == review["recordDigest"], "bootstrap_replica_record_mismatch")
+
+    check()
+    if not before:
+        # Remote production transfers are HTTPS only. Local paths are accepted
+        # exclusively by the two-repository development wrapper below.
+        remote = source.startswith("https://")
+        transport = ["-c", "protocol.file.allow=never", "-c", "http.sslVerify=true",
+                     "-c", "http.proxy=", "-c", "http.followRedirects=false"] if remote else []
+        transfer_git(repo, *transport, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
+                     "--no-write-fetch-head", "--", source, manifest[TENANT], timeout=120)
+        require(not refs(repo), "bootstrap_replica_changed")
+        verify_record()
+        git(repo, "symbolic-ref", "HEAD", MAIN)
         check()
-        publish_initial_refs(target, a)
-    scan(target, a, 120)
-    require(bootstrap_record(target, a, tenant, alias, config_public, target_key) == record
-            and refs(source) == a and refs(target) == a, "bootstrap_replica_record_mismatch")
+        publish_initial_refs(repo, manifest)
+    scan(repo, manifest, 120)
+    verify_record()
     check()
+    require(refs(repo) == manifest, "bootstrap_replica_changed")
     return {"state": "account_bootstrap_replicated", "version": 1,
-            "refsDigest": digest(a), "acknowledged": False, "activationAllowed": False}
+            "refsDigest": digest(manifest), "acknowledged": False, "activationAllowed": False}
+
+
+def bootstrap_trust(state, ch):
+    """Read only public bindings from the authenticated private witness API."""
+    enrollment = state.get("accountEnrollment")
+    require(isinstance(enrollment, dict) and enrollment.get("alias") == ch["alias"]
+            and isinstance(enrollment.get("allocations"), dict)
+            and set(enrollment["allocations"]) == set(ROLES), "bootstrap_enrollment_missing")
+    roles = {}
+    for role, value in enrollment["allocations"].items():
+        require(value["tenant"] == ch["tenant"] and value["role"] == role
+                and value["alias"] == ch["alias"], "bootstrap_enrollment_mismatch")
+        key = public_der(base64.b64decode(value["publicKeyDer"], validate=True))
+        roles[role] = {"cloud": value["cloud"], "sourceUrl": value["sourceUrl"],
+                       "publicKey": key, "fingerprint": fingerprint(key)}
+    require(digest({r: {k: v[k] for k in ("cloud", "sourceUrl", "fingerprint")}
+                    for r, v in roles.items()}) == state["trustDigest"],
+            "bootstrap_enrollment_mismatch")
+    return roles
+
+
+def bootstrap_source(repo, api, witness_public, challenge, tenant, config_public,
+                     config_signing, age_key, replica_key, recipients, routing_key,
+                     technical, account, *, clock=time.time):
+    """Role A only: stage, independently decrypt and sign the existing scan proof."""
+    from replica_evidence import attest
+    ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
+    entry = bootstrap_trust(check(), ch)["sync"]
+    require(fingerprint(replica_key, True) == entry["fingerprint"], "bootstrap_role_key_mismatch")
+    review = prepare_bootstrap(repo, ch, check, config_public, config_signing, age_key,
+                              recipients, routing_key, technical, account)
+    proof = attest(repo, challenge, witness_public, replica_key, tenant, "sync", entry["cloud"],
+                   clock, 120, config_public=config_public, age_key=age_key)
+    require(proof["payload"]["refs"] == review["refs"]
+            and proof["payload"]["accountConfig"]["recordDigest"] == review["recordDigest"],
+            "bootstrap_replica_changed")
+    check()
+    return proof
+
+
+def bootstrap_source_review(state, ch, proof, clock):
+    """Use the SAME enrolled replica scan verifier as the final witness CAS."""
+    entry = bootstrap_trust(state, ch)["sync"]
+    manifest = verify_scan_evidence(ch, ch["tenant"], "sync", entry, proof, clock())
+    account = proof["payload"].get("accountConfig")
+    require(isinstance(account, dict)
+            and set(account) == {"version", "recordDigest", "previousConfig", "generation"}
+            and type(account["version"]) is int and account["version"] == 1
+            and type(account["generation"]) is int and account["generation"] == 1
+            and account["previousConfig"] is None
+            and isinstance(account["recordDigest"], str) and HASH.fullmatch(account["recordDigest"]),
+            "bootstrap_source_account_proof_invalid")
+    require(set(manifest) == REQUIRED, "bootstrap_manifest_invalid")
+    return entry["sourceUrl"], {"refs": manifest, "recordDigest": account["recordDigest"]}
+
+
+def bootstrap_target(repo, api, witness_public, challenge, tenant, config_public,
+                     age_key, replica_key, source_proof, *, clock=time.time):
+    """Role B only: independently fetch, decrypt and sign. No A private key."""
+    from urllib.parse import urlsplit
+    from replica_evidence import attest
+    ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
+    state = check()
+    entry = bootstrap_trust(state, ch)["history"]
+    require(fingerprint(replica_key, True) == entry["fingerprint"], "bootstrap_role_key_mismatch")
+    source, review = bootstrap_source_review(state, ch, source_proof, clock)
+    url = urlsplit(source)
+    require(url.scheme == "https" and url.hostname and not url.username and not url.password
+            and not url.query and not url.fragment and url.path.endswith("/repo.git"),
+            "invalid_bootstrap_source_url")
+
+    def guard():
+        latest = check()
+        require(latest.get("accountEnrollment") == state.get("accountEnrollment")
+                and latest["trustDigest"] == state["trustDigest"], "bootstrap_enrollment_changed")
+        return True
+
+    receive_bootstrap(repo, source, ch, guard, review, config_public, age_key)
+    proof = attest(repo, challenge, witness_public, replica_key, tenant, "history", entry["cloud"],
+                   clock, 120, config_public=config_public, age_key=age_key)
+    require(proof["payload"]["refs"] == review["refs"]
+            and proof["payload"]["accountConfig"]["recordDigest"] == review["recordDigest"],
+            "bootstrap_replica_changed")
+    guard()
+    return proof
+
+
+def bootstrap_candidate(source, target, api, witness_public, challenge, tenant,
+                        config_public, config_signing, source_key, target_key,
+                        recipients, routing_key, technical, account, *, clock=time.time):
+    """Local integration fixture only. Production roles use bootstrap_source/target.
+
+    Reuse the same source and receiving Git transactions without exposing both
+    private keys to a production process. This fixture does not authorize ACK.
+    """
+    source, target = replica_paths(source, target)
+    ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
+    check()
+    a, b = refs(source), refs(target)
+    require(b in ({}, a), "bootstrap_replica_diverged")
+    if a and all(oid == a[MAIN] for oid in a.values()):
+        require(not b, "bootstrap_replica_diverged")
+    review = prepare_bootstrap(source, ch, check, config_public, config_signing, source_key,
+                              recipients, routing_key, technical, account)
+
+    def guard():
+        check()
+        require(refs(source) == review["refs"], "bootstrap_replica_changed")
+        return True
+
+    return receive_bootstrap(target, str(source), ch, guard, review, config_public, target_key)
