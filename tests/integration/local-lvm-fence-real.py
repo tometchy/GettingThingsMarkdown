@@ -291,7 +291,7 @@ def main():
                     assert not (Path("/dev")/vg/("pvc-"+new_pvc)).exists()
                     created=prepare_sign()
                     assert verify(created,public)["pvcUid"]==new_pvc
-                    assert (final_mount/"git"/"HEAD").read_text()=="ref: refs/heads/main\\n"
+                    assert (final_mount/"git"/"HEAD").read_bytes()==b"ref: refs/heads/main\n"
                     assert prepare_sign()==created
                     created_lv=lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]
                     run("umount",str(final_mount))
