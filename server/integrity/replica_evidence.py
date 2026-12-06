@@ -46,12 +46,21 @@ def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, 
     require((config_public is None) == (age_key is None), "account_attestation_requires_both_keys")
     account = None
     if config_public is not None:
-        require(ch.get("purpose") == "frozen_final_anchor", "account_attestation_requires_frozen_anchor")
-        from tenant_config import read_record, parents, TENANT, BLOB
+        purpose = ch.get("purpose")
+        require(purpose in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment"),
+                "account_attestation_requires_frozen_or_unenrolled_anchor")
+        from tenant_config import read_record, parents, TENANT, BLOB, bootstrap_record
         prospective = {"generation": ch["generation"] + 1, "previousDigest": ch["anchorDigest"]}
-        record = read_record(repo, current[TENANT], prospective, tenant, config_public, age_key)
+        if purpose == "account_bootstrap":
+            record = bootstrap_record(repo, current, tenant, ch["alias"], config_public, age_key)
+        else:
+            record = read_record(repo, current[TENANT], prospective, tenant, config_public, age_key)
         if record is not None and "account" in record:
-            if record["generation"] == prospective["generation"]:
+            if purpose == "account_pre_enrollment":
+                require(record.get("routingAlias") == ch["alias"]
+                        and record["generation"] == prospective["generation"],
+                        "account_pre_enrollment_binding_mismatch")
+            if purpose != "account_bootstrap" and record["generation"] == prospective["generation"]:
                 require(record["previousTenant"] == old[TENANT]
                         and parents(repo, current[TENANT]) == [old[TENANT]]
                         and git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",

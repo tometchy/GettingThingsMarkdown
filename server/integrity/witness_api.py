@@ -51,6 +51,9 @@ def dispatch(witness, data):
               "retention-intent-status": {"holdId","pathDigest"}, "retention-incident-extend": {"untilUnix"}}
     require(isinstance(operation, str) and operation in fields, "invalid_request_fields")
     expected = base | fields[operation]
+    if operation == "challenge" and "alias" in data:
+        expected = expected | {"alias"}
+        require(data["alias"] is not None, "invalid_account_alias")
     if operation == "plan-repair" and "targetLivePvcUid" in data:
         expected = expected | {"targetLivePvcUid"}
         require(data["targetLivePvcUid"] is not None, "invalid_live_repair_target")
@@ -110,6 +113,7 @@ def dispatch(witness, data):
                 "retentionDigest": retention_digest(s),
                 "anchorDigest": s["anchorDigest"], "anchor": s.get("anchor"), "repair": s["repair"],
                 "accountWatermark": s.get("accountWatermark"),
+                "accountBootstrapAlias": s.get("accountBootstrapAlias"),
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}
     if operation == "frozen-anchor-challenge":
@@ -123,7 +127,8 @@ def dispatch(witness, data):
         return finalize(witness,tenant,data["challenge"],data["sync"],data["history"],
                         apply=True,expected_refs_digest=expected)
     if operation == "challenge":
-        return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"])
+        args = {"alias": data["alias"]} if "alias" in data else {}
+        return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"], **args)
     if operation == "anchor":
         return witness.anchor(tenant, data["sync"], data["history"])
     if operation == "start-repair":

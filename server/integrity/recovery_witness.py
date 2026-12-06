@@ -71,8 +71,9 @@ def account_watermark(envelope, key, tenant, *, private=False):
 
 
 def advance_account_watermark(w, state, manifest, sync, history):
-    """Called inside the existing frozen-anchor CAS, after both signatures
-    and complete Git manifests have been checked. No separate write/ACK.
+    """Called inside the existing anchor CAS (frozen or pre-enrollment),
+    after both signatures and complete Git manifests have been checked.
+    No separate write/ACK.
     """
     prior = account_watermark(state.get("accountWatermark"), w.key, state["tenant"], private=True)
     a, b = sync.get("accountConfig"), history.get("accountConfig")
@@ -87,7 +88,7 @@ def advance_account_watermark(w, state, manifest, sync, history):
     require(isinstance(a, dict)
             and set(a) == {"version", "recordDigest", "previousConfig", "generation"}
             and type(a["version"]) is int and a["version"] > 0
-            and type(a["generation"]) is int and 1 < a["generation"] <= state["generation"] + 1
+            and type(a["generation"]) is int and 0 < a["generation"] <= state["generation"] + 1
             and isinstance(a["recordDigest"], str) and re.fullmatch(r"[a-f0-9]{64}", a["recordDigest"])
             and (a["previousConfig"] is None or isinstance(a["previousConfig"], str)
                  and re.fullmatch(r"[a-f0-9]{64}", a["previousConfig"])),
@@ -96,7 +97,7 @@ def advance_account_watermark(w, state, manifest, sync, history):
         require(a["recordDigest"] == prior["recordDigest"], "account_config_substitution")
         return
     require(a["generation"] == state["generation"] + 1
-            and manifest[tenant_ref] != state["refs"][tenant_ref]
+            and manifest[tenant_ref] != state["refs"].get(tenant_ref)
             and (prior is None or (a["version"] == prior["version"] + 1
                                    and a["previousConfig"] == prior["recordDigest"])),
             "account_config_watermark_conflict")
@@ -165,7 +166,12 @@ class Witness:
                     and h["freezeDigest"]==digest(state["writerFence"]["freeze"])
                     and h["activationAllowed"] is False and h["sourceDeletionAllowed"] is False,
                     "invalid_frozen_provider_handoff")
-        account_watermark(state.get("accountWatermark"), self.key, tenant, private=True)
+        watermark = account_watermark(state.get("accountWatermark"), self.key, tenant, private=True)
+        if state.get("accountBootstrapAlias") is not None:
+            from account_alias import check_alias
+            check_alias(state["accountBootstrapAlias"])
+            require(watermark is not None and state["generation"] > 0,
+                    "invalid_account_bootstrap_state")
         if state['generation']:
             anchor = verify(state['anchor'], self.key, private=True)
             require(anchor['generation'] == state['generation'] and anchor['tenant'] == tenant
@@ -260,7 +266,7 @@ class Witness:
             raise RecoveryError("witness_state_missing")
         return self.read_state(path, tenant)
 
-    def challenge(self, tenant, kind, target_role=None, target_pvc=None):
+    def challenge(self, tenant, kind, target_role=None, target_pvc=None, *, alias=None):
         with self.transaction(tenant) as s:
             now = self.now()
             require(kind in ("anchor", "repair"), "invalid_challenge_kind")
@@ -278,6 +284,24 @@ class Witness:
                          "generation": s["generation"], "anchorDigest": s["anchorDigest"],
                          "previousRefs": s["refs"], "issuedUnix": now, "expiresUnix": now + TTL,
                          "targetRole": target_role, "targetPvcUid": target_pvc}
+            if alias is not None:
+                from account_alias import status
+                require(kind == "anchor" and s.get("writerFence") is None,
+                        "account_challenge_requires_unenrolled_tenant")
+                reservation = status(self, alias)
+                require(reservation.get("tenant") == tenant, "account_bootstrap_alias_mismatch")
+                if s["generation"] == 0:
+                    require(reservation["state"] == "pending" and s["refs"] == {},
+                            "account_bootstrap_reservation_expired")
+                    challenge.update(purpose="account_bootstrap", alias=alias,
+                                     expiresUnix=min(challenge["expiresUnix"], reservation["expiresUnix"]))
+                else:
+                    require(s.get("accountBootstrapAlias") == alias and reservation["state"] == "bound",
+                            "account_bootstrap_alias_not_bound")
+                    challenge.update(purpose="account_pre_enrollment", alias=alias)
+            else:
+                require(s.get("accountBootstrapAlias") is None or s.get("writerFence") is not None,
+                        "account_pre_enrollment_requires_alias_challenge")
             s["challenge"] = challenge
             return sign(challenge, self.key)
 
@@ -288,7 +312,7 @@ class Witness:
         data = verify(envelope, entry["publicKey"])
         fields = {"schema", "kind", "tenant", "role", "cloud",
                   "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}
-        if challenge.get("purpose") == "frozen_final_anchor" and isinstance(data, dict) and "accountConfig" in data:
+        if challenge.get("purpose") in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment") and isinstance(data, dict) and "accountConfig" in data:
             fields.add("accountConfig")
         require(isinstance(data, dict) and set(data) == fields, "invalid_evidence_schema")
         require(data["schema"] == 1 and data["kind"] == "replica_scan" and data["tenant"] == s["tenant"]
@@ -306,9 +330,32 @@ class Witness:
             require(ch is not None and ch["kind"] == "anchor" and s["repair"] is None, "no_anchor_challenge")
             a, b = self.evidence(s, "sync", sync), self.evidence(s, "history", history)
             require(a == b, "replicas_disagree")
-            require(s.get("accountWatermark") is None
-                    or a["refs/heads/gtm-tenant"] == s["refs"]["refs/heads/gtm-tenant"],
-                    "account_config_requires_frozen_anchor")
+            purpose = ch.get("purpose")
+            if purpose in ("account_bootstrap", "account_pre_enrollment"):
+                from account_alias import status
+                reservation = status(self, ch["alias"])
+                require(s.get("writerFence") is None and reservation.get("tenant") == tenant
+                        and reservation["state"] == ("pending" if purpose == "account_bootstrap" else "bound"),
+                        "account_reservation_or_enrollment_changed")
+                proof = sync["payload"].get("accountConfig")
+                require(isinstance(proof, dict) and proof.get("generation") == s["generation"] + 1,
+                        "account_config_attestation_required")
+                if purpose == "account_bootstrap":
+                    root = a["refs/heads/main"]
+                    require(s["generation"] == 0 and set(a) == REQUIRED
+                            and all(a[ref] == root for ref in REQUIRED - {"refs/heads/gtm-tenant"})
+                            and a["refs/heads/gtm-tenant"] != root
+                            and proof.get("version") == 1 and proof.get("previousConfig") is None,
+                            "account_bootstrap_manifest_invalid")
+                    s["accountBootstrapAlias"] = ch["alias"]
+                else:
+                    require(s.get("accountBootstrapAlias") == ch["alias"],
+                            "account_bootstrap_alias_not_bound")
+                advance_account_watermark(self, s, a, sync["payload"], history["payload"])
+            else:
+                require(s.get("accountWatermark") is None
+                        or a["refs/heads/gtm-tenant"] == s["refs"]["refs/heads/gtm-tenant"],
+                        "account_config_requires_frozen_anchor")
             # No branch deletion or non-head rewrite in this phase. Actual
             # ancestry is attested by both independent agents.
             for ref, oid in s["refs"].items():

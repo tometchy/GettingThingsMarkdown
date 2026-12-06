@@ -261,6 +261,114 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError, "witness_state_rollback_or_substitution"):
             load(other, self.f.age[1])
 
+    def test_alias_bound_git_bootstrap_and_verification_before_writers(self):
+        from recovery_crypto import fingerprint
+        from recovery_witness import Witness
+        from witness_api import dispatch
+        from witness_watermark import WatermarkedStore
+        from replica_evidence import attest
+        from account_alias import derive_alias, reserve, status
+        from tenant_config_fixture import run
+
+        class CAS:
+            def __init__(self):
+                self.values = {}
+            def read(self, key):
+                return self.values.get(key, (None, 0))
+            def cas(self, key, revision, raw):
+                if self.read(key)[1] != revision:
+                    return False
+                self.values[key] = (raw, revision + 1)
+                return True
+
+        roles, keys = {}, {}
+        for role in ("sync", "history"):
+            key, pub = self.root / (role + ".key"), self.root / (role + ".pub")
+            run("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key))
+            run("openssl", "pkey", "-in", str(key), "-pubout", "-out", str(pub))
+            keys[role] = key
+            roles[role] = {"cloud": role, "publicKey": str(pub), "fingerprint": fingerprint(pub),
+                           "sourceUrl": "https://" + role + ".example.test/repo"}
+        directory = self.root / "watermark"
+        directory.mkdir(mode=0o700)
+        now = 123500
+        tenant = self.f.tenant
+        w = Witness(None, {tenant: roles}, self.f.witness_key, lambda: now,
+                    store=WatermarkedStore(CAS(), directory))
+        account = dict(self.account(), verificationExpiresUnix=123456 + 86400)
+        routing_key = b"r" * 32
+        alias = derive_alias(account["email"], routing_key)
+        reserve(w, alias, tenant)
+        w.initialize(tenant)
+        class API:
+            def call(self, request):
+                return dispatch(w, request)
+        api = API()
+        a, b = self.root / "bootstrap-a.git", self.root / "bootstrap-b.git"
+        for repo in (a, b):
+            git(None, "init", "--bare", str(repo))
+        def challenge(alias):
+            return api.call({"action": "challenge", "tenant": tenant, "kind": "anchor",
+                             "targetRole": None, "targetPvcUid": None, "alias": alias})
+        with self.assertRaisesRegex(RecoveryError, "account_bootstrap_alias_mismatch"):
+            challenge("e-" + "a" * 52)
+        ch = challenge(alias)
+        technical = {"historyPasswords": self.passwords}
+        def bootstrap(key, state=account):
+            return cfg.bootstrap_candidate(a, b, api, self.f.witness_pub, ch, tenant,
+                       self.f.config_pub, self.f.config_key, self.f.age[0], key,
+                       self.f.recipients, routing_key, technical, state, clock=lambda: now)
+        with self.assertRaises(RecoveryError):
+            bootstrap(self.f.age[2])
+        self.assertEqual(refs(b), {})
+        self.assertEqual(w.status(tenant)["generation"], 0)
+        candidate = bootstrap(self.f.age[1])
+        self.assertFalse(candidate["acknowledged"])
+        self.assertEqual(bootstrap(self.f.age[1]), candidate)
+        with self.assertRaisesRegex(RecoveryError, "bootstrap_retry_conflict"):
+            bootstrap(self.f.age[1], dict(account, passwordHash=self.account()["passwordHash"]))
+        def scans(ch, *, with_keys=True):
+            def one(repo, role, key):
+                return attest(repo, ch, self.f.witness_pub, keys[role], tenant,
+                              role, role, lambda: now, 60,
+                              config_public=self.f.config_pub if with_keys else None,
+                              age_key=key if with_keys else None)
+            return one(a, "sync", self.f.age[0]), one(b, "history", self.f.age[1])
+        def commit(ch, *, with_keys=True):
+            first, second = scans(ch, with_keys=with_keys)
+            return api.call({"action": "anchor", "tenant": tenant,
+                             "sync": first, "history": second})
+        with self.assertRaisesRegex(RecoveryError, "account_config_attestation_required"):
+            commit(ch, with_keys=False)
+        self.assertEqual(status(w, alias)["state"], "pending")
+        commit(ch)
+        self.assertEqual(status(w, alias)["state"], "bound")
+        self.assertFalse(status(w, alias)["routingAllowed"])
+        self.assertIsNone(w.status(tenant).get("writerFence"))
+        def load(repo, key):
+            return cfg.load(repo, api, self.f.witness_pub, tenant, self.f.config_pub, key)
+        self.assertEqual(load(a, self.f.age[0])["account"], account)
+        self.assertEqual(load(b, self.f.age[1])["routingAlias"], alias)
+        now += 901  # Alias reservation deadline must not invalidate committed account.
+        self.assertEqual(status(w, alias)["state"], "bound")
+        with self.assertRaisesRegex(RecoveryError, "account_pre_enrollment_requires_alias_challenge"):
+            w.challenge(tenant, "anchor")
+        changed = dict(account, emailVerifiedUnix=now, verificationTokenHash=None,
+                       verificationExpiresUnix=None, trialUntilUnix=now + 2628000)
+        with self.assertRaisesRegex(RecoveryError, "config_email_change_requires_alias_transaction"):
+            cfg.stage(a, api, self.f.witness_pub, tenant, self.f.config_pub, self.f.config_key,
+                      self.f.age[0], self.f.recipients, 1, technical,
+                      account=dict(changed, email="Other@example.test"))
+        second = cfg.stage(a, api, self.f.witness_pub, tenant, self.f.config_pub,
+                           self.f.config_key, self.f.age[0], self.f.recipients, 1, technical,
+                           account=changed)
+        cfg.replicate_candidate(a, b, api, self.f.witness_pub, tenant, self.f.config_pub,
+                                self.f.age[0], self.f.age[1], digest(second["refs"]))
+        commit(challenge(alias))
+        self.assertEqual(load(b, self.f.age[1])["account"], changed)
+        self.assertEqual(load(a, self.f.age[0])["version"], 2)
+        self.assertIsNone(w.status(tenant).get("writerFence"))
+
     def test_account_schema_rejects_plaintext_and_unsafe_values(self):
         account = self.account()
         for changed in (dict(account, password="plaintext"),

@@ -87,11 +87,16 @@ def main():
             except RecoveryError as exc:
                 assert str(exc) in ("account_alias_reserved","account_alias_cas_conflict"),str(exc)
                 return None
+        # Both alias candidates are genuinely unenrolled. OTHER already
+        # has unwatermarked test state; it must not be used as a bootstrap
+        # identity in a separate guarded domain.
+        alias_a, alias_b = "gtm-" + "c"*32, "gtm-" + "d"*32
+        assert alias_a not in cfg and alias_b not in cfg
         with ThreadPoolExecutor(max_workers=2) as pool:
-            attempts=list(pool.map(attempt,[(aw,TENANT),(aw2,OTHER)]))
+            attempts=list(pool.map(attempt,[(aw,alias_a),(aw2,alias_b)]))
         assert sum(x is not None for x in attempts)==1
         winner=next(x for x in attempts if x is not None)
-        loser=OTHER if winner["tenant"]==TENANT else TENANT
+        loser=alias_b if winner["tenant"]==alias_a else alias_a
         assert winner["state"]=="pending" and not winner["routingAllowed"]
         before_alias=store.read(alias)
         assert reserve(aw2,alias,winner["tenant"])==winner

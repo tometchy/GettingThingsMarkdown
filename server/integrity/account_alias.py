@@ -5,6 +5,9 @@ A timeout blocks rather than releases the reservation: a partly published
 tenant may already exist. Only a future verified bootstrap reconciliation
 may release it. No email, password, key or Git content is stored here.
 """
+import base64
+import hashlib
+import hmac
 import re
 
 from recovery_crypto import canonical, decode, sign, verify
@@ -19,6 +22,16 @@ RESERVATION_SECONDS = 15 * 60
 def check_alias(alias):
     require(isinstance(alias, str) and ALIAS.fullmatch(alias),
             "invalid_account_alias")
+
+
+def derive_alias(canonical_email, key):
+    """Same HMAC domain and encoding as AccountEmail.RoutingAlias.
+    The config caller must first validate the canonical account schema.
+    """
+    require(isinstance(key, bytes) and len(key) >= 32, "routing_key_too_short")
+    hashed = hmac.new(key, b"gtmd:email-routing:v1:" + canonical_email.encode("ascii"),
+                      hashlib.sha256).digest()
+    return "e-" + base64.b32encode(hashed).decode("ascii").lower().rstrip("=")
 
 
 def store_for(witness):
@@ -47,6 +60,17 @@ def view(witness, alias, raw):
         return {"state": "unreserved", "routingAllowed": False}
     value = record(witness, alias, raw)
     state = "pending" if witness.now() < value["expiresUnix"] else "expired_pending"
+    # This is a projection of the SAME watermarked tenant state, not a
+    # second mutable alias/account authority. Unknown or absent enrollment
+    # remains pending; a rollback or corrupt enrolled state fails closed.
+    if value["tenant"] in witness.cfg:
+        raw_state, _ = store_for(witness).read(value["tenant"])
+        if raw_state is not None:
+            tenant_state = witness.parse_state(raw_state, value["tenant"])
+            if tenant_state.get("accountBootstrapAlias") == alias:
+                require(tenant_state.get("accountWatermark") is not None,
+                        "alias_bootstrap_watermark_missing")
+                state = "bound"
     return {"state": state, "tenant": value["tenant"],
             "expiresUnix": value["expiresUnix"], "routingAllowed": False}
 

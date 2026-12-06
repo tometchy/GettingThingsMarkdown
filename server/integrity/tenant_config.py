@@ -9,12 +9,14 @@ from pathlib import Path
 import base64
 import re
 import struct
+import time
 
-from git_integrity import OID, refs, scan, git as transfer_git
+from git_integrity import OID, refs, scan, complete_repo, git as transfer_git
 from recovery_crypto import canonical, decode, digest, sign, verify
-from recovery_witness import require
+from recovery_witness import require, REQUIRED
+from account_alias import check_alias, derive_alias
 from anchored_git import (command, git, MAIN, TENANT, current, anchored_manifest,
-                          encrypt, stage_blob, publish_existing_refs)
+                          encrypt, stage_blob, publish_existing_refs, publish_initial_refs)
 
 BLOB = "tenant.json.age"
 MAX_CIPHER = 512 * 1024
@@ -148,14 +150,21 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
               "previousTenant", "previousConfig", "recipients", "technical"}
     require(isinstance(record, dict), "config_invalid_record")
     account_kind = record.get("kind") == "development_account_config"
+    has_alias = account_kind and "routingAlias" in record
+    if has_alias:
+        check_alias(record["routingAlias"])
+        fields.add("routingAlias")
+    initial = account_kind and has_alias and record.get("generation") == 1
     require(set(record) == (fields | {"account"} if account_kind else fields)
         and type(record["schema"]) is int
         and ((account_kind and record["schema"] == 2)
              or (record["schema"] == 1 and record["kind"] == "development_technical_config"))
         and record["tenant"] == tenant
         and type(record["version"]) is int and record["version"] >= 1
-        and type(record["generation"]) is int and 1 < record["generation"] <= anchor["generation"]
-        and isinstance(record["previousAnchor"], str) and HASH.fullmatch(record["previousAnchor"])
+        and type(record["generation"]) is int and 0 < record["generation"] <= anchor["generation"]
+        and ((initial and record["version"] == 1 and record["previousAnchor"] is None)
+             or (record["generation"] > 1 and isinstance(record["previousAnchor"], str)
+                 and HASH.fullmatch(record["previousAnchor"])))
         and record["previousTenant"] == parent[0], "config_binding_mismatch")
     if record["generation"] == anchor["generation"]:
         require(record["previousAnchor"] == anchor["previousDigest"], "config_anchor_binding_mismatch")
@@ -182,10 +191,27 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
         if "account" in prior:
             require(prior["account"]["createdUnix"] == record["account"]["createdUnix"],
                     "config_account_creation_changed")
+            if "routingAlias" in prior:
+                require(record.get("routingAlias") == prior["routingAlias"]
+                        and record["account"]["email"] == prior["account"]["email"],
+                        "config_email_change_requires_alias_transaction")
     validate_technical(record["technical"])
     if account_kind:
         validate_account(record["account"])
+        if initial:
+            validate_initial_account(record["account"])
     return record
+
+
+def validate_initial_account(account):
+    validate_account(account)
+    require(account["emailVerifiedUnix"] is None and account["trialUntilUnix"] is None
+            and account["verificationTokenHash"] is not None
+            and account["plan"] in ("basic", "plus", "pro")
+            and account["stripeStatus"] == "none"
+            and account["giftQuotaGiB"] == 0
+            and all(account[field] is None for field in ("paidUntilUnix", "stripeCustomerId",
+                    "stripeSubscriptionId", "historyHoldUntilUnix")), "bootstrap_account_not_initial")
 
 
 def check_account_watermark(record, snapshot):
@@ -194,7 +220,9 @@ def check_account_watermark(record, snapshot):
         require(watermark is None, "config_account_watermark_missing_record")
         return
     require(watermark is not None and watermark["version"] == record["version"]
-            and watermark["recordDigest"] == digest(record), "config_account_watermark_mismatch")
+            and watermark["recordDigest"] == digest(record)
+            and record.get("routingAlias") == snapshot["accountBootstrapAlias"],
+            "config_account_watermark_mismatch")
 
 
 def load(repo, api, witness_public, tenant, config_public, age_key):
@@ -230,6 +258,9 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
     if prior and "account" in prior:
         require(prior["account"]["createdUnix"] == account["createdUnix"],
                 "config_account_creation_changed")
+        if "routingAlias" in prior:
+            require(prior["account"]["email"] == account["email"],
+                    "config_email_change_requires_alias_transaction")
     record = {"schema": 1 if account is None else 2,
               "kind": "development_technical_config" if account is None else "development_account_config",
               "tenant": tenant,
@@ -239,15 +270,33 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
               "recipients": sorted(recipients), "technical": technical}
     if account is not None:
         record["account"] = account
-    envelope = sign(record, config_signing)
-    require(verify(envelope, config_public) == record, "config_signer_mismatch")
-    encrypted = encrypt(canonical(envelope), recipients)
-    require(0 < len(encrypted) <= MAX_CIPHER, "config_ciphertext_size")
+        if prior and "routingAlias" in prior:
+            record["routingAlias"] = prior["routingAlias"]
+    encrypted = encrypted_record(record, config_public, config_signing, recipients)
     candidate, expected = stage_blob(repo, manifest, BLOB, encrypted,
                                      "Signed encrypted tenant configuration candidate",
                                      lambda: current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap))
     return {"version": record["version"], "generation": record["generation"], "refs": expected,
             "configCommit": candidate, "acknowledged": False, "activationAllowed": False}
+
+
+def encrypted_record(record, config_public, config_signing, recipients):
+    envelope = sign(record, config_signing)
+    require(verify(envelope, config_public) == record, "config_signer_mismatch")
+    encrypted = encrypt(canonical(envelope), recipients)
+    require(0 < len(encrypted) <= MAX_CIPHER, "config_ciphertext_size")
+    return encrypted
+
+
+def replica_paths(source, target):
+    source, target = Path(source), Path(target)
+    require(all(p.is_absolute() and p.resolve(strict=True) == p and p.is_dir()
+                for p in (source, target))
+            and not source.samefile(target) and source not in target.parents
+            and target not in source.parents, "config_replica_path_invalid")
+    require(all(git(p, "rev-parse", "--is-bare-repository").strip() == b"true"
+                for p in (source, target)), "config_replica_must_be_bare")
+    return source, target
 
 
 def replicate_candidate(source, target, api, witness_public, tenant, config_public,
@@ -258,13 +307,7 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
     or activate a candidate here; use the existing independent dual scan and
     frozen final anchor afterward. Retry only the exact reviewed candidate.
     """
-    source, target = Path(source), Path(target)
-    require(all(p.is_absolute() and p.resolve(strict=True) == p and p.is_dir()
-                for p in (source, target))
-            and not source.samefile(target) and source not in target.parents
-            and target not in source.parents, "config_replica_path_invalid")
-    require(all(git(p, "rev-parse", "--is-bare-repository").strip() == b"true"
-                for p in (source, target)), "config_replica_must_be_bare")
+    source, target = replica_paths(source, target)
     require(type(timeout) is int and timeout > 0, "config_invalid_timeout")
     anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
     base = snap["refs"]
@@ -312,3 +355,93 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
     return {"state": "config_candidate_replicated", "version": record["version"],
             "generation": prospective["generation"], "refsDigest": digest(candidate),
             "acknowledged": False, "activationAllowed": False}
+
+
+def bootstrap_record(repo, manifest, tenant, alias, config_public, age_key):
+    """Authenticate the exact first four-ref Git layout and signed account."""
+    require(set(manifest) == REQUIRED, "bootstrap_manifest_invalid")
+    root, head = manifest[MAIN], manifest[TENANT]
+    require(all(manifest[ref] == root for ref in REQUIRED - {TENANT})
+            and parents(repo, root) == [] and git(repo, "ls-tree", root) == b""
+            and parents(repo, head) == [root]
+            and git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+                    root, head) == BLOB.encode() + b"\0",
+            "bootstrap_manifest_invalid")
+    record = read_record(repo, head, {"generation": 1, "previousDigest": None},
+                         tenant, config_public, age_key)
+    require(record is not None and record["generation"] == 1 and record["version"] == 1
+            and record.get("routingAlias") == alias, "bootstrap_config_binding_mismatch")
+    return record
+
+
+def bootstrap_candidate(source, target, api, witness_public, challenge, tenant,
+                        config_public, config_signing, source_key, target_key,
+                        recipients, routing_key, technical, account, *, clock=time.time):
+    """Create the first account in the two allocated bare Git replicas.
+    No workload, account DB, new permanent copy, or activation. Both
+    replicas must subsequently attest to the live bootstrap challenge.
+    Retry only the exact existing signed candidate; never reset either Git.
+    """
+    source, target = replica_paths(source, target)
+    validate_initial_account(account)
+    validate_technical(technical)
+    alias = derive_alias(account["email"], routing_key)
+    ch = verify(challenge, witness_public)
+    require(ch.get("purpose") == "account_bootstrap" and ch.get("tenant") == tenant
+            and ch.get("alias") == alias and ch.get("generation") == 0
+            and ch.get("previousRefs") == {} and ch.get("anchorDigest") is None,
+            "bootstrap_challenge_mismatch")
+
+    def check():
+        require(ch["issuedUnix"] <= clock() < ch["expiresUnix"], "bootstrap_challenge_expired")
+        state = api.call({"action": "status", "tenant": tenant})
+        require(state["generation"] == 0 and state["refs"] == {}
+                and state["challenge"] == ch and state["repair"] is None
+                and state["writerFence"] is None and state.get("accountWatermark") is None,
+                "bootstrap_state_changed")
+        return True
+
+    check()
+    for repo in (source, target):
+        complete_repo(repo)
+    a, b = refs(source), refs(target)
+    if not a:
+        require(not b, "bootstrap_replica_diverged")
+        tree = git(source, "mktree", data=b"").decode().strip()
+        root = git(source, "commit-tree", tree, "-m", "GTMD empty tenant").decode().strip()
+        a = {ref: root for ref in REQUIRED}
+        git(source, "symbolic-ref", "HEAD", MAIN)
+        check()
+        publish_initial_refs(source, a)
+    require(set(a) == REQUIRED and b in ({}, a), "bootstrap_replica_diverged")
+    root = a[MAIN]
+    if all(oid == root for oid in a.values()):
+        require(not b and parents(source, root) == []
+                and git(source, "ls-tree", root) == b"", "bootstrap_manifest_invalid")
+        record = {"schema": 2, "kind": "development_account_config", "tenant": tenant,
+                  "version": 1, "generation": 1, "previousAnchor": None,
+                  "previousTenant": root, "previousConfig": None,
+                  "recipients": sorted(recipients), "technical": technical,
+                  "account": account, "routingAlias": alias}
+        encrypted = encrypted_record(record, config_public, config_signing, recipients)
+        _, a = stage_blob(source, a, BLOB, encrypted, "Initial signed account configuration", check)
+    record = bootstrap_record(source, a, tenant, alias, config_public, source_key)
+    require(record["technical"] == technical and record["account"] == account
+            and record["recipients"] == sorted(recipients), "bootstrap_retry_conflict")
+    scan(source, a, 120)
+    check()
+    if not b:
+        transfer_git(target, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
+                     "--no-write-fetch-head", "--", str(source), a[TENANT], timeout=120)
+        require(not refs(target) and refs(source) == a, "bootstrap_replica_changed")
+        require(bootstrap_record(target, a, tenant, alias, config_public, target_key) == record,
+                "bootstrap_replica_record_mismatch")
+        git(target, "symbolic-ref", "HEAD", MAIN)
+        check()
+        publish_initial_refs(target, a)
+    scan(target, a, 120)
+    require(bootstrap_record(target, a, tenant, alias, config_public, target_key) == record
+            and refs(source) == a and refs(target) == a, "bootstrap_replica_record_mismatch")
+    check()
+    return {"state": "account_bootstrap_replicated", "version": 1,
+            "refsDigest": digest(a), "acknowledged": False, "activationAllowed": False}
