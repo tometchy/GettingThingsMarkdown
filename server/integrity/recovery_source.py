@@ -57,6 +57,18 @@ def verify_bootstrap_source(repo, api, witness_public, challenge, tenant, proof,
     return path, review["refs"]
 
 
+def verify_update_source(repo, api, witness_public, tenant, config_public, age_key,
+                         expected_refs_digest, *, readonly=True):
+    """Source-local verification of an exact staged next configuration."""
+    from tenant_config import bare_replica, review_candidate
+    path = bare_replica(repo)
+    if readonly:
+        require(bool(os.statvfs(path).f_flag & os.ST_RDONLY), "source_mount_not_readonly")
+    review = review_candidate(path, api, witness_public, tenant, config_public, age_key,
+                              expected_refs_digest)
+    return path, review
+
+
 def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, repo_path="/repo.git"):
     require(repo_path == "/repo.git" or re.fullmatch(r"/gtm-[0-9a-f]{32}/repo\.git", repo_path),
             "invalid_source_repo_path")

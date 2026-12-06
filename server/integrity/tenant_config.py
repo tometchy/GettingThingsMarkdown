@@ -299,62 +299,128 @@ def replica_paths(source, target):
     return source, target
 
 
-def replicate_candidate(source, target, api, witness_public, tenant, config_public,
-                        source_key, target_key, expected_refs_digest, timeout=120):
-    """Copy one reviewed signed config change to an isolated stopped bare peer.
-
-    The current independent witness remains authoritative. Never acknowledge
-    or activate a candidate here; use the existing independent dual scan and
-    frozen final anchor afterward. Retry only the exact reviewed candidate.
-    """
-    source, target = replica_paths(source, target)
-    require(type(timeout) is int and timeout > 0, "config_invalid_timeout")
-    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
+def candidate_record(repo, anchor, snap, candidate, tenant, config_public, age_key):
+    """Independently verify the same old watermark and exact next config commit."""
     base = snap["refs"]
-    candidate = refs(source)
-    require(digest(candidate) == expected_refs_digest, "config_candidate_review_changed")
     require(set(candidate) == set(base) and candidate[TENANT] != base[TENANT]
             and all(candidate[k] == base[k] for k in base if k != TENANT),
             "config_candidate_refs_invalid")
     head = candidate[TENANT]
-    prior = read_record(source, base[TENANT], anchor, tenant, config_public, source_key)
+    prior = read_record(repo, base[TENANT], anchor, tenant, config_public, age_key)
     check_account_watermark(prior, snap)
-    require(parents(source, head) == [base[TENANT]], "config_candidate_parent_invalid")
-    require(git(source, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+    require(parents(repo, head) == [base[TENANT]], "config_candidate_parent_invalid")
+    require(git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
                 base[TENANT], head) == BLOB.encode() + b"\0",
             "config_candidate_tree_invalid")
-    scan(source, candidate, timeout)
     prospective = {"generation": anchor["generation"] + 1, "previousDigest": digest(anchor)}
-    record = read_record(source, head, prospective, tenant, config_public, source_key)
+    record = read_record(repo, head, prospective, tenant, config_public, age_key)
     require(record is not None and record["generation"] == prospective["generation"],
             "config_candidate_generation_invalid")
-    before = refs(target)
-    require(before in (base, candidate), "config_replica_diverged")
-    scan(target, before, timeout)
+    return record
 
-    def check():
-        require(current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap)
-                and refs(source) == candidate, "config_replication_state_changed")
+
+def review_candidate(repo, api, witness_public, tenant, config_public, age_key,
+                     expected_refs_digest, timeout=120):
+    """Source-local review: return only exact refs and signed-record digest."""
+    repo = bare_replica(repo)
+    require(type(timeout) is int and timeout > 0, "config_invalid_timeout")
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
+    candidate = refs(repo)
+    require(digest(candidate) == expected_refs_digest, "config_candidate_review_changed")
+    record = candidate_record(repo, anchor, snap, candidate, tenant, config_public, age_key)
+    scan(repo, candidate, timeout)
+    require(current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap)
+            and refs(repo) == candidate, "config_replication_state_changed")
+    return {"refs": candidate, "recordDigest": digest(record)}
+
+
+def fetch_candidate(repo, source, head, timeout):
+    remote = source.startswith("https://")
+    transport = ["-c", "protocol.file.allow=never", "-c", "http.sslVerify=true",
+                 "-c", "http.proxy=", "-c", "http.followRedirects=false"] if remote else []
+    transfer_git(repo, *transport, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
+                 "--no-write-fetch-head", "--", source, head, timeout=timeout)
+
+
+def receive_candidate(repo, source, anchor, snap, check, review, tenant,
+                      config_public, age_key, timeout):
+    """Receiver-local CAS; never publish before decrypting with the local key."""
+    repo = bare_replica(repo)
+    require(isinstance(review, dict) and set(review) == {"refs", "recordDigest"}
+            and isinstance(review["recordDigest"], str) and HASH.fullmatch(review["recordDigest"]),
+            "config_candidate_review_invalid")
+    candidate = refmap(review["refs"])
+    base = snap["refs"]
+    before = refs(repo)
+    require(before in (base, candidate), "config_replica_diverged")
+    scan(repo, before, timeout)
+
+    def verify_record():
+        record = candidate_record(repo, anchor, snap, candidate, tenant, config_public, age_key)
+        require(digest(record) == review["recordDigest"], "config_replica_record_mismatch")
+        return record
 
     check()
     if before == base:
-        transfer_git(target, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
-                     "--no-write-fetch-head", "--", str(source), head, timeout=timeout)
-        require(refs(target) == base, "config_replica_changed")
-        # Verify the received object and independent recipient before any ref
-        # publication, so a wrong key leaves the target at the old anchor.
-        require(read_record(target, head, prospective, tenant, config_public, target_key) == record,
-                "config_replica_record_mismatch")
+        fetch_candidate(repo, source, candidate[TENANT], timeout)
+        require(refs(repo) == base, "config_replica_changed")
+        verify_record()
         check()
-        publish_existing_refs(target, base, candidate)
-    scan(target, candidate, timeout)
-    require(read_record(target, head, prospective, tenant, config_public, target_key) == record,
-            "config_replica_record_mismatch")
+        publish_existing_refs(repo, base, candidate)
+    scan(repo, candidate, timeout)
+    record = verify_record()
     check()
-    require(refs(target) == candidate, "config_replica_changed")
+    require(refs(repo) == candidate, "config_replica_changed")
     return {"state": "config_candidate_replicated", "version": record["version"],
-            "generation": prospective["generation"], "refsDigest": digest(candidate),
+            "generation": record["generation"], "refsDigest": digest(candidate),
             "acknowledged": False, "activationAllowed": False}
+
+
+def account_update_target(repo, api, witness_public, tenant, config_public, age_key,
+                          review, expected_refs_digest, timeout=120):
+    """Role B pre-writer update, from the enrolled A HTTPS URL only.
+
+    The review is not an authorization or ACK. B independently verifies the
+    signed document and prior watermark. Both roles must still attest and the
+    witness must commit the next anchor.
+    """
+    from urllib.parse import urlsplit
+    require(type(timeout) is int and timeout > 0, "config_invalid_timeout")
+    require(isinstance(review, dict) and digest(review.get("refs")) == expected_refs_digest,
+            "config_candidate_review_changed")
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
+    state = api.call({"action": "status", "tenant": tenant})
+    require(state.get("writerFence") is None and state.get("accountBootstrapAlias") is not None
+            and state["trustDigest"] == snap["trustDigest"], "config_pre_writer_required")
+    ch = {"tenant": tenant, "alias": snap["accountBootstrapAlias"]}
+    source = bootstrap_trust(state, ch)["sync"]["sourceUrl"]
+    url = urlsplit(source)
+    require(url.scheme == "https" and url.hostname and not url.username and not url.password
+            and not url.query and not url.fragment and url.path.endswith("/repo.git"),
+            "invalid_bootstrap_source_url")
+
+    def check():
+        require(current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap),
+                "config_replication_state_changed")
+
+    return receive_candidate(repo, source, anchor, snap, check, review, tenant,
+                             config_public, age_key, timeout)
+
+
+def replicate_candidate(source, target, api, witness_public, tenant, config_public,
+                        source_key, target_key, expected_refs_digest, timeout=120):
+    """Local two-repository integration fixture; not a production process."""
+    source, target = replica_paths(source, target)
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
+    review = review_candidate(source, api, witness_public, tenant, config_public,
+                              source_key, expected_refs_digest, timeout)
+
+    def check():
+        require(current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap)
+                and refs(source) == review["refs"], "config_replication_state_changed")
+
+    return receive_candidate(target, str(source), anchor, snap, check, review, tenant,
+                             config_public, target_key, timeout)
 
 
 def bootstrap_record(repo, manifest, tenant, alias, config_public, age_key):
@@ -465,11 +531,7 @@ def receive_bootstrap(repo, source, ch, check, review, config_public, age_key):
     if not before:
         # Remote production transfers are HTTPS only. Local paths are accepted
         # exclusively by the two-repository development wrapper below.
-        remote = source.startswith("https://")
-        transport = ["-c", "protocol.file.allow=never", "-c", "http.sslVerify=true",
-                     "-c", "http.proxy=", "-c", "http.followRedirects=false"] if remote else []
-        transfer_git(repo, *transport, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
-                     "--no-write-fetch-head", "--", source, manifest[TENANT], timeout=120)
+        fetch_candidate(repo, source, manifest[TENANT], 120)
         require(not refs(repo), "bootstrap_replica_changed")
         verify_record()
         git(repo, "symbolic-ref", "HEAD", MAIN)
@@ -581,6 +643,7 @@ def bootstrap_candidate(source, target, api, witness_public, challenge, tenant,
     check()
     a, b = refs(source), refs(target)
     require(b in ({}, a), "bootstrap_replica_diverged")
+    require(not a or set(a) == REQUIRED, "bootstrap_replica_diverged")
     if a and all(oid == a[MAIN] for oid in a.values()):
         require(not b, "bootstrap_replica_diverged")
     review = prepare_bootstrap(source, ch, check, config_public, config_signing, source_key,

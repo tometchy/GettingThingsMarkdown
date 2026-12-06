@@ -509,8 +509,34 @@ class Tests(unittest.TestCase):
         second = cfg.stage(a, api, self.f.witness_pub, tenant, self.f.config_pub,
                            self.f.config_key, self.f.age[0], self.f.recipients, 1, technical,
                            account=changed)
-        cfg.replicate_candidate(a, b, api, self.f.witness_pub, tenant, self.f.config_pub,
-                                self.f.age[0], self.f.age[1], digest(second["refs"]))
+        if dynamic:
+            from recovery_source import verify_update_source
+            reviewed_digest = digest(second["refs"])
+            before = refs(b)
+            with self.assertRaisesRegex(RecoveryError, "source_mount_not_readonly"):
+                verify_update_source(a, api, self.f.witness_pub, tenant, self.f.config_pub,
+                                     self.f.age[0], reviewed_digest)
+            _, review = verify_update_source(a, api, self.f.witness_pub, tenant, self.f.config_pub,
+                                             self.f.age[0], reviewed_digest, readonly=False)
+            export.clear()
+            export.update(review["refs"])
+            def update(key=self.f.age[1], reviewed=review):
+                return cfg.account_update_target(b, api, self.f.witness_pub, tenant,
+                    self.f.config_pub, key, reviewed, reviewed_digest)
+            with patch.dict(os.environ, env):
+                with self.assertRaises(RecoveryError):
+                    update(self.f.age[2])
+                self.assertEqual(refs(b), before)
+                with self.assertRaisesRegex(RecoveryError, "config_replica_record_mismatch"):
+                    update(reviewed=dict(review, recordDigest="0" * 64))
+                self.assertEqual(refs(b), before)
+                result = update()
+                self.assertFalse(result["acknowledged"])
+                self.assertEqual(update(), result)
+            self.assertEqual(w.status(tenant)["generation"], 1)
+        else:
+            cfg.replicate_candidate(a, b, api, self.f.witness_pub, tenant, self.f.config_pub,
+                                    self.f.age[0], self.f.age[1], digest(second["refs"]))
         commit(challenge(alias))
         self.assertEqual(load(b, self.f.age[1])["account"], changed)
         self.assertEqual(load(a, self.f.age[0])["version"], 2)
