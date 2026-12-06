@@ -127,6 +127,24 @@ def mapping(pv, nodes):
     return node["name"], disk
 
 
+def overlapping_local_path(pv, volumes, nodes):
+    """Reject ambiguous/aliased local PV paths on the same host."""
+    where = mapping(pv, nodes)
+    if not where:
+        return True
+    path = PurePosixPath(pv["spec"]["local"]["path"])
+    for other in volumes:
+        if metadata(other).get("uid") == metadata(pv).get("uid"):
+            continue
+        location = mapping(other, nodes)
+        other_path = other.get("spec", {}).get("local", {}).get("path")
+        if other_path and (location is None or location[0] == where[0]):
+            p = PurePosixPath(other_path)
+            if p == path or p in path.parents or path in p.parents:
+                return True
+    return False
+
+
 def bound_claim(pv, claims):
     ref = pv.get("spec", {}).get("claimRef", {})
     ns, claim = ref.get("namespace", ""), ref.get("name", "")

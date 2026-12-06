@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Real final static PVC allocation and admission; no host mounts or real data."""
+import base64
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
+import account_allocator as a
+from account_alias import derive_alias
+from recovery_crypto import RecoveryError
+from kube_client import Kube
+
+CLASS = "gtmd-ci-account"
+ACTOR = "system:serviceaccount:gtm-system:gtm-account-allocator"
+POLICIES = ["gtmd-account-bootstrap-namespace", "gtmd-account-bootstrap-no-writers",
+            "gtmd-account-bootstrap-claims"]
+
+
+def run(*args, data=None, check=True):
+    p = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if check and p.returncode:
+        raise RuntimeError(p.stderr.decode(errors="replace"))
+    return p
+
+
+def k(*args, **kw):
+    return run("kubectl", *args, **kw)
+
+
+def get(*args):
+    return json.loads(k(*args, "-o", "json").stdout)
+
+
+def create(obj, actor=None):
+    k(*(["--as="+actor] if actor else []), "create", "-f", "-", data=json.dumps(obj).encode())
+
+
+def deny(args, reason, data=None):
+    deadline = time.monotonic() + 30
+    while True:
+        p = k(*args, data=data, check=False)
+        if p.returncode and reason in p.stderr.decode(errors="replace"):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(p.stderr.decode(errors="replace"))
+        time.sleep(.5)
+
+
+def main():
+    tenant = "gtm-" + uuid.uuid4().hex
+    alias = derive_alias("ci@example.invalid", b"a"*32)
+    nodes = get("get", "nodes")["items"]
+    assert len(nodes) >= 2
+    inv = {"storageClasses": [CLASS], "nodes": []}
+    for i, n in enumerate(nodes[:2]):
+        m = n["metadata"]
+        inv["nodes"].append({"name": m["name"], "uid": m["uid"],
+                             "hostname": m["labels"]["kubernetes.io/hostname"],
+                             "cloud": "a" if i == 0 else "b",
+                             "disks": [{"id": str(i+1)*24, "mount": "/tmp/gtmd-account-ci-"+str(i)}]})
+    ns = inv["nodes"]
+    cfg = a.inventory(inv)
+    names = ["ci-account-sync", "ci-account-history", "ci-account-live", "ci-account-small",
+             "ci-account-wrong-cloud"]
+    requests = {"sync-data": a.size("2Gi"), "history-data": a.size("2Gi"),
+                "sync-live": a.size("1Gi")}
+
+    def pv(name, i, cap):
+        n = ns[i]
+        return {"apiVersion": "v1", "kind": "PersistentVolume",
+                "metadata": {"name": name, "labels": {a.POOL: "true"},
+                             "annotations": {"gtmd.io/node": n["name"], "gtmd.io/node-uid": n["uid"],
+                                             "gtmd.io/disk-id": n["disks"][0]["id"]}},
+                "spec": {"storageClassName": CLASS, "capacity": {"storage": cap},
+                         "accessModes": ["ReadWriteOnce"], "persistentVolumeReclaimPolicy": "Retain",
+                         "local": {"path": n["disks"][0]["mount"]+"/"+name},
+                         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                             {"key": "kubernetes.io/hostname", "operator": "In",
+                              "values": [n["hostname"]]}]}]}}}}
+
+    class Reservation:
+        # Alias CAS/mTLS itself is covered in witness-etcd.sh; this fixture
+        # only supplies the current private reservation to the real binder.
+        def __init__(self):
+            self.state = {"state": "pending", "tenant": tenant,
+                          "expiresUnix": int(time.time())+600, "routingAllowed": False}
+        def call(self, request):
+            assert request == {"action":"alias-status", "alias":alias}
+            return dict(self.state)
+
+    try:
+        k("create", "namespace", "gtm-storage-reports", check=False)
+        for n in ns:
+            now = time.time()
+            obj = {"apiVersion":"v1", "kind":"ConfigMap",
+                   "metadata":{"namespace":"gtm-storage-reports", "name":n["name"],
+                               "annotations":{"gtmd.io/node-uid":n["uid"]}},
+                   "data":{"report.json":json.dumps({"node":n["name"], "nodeUid":n["uid"],
+                           "inventoryOk":True, "checkedUnix":now,
+                           "disks":[{"id":n["disks"][0]["id"], "state":"healthy", "checkedUnix":now}]})}}
+            k("apply", "-f", "-", data=json.dumps(obj).encode())
+        create({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":CLASS},
+                "provisioner":"kubernetes.io/no-provisioner","volumeBindingMode":"Immediate"})
+        manifest = run("helm", "template", "gtm", str(ROOT/"infrastructure/helm/gtm-controlplane"),
+                       "--show-only", "templates/account-allocator.yaml",
+                       "--set", "accountAllocator.enabled=true",
+                       "--set", "accountAllocator.storageClass="+CLASS).stdout
+        k("apply", "-f", "-", data=manifest)
+        # Admission must actually reject a bypass, not merely be rendered.
+        deny(["create","--dry-run=server","-f","-"], "GTMD bootstrap namespace must be created",
+             json.dumps(a.namespace_spec(tenant,alias)).encode())
+        deny(["--as="+ACTOR,"create","namespace","default-invalid-ci","--dry-run=server"],
+             "GTMD account allocator may only create marked namespaces")
+        assert k("auth","can-i","patch","pv","--as="+ACTOR,check=False).stdout.strip() == b"no"
+        assert k("auth","can-i","create","pods","-n",tenant,"--as="+ACTOR,check=False).stdout.strip() == b"no"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            kc = json.loads(k("config","view","--raw","--minify","-o","json").stdout)["clusters"][0]["cluster"]
+            ca,token = root/"ca",root/"token"
+            ca.write_bytes(base64.b64decode(kc["certificate-authority-data"]))
+            token.write_bytes(k("-n","gtm-system","create","token","gtm-account-allocator","--duration=10m").stdout)
+            api = Kube(kc["server"],str(ca),str(token))
+            witness = Reservation()
+            def reconcile(apply=True):
+                return a.reconcile(api,witness,cfg,CLASS,tenant,alias,
+                                   {"sync":"a","history":"b"},requests,apply=apply)
+            assert reconcile()["state"] == "waiting_for_capacity"
+            assert k("get","namespace",tenant,check=False).returncode != 0
+            for n,i,cap in [(names[0],0,"2Gi"),(names[1],1,"2Gi"),
+                            (names[3],0,"512Mi"),(names[4],1,"1Gi")]:
+                create(pv(n,i,cap))
+            for n in [names[0],names[1],names[3],names[4]]:
+                k("wait","--for=jsonpath={.status.phase}=Available","pv/"+n,"--timeout=60s")
+            assert reconcile()["state"] == "waiting_for_capacity"
+            create(pv(names[2],0,"1Gi"))
+            k("wait","--for=jsonpath={.status.phase}=Available","pv/"+names[2],"--timeout=60s")
+            plan = reconcile(False)
+            assert plan["state"] == "allocation_required"
+            assert plan["candidatePVs"] == {"sync-data":names[0],"history-data":names[1],"sync-live":names[2]}
+            assert k("get","namespace",tenant,check=False).returncode != 0
+            witness.state["state"] = "expired_pending"
+            try:
+                reconcile()
+                raise AssertionError("expired alias allocated")
+            except RecoveryError as exc:
+                assert str(exc) == "account_allocation_reservation_not_pending"
+            witness.state["state"] = "pending"
+            # Simulate interruption after the first native claim, not a second store.
+            create(a.namespace_spec(tenant,alias), ACTOR)
+            chosen = get("get","pv",names[0])
+            first = a.claim_spec(tenant,alias,"sync-data",chosen,CLASS,requests["sync-data"])
+            create(first, ACTOR)
+            k("-n",tenant,"wait","--for=jsonpath={.status.phase}=Bound","pvc/sync-data","--timeout=60s")
+            first_uid = get("-n",tenant,"get","pvc","sync-data")["metadata"]["uid"]
+            result = reconcile()
+            assert result["state"] in ("waiting_for_binding","allocated")
+            for c in requests:
+                k("-n",tenant,"wait","--for=jsonpath={.status.phase}=Bound","pvc/"+c,"--timeout=60s")
+            result = reconcile()
+            assert result["state"] == "allocated" and not result["activationAllowed"]
+            assert not result["physicalMountVerified"]
+            assert result == reconcile() == reconcile(False)
+            b = result["bindings"]
+            assert b["sync-data"]["pvcUid"] == first_uid
+            assert b["sync-data"]["nodeUid"] == b["sync-live"]["nodeUid"] != b["history-data"]["nodeUid"]
+            assert len({v["pvUid"] for v in b.values()}) == 3
+            deny(["annotate","namespace",tenant,a.MARKER+"-","--dry-run=server"],
+                 "GTMD bootstrap namespace marker is immutable")
+            deny(["-n",tenant,"delete","pvc","sync-data","--dry-run=server"],
+                 "GTMD bootstrap claims cannot be deleted")
+            deny(["-n",tenant,"annotate","pvc","sync-data",a.PV_UID+"=changed","--overwrite","--dry-run=server"],
+                 "GTMD bootstrap claim binding is immutable")
+            pod = {"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe","namespace":tenant},
+                   "spec":{"containers":[{"name":"probe","image":"invalid.example/probe"}]}}
+            deny(["create","--dry-run=server","-f","-"],"GTMD account bootstrap is host-only",
+                 json.dumps(pod).encode())
+            misuse = a.claim_spec("default",alias,"sync-data",chosen,CLASS,requests["sync-data"])
+            deny(["create","--dry-run=server","-f","-"],"GTMD account pool is reserved",
+                 json.dumps(misuse).encode())
+            assert get("-n",tenant,"get","pods")["items"] == []
+            assert get("get","pv",names[3])["status"]["phase"] == "Available"
+            print("PASS: pending alias, final PVCs, actual binder, independent role placement, interrupted retry and writer admission denied.")
+    finally:
+        k("delete","validatingadmissionpolicybinding",*POLICIES,"--ignore-not-found",check=False)
+        k("delete","validatingadmissionpolicy",*POLICIES,"--ignore-not-found",check=False)
+        k("delete","namespace",tenant,"--ignore-not-found","--wait=false",check=False)
+        k("delete","pv",*names,"--ignore-not-found","--wait=false",check=False)
+        k("delete","storageclass",CLASS,"--ignore-not-found",check=False)
+
+
+if __name__ == "__main__":
+    main()
