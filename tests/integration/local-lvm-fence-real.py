@@ -264,6 +264,16 @@ def main():
                 slot_root=Path(slot)
                 final_mount=slot_root/"final"
                 final_mount.mkdir()
+                key_root=slot_root/"keys"
+                key_root.mkdir(mode=0o700)
+                local_public=account_host.local_replica_public(key_root,tenant)
+                private=key_root/(tenant+".pem")
+                first_key=private.read_bytes()
+                assert account_host.local_replica_public(key_root,tenant)==local_public
+                assert private.read_bytes()==first_key
+                private.chmod(0o644)
+                reject(lambda:account_host.local_replica_public(key_root,tenant),"insecure_account_replica_key")
+                private.chmod(0o600)
                 new_pvc=uid()
                 new_cfg={**host_cfg["volumes"]["sync-data"],"pvName":"ci-new",
                          "pvUid":uid(),"pvcUid":new_pvc,"mount":str(final_mount),"lvUuid":None}
@@ -283,7 +293,7 @@ def main():
                     with patch.object(account_host,"reconcile",return_value=result):
                         return account_host.enroll_role(NewKube(),AccountWitness(),new_storage,
                             {**host_cfg,"volumes":{"sync-data":config}},backend,cri,
-                            cfg["machineId"],key,replica_pub,clock=lambda:now,prepare_volumes=True)
+                            cfg["machineId"],key,local_public,clock=lambda:now,prepare_volumes=True)
                 try:
                     reject(lambda:prepare_sign({**new_cfg,"vgUuid":"000000-0000-0000-0000-0000-0000-000000"}),
                            "account_pool_vg_mismatch")

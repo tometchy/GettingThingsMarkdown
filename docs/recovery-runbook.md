@@ -445,7 +445,7 @@ Domyślnie odczyt/plan. Wyłącznie w izolowanym dev dopisz `--apply-development
 
 ### Finalne repozytorium i podpis zaufanego hosta (development)
 
-Po `account_allocator.py` i rzeczywistym bindzie finalnych PVC użyj `server/integrity/account_host.py` osobno na każdym hoście, z `PYTHONPATH=server/integrity:server/storage-controller`, opcją `--apply-development-enrollment` i plikami `--inventory`, `--host-inventory`, `--authority-key`, `--replica-public`, `--cri-socket`, `--kube-endpoint`, `--kube-ca`, `--kube-token`, `--witness-endpoint`, `--witness-ca`, `--witness-cert`, `--witness-key`. Wyłącznie zaufany root na hoście; credentials odczytu K8s `gtm-account-host-reader` (nie allocator), witness mTLS alias scope. Pliki zaufania pod root-owned bezpieczną ścieżką, poza tenant PVC; private mode 0600. Klucz authority tylko dla jednej roli, publiczny klucz repliki przypięty przez infrastrukturę, prywatny klucz repliki nie jest potrzebny signerowi. Nie przyjmować tych plików lub ścieżek od klienta.
+W trybie jawnie ręcznego development fixture po `account_allocator.py` i rzeczywistym bindzie finalnych PVC użyj `server/integrity/account_host.py` osobno na każdym hoście, z `PYTHONPATH=server/integrity:server/storage-controller`, opcją `--apply-development-enrollment` i plikami `--inventory`, `--host-inventory`, `--authority-key`, `--replica-public`, `--cri-socket`, `--kube-endpoint`, `--kube-ca`, `--kube-token`, `--witness-endpoint`, `--witness-ca`, `--witness-cert`, `--witness-key`. Wyłącznie zaufany root na hoście; credentials odczytu K8s `gtm-account-host-reader` (nie allocator), witness mTLS alias scope. Pliki zaufania pod root-owned bezpieczną ścieżką, poza tenant PVC; private mode 0600. Klucz authority tylko dla jednej roli, publiczny klucz repliki przypięty przez infrastrukturę, prywatny klucz repliki nie jest potrzebny signerowi. Nie przyjmować tych plików lub ścieżek od klienta.
 
 Host inventory: `tenant, alias, role, storageClass, clouds, requests, volumes, sourceUrl`. Clouds i requests identyczne jak przy alokacji (bytes); volumes mapuje tylko claims tej roli (sync-data i ewentualnie sync-live albo history-data) na obiekt `tenant, role, machineId, nodeName, pvName, pvUid, pvcUid, mount, vgName, vgUuid, lvUuid`. Wymagany rzeczywisty przygotowany i oznaczony LV, cały ext4/xfs, dokładny local PV mount i niezmienny marker namespace. sourceUrl musi odpowiadać przypiętemu szablonowi witnessa. Operator ma obowiązek utrzymywać admission włączone i izolację hosta, bez niezaufanych lokalnych writerów lub alternatywnych mount namespace. Narzędzie nie tworzy ani nie montuje LV i nie dowodzi niezależności dostawców.
 
@@ -470,14 +470,31 @@ Niekompletny LV bez filesystemu blokuje się; brak automatycznego reclaim.
 
 Na każdym niezależnym hoście skonfiguruj istniejący OpenSSH z oddzielnym
 kluczem transportowym i przypiętym host key. W authorized_keys klucz ma
-`restrict,command="... account_host.py ... --host-inventory-root /etc/gtmd/account-host/tenants --replica-public-root /etc/gtmd/account-host/public --apply-development-enrollment --prepare-development-volumes"`.
+`restrict,command="... account_host.py ... --pool-inventory /etc/gtmd/account-host/pool.json --replica-key-root /etc/gtmd/account-host/keys --apply-development-enrollment --prepare-development-volumes"`.
 Wstaw pełną stałą komendę z powyższymi obowiązkowymi ścieżkami i parametrami
 Kube/witness/CRI, środowiskiem PYTHONPATH oraz zaufaną ścieżką do Pythona;
 nie interpoluj SSH_ORIGINAL_COMMAND. Wyłącznie zaufany root, nie ogólny
-shell ani dostęp root dla publicznego API. Pliki `<tenant>.json` i
-`<tenant>.pem` są root-owned i przygotowywane przez zaufaną infrastrukturę;
-nie przez klienta. Klucze authority i prywatne klucze replik nigdy nie są
-przekazywane koordynatorowi. SSH stdin zawiera tylko tenant/alias.
+shell ani dostęp root dla publicznego API. Stały pool.json jest root-owned
+i przypina sloty PV UID do dokładnego pvName, mount, vgName/vgUuid; nie ma
+już pliku inventory per tenant. Przykład (wartości przykładowe, uzupełnij
+rzeczywiste UUID i wszystkie sloty TEGO hosta):
+
+```json
+{"role":"sync","machineId":"0123456789abcdef0123456789abcdef","nodeName":"storage-node-a","storageClass":"gtmd-local-hdd","clouds":{"sync":"a","history":"b"},"requests":{"sync-data":10737418240,"history-data":10737418240,"sync-live":10737418240},"slots":{"PV_UID_A":{"pvName":"pv-a","mount":"/srv/gtmd/disks/a/pv-a","vgName":"gtmd-disk-a","vgUuid":"000000-0000-0000-0000-0000-0000-000000"}},"sourceUrlTemplate":"https://sync.internal/{tenant}/repo.git"}
+```
+
+Host odczytuje native binder tym samym read-only aktorem, dopasowuje
+PV UID/node/role/claim i wyprowadza lokalne volume configuration. Brak
+przypiętego slotu lub zmieniona ścieżka blokuje operację. Key root istnieje
+wcześniej, root-owned mode 0700, poza wolumenami. Lokalny host generuje
+jednorazowy Ed25519 `<tenant>.pem` mode 0600, atomowo publikuje bez
+nadpisania; retry odczytuje dokładnie ten sam klucz. Do funkcji podpisującej
+trafia tylko public DER, nie prywatny klucz. Klucze authority i prywatne
+klucze replik nie są przekazywane koordynatorowi. SSH stdin zawiera tylko
+tenant/alias. W razie `insecure_account_replica_key` sprawdź owner, mode,
+liczbę linków oraz bezpieczną ścieżkę; nie generuj drugiego klucza na miejsce
+istniejącego ani nie ujawniaj jego treści. Brak jeszcze automatycznego
+backup/rotation i role-local age config.
 
 Koordynator korzysta z istniejącego RBAC account-allocator oraz osobnych
 mTLS scopes alias i coordinator. Przykład zamkniętego coordinator inventory
@@ -515,5 +532,6 @@ force/lazy umount, reset Git lub usuwania markerów w razie niezgodności.
 Reprodukcja: storage-lvm CI uruchamia local-lvm-fence-real.py na jednorazowym
 loop, storage-controller-kind uruchamia account-allocator-kind.py z real
 binder i fixture hostów/witnessa; safety witness-api.py sprawdza real mTLS.
-Nie udowodniono rzeczywistego SSH między hostami, automatycznego tworzenia
-inventory/kluczy, trwałej konfiguracji mount po restarcie i publicznego API.
+Nie udowodniono rzeczywistego SSH między hostami, niezależnych secret stores,
+role-local age/Git wykonania, trwałej konfiguracji mount po restarcie ani
+publicznego API. Nowe regresje pool config (kind) i klucza (real host) czekają na CI.

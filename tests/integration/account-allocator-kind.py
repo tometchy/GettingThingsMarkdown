@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
 import account_allocator as a
 import account_coordinator as coordinator
+import account_host
 from unittest.mock import patch
 from account_alias import derive_alias
 from recovery_crypto import RecoveryError
@@ -197,6 +198,37 @@ def main():
                  json.dumps(misuse).encode())
             assert get("-n",tenant,"get","pods")["items"] == []
             assert get("get","pv",names[3])["status"]["phase"] == "Available"
+            # Derive each role's trusted configuration without a per-tenant
+            # inventory. The real binder identifies each pinned static slot.
+            machine="a"*32
+            for role,i in (("sync",0),("history",1)):
+                slots={}
+                for claim, binding in b.items():
+                    if a.ROLES[claim] != role:
+                        continue
+                    p=get("get","pv",get("-n",tenant,"get","pvc",claim)["spec"]["volumeName"])
+                    slots[binding["pvUid"]]={"pvName":p["metadata"]["name"],
+                        "mount":p["spec"]["local"]["path"],"vgName":"gtmd-ci",
+                        "vgUuid":"000000-0000-0000-0000-0000-0000-000000"}
+                pool={"role":role,"machineId":machine,"nodeName":ns[i]["name"],
+                      "storageClass":CLASS,"clouds":{"sync":"a","history":"b"},"requests":requests,
+                      "slots":slots,"sourceUrlTemplate":"https://"+role+".invalid/{tenant}/repo.git"}
+                request={"tenant":tenant,"alias":alias}
+                derived=account_host.pool_config(host_api,witness,cfg,pool,request,machine)
+                assert set(derived["volumes"])=={c for c in requests if a.ROLES[c]==role}
+                assert all(v["lvUuid"] is None and v["pvcUid"]==b[c]["pvcUid"]
+                           for c,v in derived["volumes"].items())
+                try:
+                    account_host.pool_config(host_api,witness,cfg,{**pool,"slots":{}},request,machine)
+                    raise AssertionError("unpinned pool slot accepted")
+                except RecoveryError as exc:
+                    assert str(exc)=="account_pool_slot_not_pinned"
+                wrong={k:{**v,"mount":"/unexpected"} for k,v in slots.items()}
+                try:
+                    account_host.pool_config(host_api,witness,cfg,{**pool,"slots":wrong},request,machine)
+                    raise AssertionError("substituted host path accepted")
+                except RecoveryError as exc:
+                    assert str(exc)=="staging_pv_or_host_mapping_mismatch"
             # Keep actual native PVC allocation/guards in the coordinator.
             # The SSH endpoints and witness here are fixtures; independent
             # mTLS/watermark and native LVM checks run in their own jobs.

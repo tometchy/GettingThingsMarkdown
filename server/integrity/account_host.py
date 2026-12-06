@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """One-shot trusted host bootstrap of the final repository for ONE role.
 
-No writer permit, API writes or private replica key. Explicit development
+No writer permit or API writes. One role's local key never leaves its host.
+Explicit development
 volume preparation can create a new linear LV in a pinned single-PV VG.
-The host owns the pinned inventory and authority key; the public API must
+The host owns the pinned pool inventory and authority key; the public API must
 never be allowed to select these files or execute this command directly.
 """
 import argparse
@@ -16,10 +17,11 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
-from account_allocator import reconcile, reservation_guard
+from account_allocator import ROLES, reconcile, reservation_guard
 from account_alias import check_alias
 from account_volume import prepare_volume
 from recovery_binding import size
@@ -245,6 +247,100 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
         return proof
 
 
+def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time.time):
+    """Derive one role's exact final bindings from the native binder.
+
+    The host's preconfigured PV slot table pins paths and VG UUIDs. The
+    coordinator and mutable Kubernetes objects cannot choose a host path
+    or key. No per-tenant inventory file needs to be written.
+    """
+    require(isinstance(pool,dict) and set(pool) == {"role","machineId","nodeName",
+            "storageClass","clouds","requests","slots","sourceUrlTemplate"},
+            "invalid_account_pool_inventory")
+    role, tenant, alias = pool["role"], request["tenant"], request["alias"]
+    require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
+    check_alias(alias)
+    node = storage[1].get(pool["nodeName"])
+    require(role in REPOSITORY and node and pool["machineId"] == machine_id
+            and node["cloud"] == pool["clouds"][role], "account_host_identity_mismatch")
+    template=pool["sourceUrlTemplate"]
+    require(isinstance(template,str) and template.count("{tenant}")==1
+            and "{" not in template.replace("{tenant}","")
+            and "}" not in template.replace("{tenant}",""), "invalid_account_source_url")
+    source=template.replace("{tenant}",tenant)
+    u=urlsplit(source)
+    require(u.scheme=="https" and u.hostname and not u.username and not u.password
+            and not u.query and not u.fragment and u.path.endswith("/repo.git"),
+            "invalid_account_source_url")
+    allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
+                           pool["clouds"],pool["requests"],apply=False,clock=clock)
+    require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
+            "account_final_allocation_not_verified")
+    volumes={}
+    for claim, binding in allocation["bindings"].items():
+        if ROLES[claim] != role:
+            continue
+        require(binding["nodeUid"] == node["uid"] and binding["cloud"] == node["cloud"],
+                "account_host_node_mismatch")
+        slot=pool["slots"].get(binding["pvUid"])
+        require(isinstance(slot,dict) and set(slot)=={"pvName","mount","vgName","vgUuid"},
+                "account_pool_slot_not_pinned")
+        v=volume_configuration({**slot,"tenant":tenant,"role":role,"machineId":machine_id,
+                "nodeName":pool["nodeName"],"pvUid":binding["pvUid"],"pvcUid":binding["pvcUid"],
+                "lvUuid":None},allow_unallocated=True)
+        verify_pv(kube,storage,{"target_cloud":node["cloud"]},v)
+        volumes[claim]=v
+    require(set(volumes) == {c for c in pool["requests"] if ROLES[c]==role},
+            "account_host_volume_set_mismatch")
+    return {"tenant":tenant,"alias":alias,"role":role,"storageClass":pool["storageClass"],
+            "clouds":pool["clouds"],"requests":pool["requests"],"volumes":volumes,
+            "sourceUrl":source}
+
+
+def trusted_key_root(value):
+    p=Path(value)
+    require(p.is_absolute() and p==p.resolve(strict=True) and p.is_dir()
+            and p.stat().st_uid==0 and not p.stat().st_mode&0o077
+            and all(parent.stat().st_uid==0 and not parent.stat().st_mode&0o022
+                    for parent in p.parents), "untrusted_account_replica_key_root")
+    return p
+
+
+def local_replica_public(root,tenant):
+    """Create one local Ed25519 identity once, atomically, outside the PVC.
+
+    The fixed root-owned host command may create the private key for its
+    own role; only its public DER is passed to the allocation signer.
+    Never overwrite an existing identity or transmit the private key.
+    """
+    require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
+    root=trusted_key_root(root)
+    target=root/(tenant+".pem")
+    if not target.exists() and not target.is_symlink():
+        with tempfile.NamedTemporaryFile(dir=root,prefix=".replica-",delete=False) as tmp:
+            path=Path(tmp.name)
+            try:
+                result=subprocess.run(["openssl","genpkey","-algorithm","ED25519"],
+                    stdin=subprocess.DEVNULL,stdout=tmp,stderr=subprocess.DEVNULL,
+                    env={"PATH":os.defpath,"LC_ALL":"C"},timeout=30)
+                require(result.returncode==0,"account_replica_key_generation_failed")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                public_der(path,True)
+                os.link(path,target,follow_symlinks=False)
+                fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                path.unlink()
+    p=trusted_file(target)
+    require(p.stat().st_nlink==1 and not p.stat().st_mode&0o077,
+            "insecure_account_replica_key")
+    return public_der(p,True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("inventory","authority-key","cri-socket",
@@ -253,48 +349,61 @@ def main():
         p.add_argument("--"+field, required=True)
     host = p.add_mutually_exclusive_group(required=True)
     host.add_argument("--host-inventory")
-    host.add_argument("--host-inventory-root")
+    host.add_argument("--pool-inventory")
     public = p.add_mutually_exclusive_group(required=True)
     public.add_argument("--replica-public")
-    public.add_argument("--replica-public-root")
+    public.add_argument("--replica-key-root")
     p.add_argument("--prepare-development-volumes", action="store_true")
     p.add_argument("--apply-development-enrollment", action="store_true", required=True)
     a = p.parse_args()
     try:
         require(os.geteuid() == 0, "trusted_host_root_required")
         request = None
-        if a.host_inventory_root:
-            require(a.replica_public_root is not None, "account_host_public_root_required")
-            request = decode(sys.stdin.buffer.read(4097))
+        if a.pool_inventory:
+            require(a.replica_key_root is not None and a.prepare_development_volumes,
+                    "account_pool_requires_local_key_root_and_preparation")
+            raw=sys.stdin.buffer.read(4097)
+            require(len(raw)<=4096,"invalid_account_host_request")
+            request = decode(raw)
             require(isinstance(request,dict) and set(request) == {"tenant","alias"}
                     and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                     "invalid_account_host_request")
             check_alias(request["alias"])
-            a.host_inventory = str(Path(a.host_inventory_root)/(request["tenant"]+".json"))
-            a.replica_public = str(Path(a.replica_public_root)/(request["tenant"]+".pem"))
+            key_root=trusted_key_root(a.replica_key_root)
         else:
             require(a.replica_public is not None, "account_host_public_file_required")
-        paths = (a.inventory,a.host_inventory,a.authority_key,a.replica_public,a.kube_ca,
+        paths = (a.inventory,a.pool_inventory or a.host_inventory,a.authority_key,a.kube_ca,
                  a.kube_token,a.witness_ca,a.witness_cert,a.witness_key)
+        if a.replica_public:
+            paths+=(a.replica_public,)
         for path in paths:
             p = trusted_file(path)
             require(p.is_absolute() and p == p.resolve(strict=True)
                     and all(parent.stat().st_uid == 0 and not parent.stat().st_mode&0o022
                             for parent in p.parents), "untrusted_account_host_directory")
-        cfg = decode(read(a.host_inventory))
-        if request is not None:
-            require(all(cfg[k] == request[k] for k in request), "account_host_request_mismatch")
-        require(all(Path(v["mount"]) not in Path(path).parents
-                    for v in cfg["volumes"].values() for path in paths),
-                "account_trust_file_on_tenant_volume")
         for path in (a.authority_key,a.kube_token,a.witness_key):
             require(not Path(path).stat().st_mode & 0o077, "insecure_host_credential")
         with host_lock():
-            proof = enroll_role(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),
-                Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key),
-                inventory(decode(read(a.inventory))), cfg, Lvm(),
-                Cri(a.cri_socket), Path("/etc/machine-id").read_text().strip(),
-                a.authority_key,a.replica_public,prepare_volumes=a.prepare_development_volumes)
+            kube=Kube(a.kube_endpoint,a.kube_ca,a.kube_token)
+            witness=Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key)
+            storage=inventory(decode(read(a.inventory)))
+            machine=Path("/etc/machine-id").read_text().strip()
+            cri=Cri(a.cri_socket)
+            cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine) if request else decode(read(a.host_inventory))
+            require(all(Path(v["mount"]) not in Path(path).parents
+                        for v in cfg["volumes"].values() for path in paths),
+                    "account_trust_file_on_tenant_volume")
+            if request:
+                require(all(key_root!=Path(v["mount"]) and key_root not in Path(v["mount"]).parents
+                            and Path(v["mount"]) not in key_root.parents for v in cfg["volumes"].values()),
+                        "account_trust_file_on_tenant_volume")
+                runtime_empty(cri,cfg["tenant"])
+                reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time())
+                replica_public=local_replica_public(key_root,cfg["tenant"])
+            else:
+                replica_public=a.replica_public
+            proof = enroll_role(kube,witness,storage,cfg,Lvm(),cri,machine,
+                a.authority_key,replica_public,prepare_volumes=a.prepare_development_volumes)
         print(json.dumps(proof, separators=(",",":")))
     except (RecoveryError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
             RuntimeError,subprocess.SubprocessError) as exc:
