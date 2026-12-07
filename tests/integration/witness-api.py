@@ -43,7 +43,7 @@ class Tests(unittest.TestCase):
                          "-addext","basicConstraints=critical,CA:TRUE",
                          "-addext","keyUsage=critical,keyCertSign,cRLSign",
                          "-addext","subjectKeyIdentifier=hash")
-        for name in ("server","coordinator","retention","alias","other"):
+        for name in ("server","coordinator","retention","alias","host","other"):
             self.run_openssl("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN="+name,
                              "-keyout",name+".key","-out",name+".csr")
             ext=self.root/(name+".ext")
@@ -55,9 +55,10 @@ class Tests(unittest.TestCase):
         tls=api.tls_context(self.root/"server.crt",self.root/"server.key",self.root/"ca.crt")
         retention_fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.root/"retention.crt").read_text())).hexdigest()
         alias_fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.root/"alias.crt").read_text())).hexdigest()
+        host_fp=hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.root/"host.crt").read_text())).hexdigest()
         self.fake=Fake()
         self.fake.store=None
-        self.server=api.make_server(("127.0.0.1",0),tls,self.fake,{fingerprint},{retention_fp},{alias_fp})
+        self.server=api.make_server(("127.0.0.1",0),tls,self.fake,{fingerprint},{retention_fp},{alias_fp},{host_fp})
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -166,6 +167,16 @@ class Tests(unittest.TestCase):
                         {"action":"alias-reserve","alias":alias,"tenant":TENANT,"email":"test@example.invalid"}):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
                 c.call(request)
+
+    def test_account_host_certificate_read_only(self):
+        c=self.connect("host")
+        self.assertEqual(c.call({"action":"status","tenant":TENANT})["generation"],7)
+        with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
+            c.call({"action":"alias-status","alias":"e-"+"a"*52})
+        for action in ("alias-reserve","account-enroll","challenge","anchor","writer-permit",
+                       "freeze-writers","retention-intent-open"):
+            with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
+                c.call({"action":action,"tenant":TENANT,"alias":"e-"+"a"*52})
 
     def test_frozen_anchor_commit_requires_explicit_review_digest(self):
         c=self.connect("coordinator")

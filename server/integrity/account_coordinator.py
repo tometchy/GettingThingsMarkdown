@@ -2,10 +2,13 @@
 """One-shot private final allocation and independent host enrollment.
 
 Native static binder -> role host SSH forced command -> existing witness
-account-enroll. No account data, replica private keys, new service or store.
+account-enroll -> role-local bootstrap -> witness anchor. Account snapshot
+is transient; no replica private keys, new service or store.
 Trusted infrastructure config only; never expose this command to clients.
 """
 import argparse
+from contextlib import contextmanager
+import selectors
 import json
 import os
 from pathlib import Path
@@ -18,8 +21,8 @@ from account_alias import check_alias
 from account_allocator import reconcile, reservation_guard
 from controller import inventory
 from kube_client import Kube, ApiError
-from recovery_crypto import RecoveryError, canonical, decode, read, MAX
-from recovery_witness import TENANT, require
+from recovery_crypto import RecoveryError, canonical, decode, read, verify, digest, MAX
+from recovery_witness import TENANT, require, account_watermark
 from witness_client import Client
 
 ROLES = ("sync", "history")
@@ -40,7 +43,9 @@ def trust_file(value, *, private=False):
 
 
 def host_command(host):
-    require(isinstance(host,dict) and set(host) == {"destination","identityFile","knownHostsFile"}
+    require(isinstance(host,dict) and set(host) in ({"destination","identityFile","knownHostsFile"},
+                                                    {"destination","identityFile","knownHostsFile","port"})
+            and type(host.get("port",22)) is int and 1<=host.get("port",22)<=65535
             and isinstance(host["destination"],str) and DESTINATION.fullmatch(host["destination"]),
             "invalid_account_host_transport")
     key = trust_file(host["identityFile"],private=True)
@@ -54,15 +59,61 @@ def host_command(host):
             "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=2",
             "-o","ClearAllForwardings=yes","-o","ForwardAgent=no",
             "-o","PasswordAuthentication=no","-o","KbdInteractiveAuthentication=no",
-            "-i",key,"--",host["destination"]]
+            "-p",str(host.get("port",22)),"-i",key,"--",host["destination"]]
 
 
-def call_host(host, tenant, alias):
-    p = subprocess.run(host_command(host), input=canonical({"tenant":tenant,"alias":alias}),
+def call_host_request(host, request):
+    p = subprocess.run(host_command(host), input=canonical(request)+b"\n",
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                        env={"PATH":"/usr/bin:/bin","LC_ALL":"C"}, timeout=180)
     require(p.returncode == 0 and len(p.stdout) <= MAX, "account_host_command_failed")
     return decode(p.stdout)
+
+
+def call_host(host, tenant, alias):
+    return call_host_request(host,{"tenant":tenant,"alias":alias})
+
+
+@contextmanager
+def source_session(host, request):
+    """A bounded SSH session keeps the source host lock and upload-pack alive."""
+    raw=canonical(request)+b"\n"
+    require(len(raw)<=MAX,"account_bootstrap_request_too_large")
+    with subprocess.Popen(host_command(host),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,env={"PATH":"/usr/bin:/bin","LC_ALL":"C"}) as proc:
+        try:
+            # Write request and read the single proof line without an
+            # unbounded pipe wait. Leave stdin open until B has finished.
+            deadline=time.monotonic()+180
+            os.set_blocking(proc.stdin.fileno(),False)
+            os.set_blocking(proc.stdout.fileno(),False)
+            received=bytearray()
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdin,selectors.EVENT_WRITE)
+                sel.register(proc.stdout,selectors.EVENT_READ)
+                sent=0
+                while b"\n" not in received:
+                    left=deadline-time.monotonic()
+                    require(left>0,"account_source_proof_timeout")
+                    for key,_ in sel.select(left):
+                        if key.fileobj is proc.stdin:
+                            sent+=os.write(proc.stdin.fileno(),raw[sent:])
+                            if sent==len(raw):
+                                sel.unregister(proc.stdin)
+                        else:
+                            chunk=os.read(proc.stdout.fileno(),65536)
+                            require(bool(chunk),"account_source_command_failed")
+                            received.extend(chunk)
+                            require(len(received)<=MAX,"account_source_proof_too_large")
+                require(sent==len(raw) and received.endswith(b"\n") and received.count(b"\n")==1,
+                        "invalid_account_source_response")
+            yield decode(bytes(received))
+            proc.stdin.close()
+            require(proc.wait(timeout=180)==0,"account_source_command_failed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
 
 def match_claim(claim, role, tenant, alias, binding):
@@ -142,6 +193,56 @@ def enroll(kube, alias_client, coordinator, storage, cfg, tenant, alias,
     return confirmed
 
 
+def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_public,
+              technical,account,*,clock=time.time,remote=call_host,
+              open_source=source_session,receive=call_host_request):
+    """Allocate, enroll, stage A, independently receive B, then commit one anchor."""
+    from tenant_config import validate_initial_account, validate_technical
+    validate_initial_account(account)
+    validate_technical(technical)
+    enrolled=enroll(kube,alias_client,coordinator,storage,cfg,tenant,alias,clock=clock,remote=remote)
+    if enrolled["state"]!="account_trust_enrolled":
+        return enrolled
+    # An already anchored account is not proof that this request's account
+    # payload matches. Do not claim idempotent public registration yet.
+    require(enrolled["generation"]==0,"account_already_anchored_read_required")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    claims=status["accountEnrollment"]["allocations"]
+    hosts={role:cfg["hosts"][claims[role]["nodeUid"]] for role in ROLES}
+    require(hosts["sync"]["destination"]!=hosts["history"]["destination"]
+            and hosts["sync"]["identityFile"]!=hosts["history"]["identityFile"],
+            "account_hosts_not_independent")
+    for host in hosts.values():
+        host_command(host)
+    ch=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
+                         "targetRole":None,"targetPvcUid":None,"alias":alias})
+    signed=verify(ch,witness_public)
+    require(signed.get("tenant")==tenant and signed.get("alias")==alias
+            and signed.get("purpose")=="account_bootstrap","bootstrap_challenge_mismatch")
+    base={"tenant":tenant,"alias":alias,"challenge":ch}
+    with open_source(hosts["sync"],{**base,"action":"bootstrap-source",
+                                    "technical":technical,"account":account}) as first:
+        second=receive(hosts["history"],{**base,"action":"bootstrap-target","sourceProof":first})
+    # The existing witness independently verifies both signatures, exact refs,
+    # account record digest and reservation in its watermarked CAS.
+    anchor=coordinator.call({"action":"anchor","tenant":tenant,"sync":first,"history":second})
+    confirmed=coordinator.call({"action":"status","tenant":tenant})
+    a=verify(anchor,witness_public)
+    watermark=account_watermark(confirmed.get("accountWatermark"),witness_public,tenant)
+    require(confirmed["anchor"]==anchor and confirmed["generation"]==1
+            and confirmed.get("accountBootstrapAlias")==alias and confirmed.get("writerFence") is None
+            and a.get("tenant")==tenant and a.get("generation")==1
+            and a["refsDigest"]==digest(confirmed["refs"]) and watermark is not None
+            and watermark["version"]==1
+            and watermark["recordDigest"]==first["payload"]["accountConfig"]["recordDigest"],
+            "account_bootstrap_outcome_uncertain")
+    bound=alias_client.call({"action":"alias-status","alias":alias})
+    require(bound.get("state")=="bound" and bound.get("tenant")==tenant
+            and bound.get("routingAllowed") is False,"account_bootstrap_outcome_uncertain")
+    return {"tenant":tenant,"state":"account_bootstrap_anchored","generation":1,
+            "recordDigest":watermark["recordDigest"],"activationAllowed":False}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("inventory","coordinator-inventory","tenant","alias",
@@ -149,6 +250,9 @@ def main():
                   "alias-cert","alias-key","coordinator-cert","coordinator-key"):
         p.add_argument("--"+field,required=True)
     p.add_argument("--apply-development-enrollment",action="store_true",required=True)
+    p.add_argument("--bootstrap-request-stdin",action="store_true",
+                   help="Read closed technical/account JSON from stdin; no secret CLI arguments")
+    p.add_argument("--witness-public")
     a = p.parse_args()
     try:
         for k in ("inventory","coordinator_inventory","kube_ca","kube_token","witness_ca",
@@ -158,9 +262,17 @@ def main():
                 "account_witness_scopes_not_independent")
         alias = Client(a.witness_endpoint,a.witness_ca,a.alias_cert,a.alias_key)
         coordinator = Client(a.witness_endpoint,a.witness_ca,a.coordinator_cert,a.coordinator_key)
-        result = enroll(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),alias,coordinator,
-                        inventory(decode(read(a.inventory))),decode(read(a.coordinator_inventory)),
-                        a.tenant,a.alias)
+        args=(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),alias,coordinator,
+              inventory(decode(read(a.inventory))),decode(read(a.coordinator_inventory)),a.tenant,a.alias)
+        if a.bootstrap_request_stdin:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"technical","account"},
+                    "invalid_account_bootstrap_request")
+            result=bootstrap(*args,a.witness_public,request["technical"],request["account"])
+        else:
+            result=enroll(*args)
         print(json.dumps(result,separators=(",",":")))
     except (RecoveryError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
             RuntimeError,subprocess.SubprocessError) as exc:

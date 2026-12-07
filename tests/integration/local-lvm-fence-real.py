@@ -4,6 +4,8 @@
 Two linear LVs share one loop-backed PV. No physical disk, tenant data,
 provider API, or existing VG is ever selected by the fixture.
 """
+import base64
+import struct
 import json
 import os
 from pathlib import Path
@@ -22,7 +24,7 @@ import stage_mount_guard as stage_guard
 import stage_runner
 import account_host
 from account_alias import derive_alias
-from recovery_crypto import verify, age_recipient
+from recovery_crypto import verify, age_recipient, fingerprint, public_der
 import shutil
 import sync_startup
 from controller import inventory as storage_inventory
@@ -330,6 +332,80 @@ def main():
                     (final_mount/"unexpected").write_text("do not format")
                     reject(prepare_sign,"account_volume_not_empty")
                     assert (final_mount/"unexpected").read_text()=="do not format"
+                    (final_mount/"unexpected").unlink()
+                    # Actual existing final LV and keys are reused for Git/age.
+                    # Witness/other host remain fixtures here; the actual
+                    # two-proof anchor and HTTPS transport are tested separately.
+                    import tenant_config
+                    from git_integrity import refs
+                    from account_host import bootstrap_role
+                    peer_root=slot_root/"peer-fixture"
+                    peer_root.mkdir(mode=0o700)
+                    peer_public=account_host.local_replica_public(peer_root,tenant)
+                    peer_age=account_host.local_age_recipient(peer_root,tenant)
+                    sync_claim=verify(created,public)
+                    peer_claim={**sync_claim,"role":"history","cloud":"b","nodeUid":uid(),"pvcUid":uid(),
+                        "sourceUrl":"https://history.example.invalid/"+tenant+"/repo.git",
+                        "publicKeyDer":base64.b64encode(peer_public).decode(),"ageRecipient":peer_age}
+                    claims={"sync":sync_claim,"history":peer_claim}
+                    trust=digest({r:{"cloud":p["cloud"],"sourceUrl":p["sourceUrl"],
+                          "fingerprint":fingerprint(base64.b64decode(p["publicKeyDer"]))}
+                          for r,p in claims.items()})
+                    ch={"schema":1,"kind":"anchor","purpose":"account_bootstrap","tenant":tenant,
+                        "alias":alias_value,"generation":0,"previousRefs":{},"anchorDigest":None,
+                        "issuedUnix":int(now),"expiresUnix":int(now)+300}
+                    state={"generation":0,"refs":{},"challenge":ch,"repair":None,"writerFence":None,
+                        "accountWatermark":None,"trustDigest":trust,
+                        "accountEnrollment":{"alias":alias_value,"allocations":claims}}
+                    class BootstrapWitness(AccountWitness):
+                        def call(self,request):
+                            if request=={"action":"status","tenant":tenant}:
+                                return state
+                            return super().call(request)
+                    cfg_key=slot_root/"config.key"
+                    cfg_pub=slot_root/"config.pub"
+                    run("openssl","genpkey","-algorithm","ED25519","-out",str(cfg_key))
+                    run("openssl","pkey","-in",str(cfg_key),"-pubout","-out",str(cfg_pub))
+                    account={"email":"ci@example.invalid","passwordHash":base64.b64encode(
+                        b"\x01"+struct.pack(">III",2,100000,16)+b"x"*48).decode(),"plan":"basic",
+                        "createdUnix":int(now),"trialUntilUnix":None,"emailVerifiedUnix":None,
+                        "verificationTokenHash":"A"*64,"verificationExpiresUnix":int(now)+600,
+                        "verificationSentUnix":int(now),"giftQuotaGiB":0,"giftQuotaExpiresUnix":None,
+                        "historyHoldUntilUnix":None,"paidUntilUnix":None,"stripeCustomerId":None,
+                        "stripeSubscriptionId":None,"stripeStatus":"none"}
+                    request={"action":"bootstrap-source","tenant":tenant,"alias":alias_value,
+                        "challenge":sign(ch,key),"technical":{"historyPasswords":{
+                        "archive":"a"*32,"sync":"b"*32,"reader":"c"*32}},"account":account}
+                    role_cfg={**host_cfg,"volumes":{"sync-data":new_cfg}}
+                    def bootstrap(cri=Cri(),config=role_cfg):
+                        with patch.object(account_host,"reconcile",return_value=result), f.host_lock():
+                            with bootstrap_role(NewKube(),BootstrapWitness(),new_storage,config,backend,
+                                    cri,cfg["machineId"],key_root,request,cfg_pub,public,
+                                    config_signing=cfg_key,routing_key=b"a"*32,clock=lambda:now) as (p,repo,guard):
+                                assert repo==final_mount/"git"
+                                guard()
+                                return p
+                    assert refs(final_mount/"git")=={}
+                    reject(lambda:bootstrap(BusyCri()),"account_runtime_writer_present")
+                    original=state["accountEnrollment"]
+                    state["accountEnrollment"]={**original,"allocations":{
+                        **claims,"sync":{**sync_claim,"pvcUid":uid()}}}
+                    reject(bootstrap,"account_enrolled_binding_mismatch")
+                    state["accountEnrollment"]=original
+                    assert refs(final_mount/"git")=={}
+                    run("umount",str(final_mount))
+                    first=bootstrap()
+                    assert first==bootstrap()
+                    assert lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]==created_lv
+                    assert private.read_bytes()==first_key and identity.read_bytes()==before_age
+                    manifest=refs(final_mount/"git")
+                    assert manifest==first["payload"]["refs"]
+                    recovered=tenant_config.bootstrap_record(final_mount/"git",manifest,tenant,alias_value,cfg_pub,identity)
+                    assert recovered["account"]==account
+                    assert first["payload"]["accountConfig"]["recordDigest"]==digest(recovered)
+                    assert all(p.stat().st_uid==1000 for p in (final_mount/"git").rglob("*"))
+                    reject(prepare_sign,"account_volume_not_empty")
+                    print("PASS: actual final LV remount, enrolled role-local Git/age bootstrap, exact retry, no key regeneration or substituted PVC/CRI writer.",flush=True)
                 finally:
                     run("umount",str(final_mount),check=False)
                 print("PASS: real final LV creation, ext4 UUID, native mount, same bare Git retry and remount; dirty data preserved.",flush=True)

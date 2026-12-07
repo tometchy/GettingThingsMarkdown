@@ -35,7 +35,7 @@ def mount_view():
     return mount_entries(Path("/proc/self/mountinfo").read_text())
 
 
-def prepare_volume(lvm, volume, capacity, guard):
+def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
     """Use only the trusted PV slot's exact single-PV VG, path and PVC UID.
 
     A missing LV may be created; retry finds it by exact name, tags and
@@ -71,6 +71,7 @@ def prepare_volume(lvm, volume, capacity, guard):
     found = inspect_lv()
     created = not found
     if created:
+        require(not existing_only, "account_enrolled_lv_missing")
         require(not at_path, "account_mount_without_lv")
         guard()
         inspect_vg()

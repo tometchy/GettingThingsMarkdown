@@ -136,7 +136,9 @@ jobs:
       - name: Install LVM test prerequisites on ephemeral runner
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age iproute2
+          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age iproute2 openssh-server
+      - name: Verify restricted account host SSH sessions on disposable sshd
+        run: sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/account-ssh.py
       - name: Verify per-PVC isolation on real loop-backed Linux device mapper
         run: sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/local-lvm-fence-real.py
       - name: Recover actual native Syncthing after SIGKILL via signed staging on two LVs

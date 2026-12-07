@@ -167,3 +167,6 @@ The integrated native paired-LVM test uses disposable CI loop volumes only, the 
 Explicit paired checkpoint re-verification reuses the already prepared volumes and existing scrub/checkpoint scan; count its duration in pre-cutover RTO. No permanent resources or plan-price change.
 
 The three delivery milestones do not change plan prices or production cost assumptions. Stage 1 uses existing local development resources and synthetic data; no paid provisioning.
+
+
+Bootstrap konta 2026-12-07 reużywa docelowe LV, Git, witness i krótkotrwałe mTLS upload-pack w sesji SSH. Nie dodaje stałego kontenera, magazynu, trzeciej kopii ani zmian cen. Zmierz wielokrotne guard API, Git scan/fsync, timeouty i koszt oczekujących alokacji przed rejestracją; gate abuse/reclaim nadal otwarty.

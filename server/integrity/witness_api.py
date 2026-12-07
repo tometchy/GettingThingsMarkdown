@@ -179,7 +179,12 @@ class BoundedServer(ThreadingHTTPServer):
             self.slots.release()
 
 
-def make_server(address, tls, witness, fingerprints, retention_fingerprints=None, alias_fingerprints=None):
+def make_server(address, tls, witness, fingerprints, retention_fingerprints=None, alias_fingerprints=None,
+                account_host_fingerprints=None):
+    account_host_fingerprints=set(account_host_fingerprints or ())
+    require(not account_host_fingerprints & (set(fingerprints)|set(retention_fingerprints or ())|set(alias_fingerprints or ()))
+            and all(re.fullmatch(r"[0-9a-f]{64}",fp) for fp in account_host_fingerprints),
+            "invalid_account_host_certificate_fingerprint")
     retention_fingerprints=set(retention_fingerprints or ())
     alias_fingerprints=set(alias_fingerprints or ())
     require(not alias_fingerprints & (set(fingerprints) | retention_fingerprints)
@@ -212,7 +217,7 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                 # CA-valid but unapproved cert, avoiding TCP reset on unread
                 # payload. Never parse or dispatch unauthorized requests.
                 fp=hashlib.sha256(cert).hexdigest() if cert else None
-                if fp not in fingerprints and fp not in retention_fingerprints and fp not in alias_fingerprints:
+                if fp not in fingerprints and fp not in retention_fingerprints and fp not in alias_fingerprints and fp not in account_host_fingerprints:
                     self.send_json(403, {"error": "coordinator_not_authorized"})
                     return
                 if self.path != "/v1/recovery":
@@ -224,7 +229,11 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                     return
                 action = data.get("action") if isinstance(data,dict) else None
                 is_alias = isinstance(action,str) and action in ACCOUNT_ALIAS_ACTIONS
-                if (fp in alias_fingerprints) != is_alias:
+                if fp in account_host_fingerprints:
+                    if action not in ("status","alias-status"):
+                        self.send_json(403,{"error":"account_host_scope_denied"})
+                        return
+                elif (fp in alias_fingerprints) != is_alias:
                     self.send_json(403,{"error":"alias_client_scope_denied"})
                     return
                 self.send_json(200, dispatch(witness, data))
@@ -258,6 +267,7 @@ def main():
     p.add_argument("--coordinator-fingerprint", action="append", required=True)
     p.add_argument("--retention-client-fingerprint",action="append",default=[])
     p.add_argument("--alias-client-fingerprint",action="append",default=[])
+    p.add_argument("--account-host-fingerprint",action="append",default=[])
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8443)
     args = p.parse_args()
@@ -281,7 +291,7 @@ def main():
                 args.key, store=store, account_authorities=enrollment)
     tls = tls_context(args.cert, args.tls_key, args.client_ca)
     with make_server((args.bind, args.port), tls, w, set(args.coordinator_fingerprint),set(args.retention_client_fingerprint),
-                     set(args.alias_client_fingerprint)) as server:
+                     set(args.alias_client_fingerprint),set(args.account_host_fingerprint)) as server:
         server.serve_forever()
 
 

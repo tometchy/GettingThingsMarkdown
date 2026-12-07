@@ -69,7 +69,7 @@ def verify_update_source(repo, api, witness_public, tenant, config_public, age_k
     return path, review
 
 
-def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, repo_path="/repo.git"):
+def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, repo_path="/repo.git", guard=None):
     require(repo_path == "/repo.git" or re.fullmatch(r"/gtm-[0-9a-f]{32}/repo\.git", repo_path),
             "invalid_source_repo_path")
     require(bool(fingerprints) and all(re.fullmatch(r"[0-9a-f]{64}", x) for x in fingerprints),
@@ -120,6 +120,8 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, re
             proc = None
             started = False
             try:
+                if guard:
+                    guard()
                 if refs(repo) != expected:
                     self.send_error(503)
                     return
@@ -171,9 +173,13 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, re
                         raise OSError("upload_pack_failed")
                     # Explicit successful end-of-stream; TLS EOF alone is not
                     # a reliable completion marker for libcurl/GnuTLS.
+                    if guard:
+                        guard()
+                    if refs(repo)!=expected:
+                        raise RecoveryError("source_refs_changed")
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
-            except (OSError,IntegrityError,subprocess.SubprocessError):
+            except (OSError,RecoveryError,IntegrityError,subprocess.SubprocessError):
                 if not started:
                     self.send_error(503)
             finally:

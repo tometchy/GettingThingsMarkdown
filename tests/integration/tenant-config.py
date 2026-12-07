@@ -490,7 +490,38 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError, "account_config_attestation_required"):
             commit(ch, with_keys=False)
         self.assertEqual(status(w, alias)["state"], "pending")
-        commit(ch)
+        if dynamic:
+            # Use the actual coordinator's final two-proof anchor flow. The
+            # transport hooks here are the real Git/age/mTLS functions above;
+            # real SSH sessions have a separate restricted transport test.
+            sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/storage-controller"))
+            import account_coordinator
+            from contextlib import contextmanager
+            @contextmanager
+            def open_source(host,request):
+                self.assertEqual(host["destination"],"root@sync.invalid")
+                self.assertEqual(request["account"],account)
+                self.assertEqual(request["technical"],technical)
+                self.assertEqual(request["challenge"],ch)
+                yield source_proof()
+            def receive(host,request):
+                self.assertEqual(host["destination"],"root@history.invalid")
+                self.assertEqual(request["sourceProof"],proof)
+                self.assertNotIn("account",request)
+                with patch.dict(os.environ,env):
+                    return target_proof(evidence=request["sourceProof"])
+            host_config={"hosts":{r+"-node":{"destination":"root@"+r+".invalid",
+                        "identityFile":r+".key","knownHostsFile":r+".known"} for r in roles}}
+            with patch.object(account_coordinator,"enroll",return_value=first), \
+                 patch.object(account_coordinator,"host_command",return_value=["ssh"]):
+                # "first" is the original enrollment result in this fixture.
+                outcome=account_coordinator.bootstrap(None,api,api,None,host_config,tenant,alias,
+                    self.f.witness_pub,technical,account,clock=lambda:now,open_source=open_source,receive=receive)
+                self.assertEqual(outcome["state"],"account_bootstrap_anchored")
+                self.assertEqual(outcome["generation"],1)
+                self.assertFalse(outcome["activationAllowed"])
+        else:
+            commit(ch)
         self.assertEqual(status(w, alias)["state"], "bound")
         self.assertFalse(status(w, alias)["routingAllowed"])
         self.assertIsNone(w.status(tenant).get("writerFence"))
