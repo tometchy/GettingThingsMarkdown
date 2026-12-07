@@ -351,10 +351,10 @@ def main():
                     trust=digest({r:{"cloud":p["cloud"],"sourceUrl":p["sourceUrl"],
                           "fingerprint":fingerprint(base64.b64decode(p["publicKeyDer"]))}
                           for r,p in claims.items()})
-                    ch={"schema":1,"kind":"anchor","purpose":"account_bootstrap","tenant":tenant,
+                    bootstrap_challenge={"schema":1,"kind":"anchor","purpose":"account_bootstrap","tenant":tenant,
                         "alias":alias_value,"generation":0,"previousRefs":{},"anchorDigest":None,
                         "issuedUnix":int(now),"expiresUnix":int(now)+300}
-                    state={"generation":0,"refs":{},"challenge":ch,"repair":None,"writerFence":None,
+                    state={"generation":0,"refs":{},"challenge":bootstrap_challenge,"repair":None,"writerFence":None,
                         "accountWatermark":None,"trustDigest":trust,
                         "accountEnrollment":{"alias":alias_value,"allocations":claims}}
                     class BootstrapWitness(AccountWitness):
@@ -374,7 +374,7 @@ def main():
                         "historyHoldUntilUnix":None,"paidUntilUnix":None,"stripeCustomerId":None,
                         "stripeSubscriptionId":None,"stripeStatus":"none"}
                     request={"action":"bootstrap-source","tenant":tenant,"alias":alias_value,
-                        "challenge":sign(ch,key),"technical":{"historyPasswords":{
+                        "challenge":sign(bootstrap_challenge,key),"technical":{"historyPasswords":{
                         "archive":"a"*32,"sync":"b"*32,"reader":"c"*32}},"account":account}
                     role_cfg={**host_cfg,"volumes":{"sync-data":new_cfg}}
                     def bootstrap(cri=Cri(),config=role_cfg):
