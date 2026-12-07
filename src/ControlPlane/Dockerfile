@@ -9,7 +9,14 @@ RUN dotnet publish src/ControlPlane/GettingThingsMarkdown.ControlPlane.csproj -c
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS api-runtime
 WORKDIR /app
 COPY --from=backend-build /out .
-RUN mkdir -p /app/data && chown -R 1000:1000 /app
+RUN sed -i 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o APT::Update::Error-Mode=any update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3 openssh-client openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/data && chown -R 1000:1000 /app
+# Root-owned code, one-shot invocation in the existing ControlPlane only.
+COPY server/integrity/*.py /opt/gtmd-account/
+COPY server/storage-controller/*.py /opt/gtmd-account/
 USER 1000:1000
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080

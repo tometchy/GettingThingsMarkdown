@@ -732,3 +732,83 @@ nie twórz wolumenu od nowa i nie zdejmuj fencing. Sprawdź PV/PVC/LV,
 w obu rolach. Zwykła późniejsza operacja SSH nadal korzysta z tej samej
 lazy remount ścieżki. Automatyczna live-writer admission po restarcie,
 rzeczywisty reboot i niezależne hosty wymagają dalszych testów.
+
+### Public auth API — Git pre-writer only (development)
+
+Do not enable on production ingress or with real customer data. Use the same
+two installed host roles, fixed static pool and private mTLS witness as
+above; no SQLite, autoscaling, paid provisioning or writer activation.
+The existing ControlPlane image includes root-owned Python coordinator tools
+in /opt/gtmd-account, OpenSSH and OpenSSL. Run the existing image on an
+isolated test network with ASPNETCORE_ENVIRONMENT=Development and
+GTM_GIT_ACCOUNT_CONFIG pointing to a trusted regular file, separate test JWT
+secret, and isolated verification SMTP/HTTPS URL (see EmailVerificationService).
+Do not reuse the preview or production JWT secret. Do not log request URLs,
+bodies, coordinator stdout or verification links, including at the ingress.
+
+Example configuration shape, with placeholders (not real credentials):
+```json
+{
+  "inventory": "/etc/gtmd/account-api/storage.json",
+  "coordinatorInventory": "/etc/gtmd/account-api/hosts.json",
+  "kubeEndpoint": "https://kube.example.test",
+  "kubeCa": "/etc/gtmd/account-api/kube-ca.pem",
+  "kubeToken": "/etc/gtmd/account-api/kube-token",
+  "witnessEndpoint": "https://witness.example.test",
+  "witnessCa": "/etc/gtmd/account-api/witness-ca.pem",
+  "aliasCert": "/etc/gtmd/account-api/alias.crt",
+  "aliasKey": "/etc/gtmd/account-api/alias.key",
+  "coordinatorCert": "/etc/gtmd/account-api/coordinator.crt",
+  "coordinatorKey": "/etc/gtmd/account-api/coordinator.key",
+  "witnessPublic": "/etc/gtmd/account-api/witness.pub",
+  "routingKey": "/etc/gtmd/account-api/routing.key",
+  "registrationEmails": ["fixture@example.test"]
+}
+```
+Use the existing storage and coordinator inventory schemas. The routing key
+must be the same raw HMAC key pinned on the Sync host, not a hex encoding
+unless both were explicitly configured with those bytes. Separate alias
+and coordinator scope keys, Kubernetes allocator token, pinned witness
+public key and independent SSH identities; do not mount either replica
+private age or Ed25519 key in ControlPlane. Files must be regular,
+non-symlink absolute paths, owned by root or the process UID, no group/other
+write permission in ancestors; private files (including config) mode 0600,
+readable by the process UID. A default projected Kubernetes Secret symlink
+does not satisfy this contract. Arrange verified regular read-only mounts
+in the isolated test setup. Do not broaden file modes or bypass trust_file.
+Use the exact existing least-privilege allocator RBAC and static admission
+policies. Allowlist max 20 synthetic addresses, ideally one for a test.
+It is a temporary fixture cost control, not a product registration rule.
+
+Expose only through isolated direct test access: /healthz returns alive;
+ /readyz intentionally 503 (pre_writer_only), so do not mark it ready in a
+live Service or bypass readiness. Use existing register, verify-email,
+resend-verification, login and /api/account endpoints with the test
+mailbox, not the private Python CLI. After a successful registration verify
+both final refs and the signed bound alias/accountWatermark version 1;
+resend or verify increments version only after two scan proofs. The
+verification email is sent after the committed snapshot, never before.
+A verified account still returns CanWrite=false and pre_writer; /api/tenant,
+billing, SMTP and admin endpoints are not mapped. No tenant activation.
+A pending allocation, version conflict, lost SSH/anchor ACK or unavailable
+witness returns HTTP 503; absence never follows from transport failure.
+Check the stable coordinator reason in ControlPlane logs (no decrypted
+snapshot); compare alias status, tenant UUID, exact current anchor and
+accountWatermark, PV/PVC/LV and both role host guards using prior sections.
+Never log the private stdin/stdout payload. Do not reset keys or refs, release
+expired alias, delete volumes or re-run registration under a new UUID on
+ambiguity. After committed registration but failed SMTP, use resend after
+the existing ten-minute cooldown. Interrupted uncommitted bootstrap/update
+still requires explicit reconciliation; public retry must fail closed.
+
+Reproduce contract and native bridge tests:
+```sh
+dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj
+python3 tests/integration/tenant-config.py
+```
+The second requires Git, age, OpenSSL and the existing integration fixture.
+The HTTP test uses a coordinator contract fixture, the Git/age test uses
+real Git/age/mTLS with fixture SSH/allocation, not a complete two-host HTTP
+and SMTP test. Production registration abuse/anti-enumeration, durable
+interrupted-operation reconciliation, routing, live writer admission, full
+business operations and removal of preview AppDb are still required.

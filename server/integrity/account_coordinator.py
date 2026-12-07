@@ -336,6 +336,183 @@ def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_ver
     return result(proof["recordDigest"],committed[1]["generation"])
 
 
+
+def api_projection(record):
+    # Private pipe response only: no technical passwords, recipients or
+    # authority evidence cross into the HTTP process.
+    return {"state":"found","tenant":record["tenant"],"version":record["version"],
+            "recordDigest":digest(record),"account":record["account"]}
+
+
+def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public,routing_key,
+                registration_emails,*,clock=time.time,sleep=time.sleep):
+    """Existing pre-writer operations for the trusted ControlPlane process.
+
+    Never accept arbitrary repository paths, host destinations, technical
+    credentials or proofs from HTTP. No live writer, DNS or repair authority.
+    """
+    import secrets
+    from account_alias import derive_alias
+    from tenant_config import validate_account,validate_initial_account,HASH
+    require(isinstance(request,dict),"account_api_invalid_request")
+    action=request.get("action")
+    fields={
+        "lookup-email":{"action","email"},
+        "lookup-id":{"action","tenant"},
+        "create":{"action","tenant","account"},
+        "update":{"action","tenant","expectedVersion","previousDigest","account"}}
+    require(isinstance(action,str) and action in fields and set(request)==fields[action],
+            "account_api_invalid_request")
+    def alias_for(email):
+        require(isinstance(email,str) and email.isascii() and 0<len(email)<=254,
+                "account_api_invalid_email")
+        return derive_alias(email,routing_key)
+    def alias_state(alias):
+        state=alias_client.call({"action":"alias-status","alias":alias})
+        require(isinstance(state,dict) and state.get("routingAllowed") is False
+                and state.get("state") in ("unreserved","pending","expired_pending","bound"),
+                "account_api_invalid_alias_state")
+        if state["state"]!="unreserved":
+            require(isinstance(state.get("tenant"),str) and TENANT.fullmatch(state["tenant"]),
+                    "account_api_invalid_tenant")
+        return state
+    def load(tenant,alias):
+        record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public)
+        require(record["tenant"]==tenant and alias_for(record["account"]["email"])==alias,
+                "account_api_identity_mismatch")
+        return record
+    if action=="lookup-email":
+        alias=alias_for(request["email"])
+        state=alias_state(alias)
+        if state["state"]=="unreserved":
+            return {"state":"missing"}
+        require(state["state"]=="bound","account_api_pending_reconciliation")
+        record=load(state["tenant"],alias)
+        require(record["account"]["email"]==request["email"],"account_api_identity_mismatch")
+        return api_projection(record)
+    tenant=request["tenant"]
+    require(isinstance(tenant,str) and TENANT.fullmatch(tenant),"account_api_invalid_tenant")
+    if action=="create":
+        account=request["account"]
+        validate_initial_account(account)
+        # Development only: an explicit synthetic-address allowlist and
+        # preallocated static PV pool. No production abuse/capacity waiver.
+        require(account["email"] in registration_emails,"account_api_registration_disabled")
+        alias=alias_for(account["email"])
+        state=alias_state(alias)
+        if state["state"]=="bound":
+            return {"state":"conflict"}
+        require(state["state"]=="unreserved","account_api_pending_reconciliation")
+        reserved=alias_client.call({"action":"alias-reserve","alias":alias,"tenant":tenant})
+        require(reserved.get("state")=="pending" and reserved.get("tenant")==tenant
+                and reserved.get("routingAllowed") is False,"account_api_reservation_uncertain")
+        technical={"historyPasswords":{name:secrets.token_urlsafe(32)
+                    for name in ("archive","sync","reader")}}
+        # Preserve the identical candidate while the native static binder
+        # catches up. No background queue, release or generated replacement UUID.
+        deadline=clock()+30
+        while True:
+            result=bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,
+                             witness_public,technical,account,clock=clock)
+            if result["state"]=="account_bootstrap_anchored":
+                break
+            require(result["state"]=="waiting_for_binding" and clock()<deadline,
+                    "account_api_allocation_pending")
+            sleep(1)
+        record=load(tenant,alias)
+        require(record["version"]==1 and record["account"]==account
+                and record["technical"]==technical
+                and digest(record)==result["recordDigest"],"account_api_create_uncertain")
+        return api_projection(record)
+    status=coordinator.call({"action":"status","tenant":tenant},missing_ok=True)
+    if status is None:
+        require(action=="lookup-id","account_api_missing_update")
+        return {"state":"missing"}
+    alias=status.get("accountBootstrapAlias")
+    check_alias(alias)
+    record=load(tenant,alias)
+    if action=="lookup-id":
+        return api_projection(record)
+    account=request["account"]
+    validate_account(account)
+    expected=request["expectedVersion"]
+    previous=request["previousDigest"]
+    require(type(expected) is int and expected>=1 and isinstance(previous,str)
+            and HASH.fullmatch(previous),"account_api_invalid_version")
+    # Auth endpoints may only change verification/trial fields, not technical
+    # credentials, billing, email, password, quota or other business state.
+    mutable={"emailVerifiedUnix","trialUntilUnix","verificationTokenHash",
+             "verificationExpiresUnix","verificationSentUnix"}
+    require(all(record["account"][k]==account[k] for k in account.keys()-mutable),
+            "account_api_non_auth_change")
+    if record["version"]==expected+1:
+        require(record["previousConfig"]==previous and record["account"]==account,
+                "account_api_update_conflict")
+        return api_projection(record)
+    require(record["version"]==expected and digest(record)==previous,
+            "account_api_update_conflict")
+    prior=record["account"]
+    require(prior["emailVerifiedUnix"] is None,"account_api_already_verified")
+    # The shared C# AccountRegistration owns token generation, cooldown
+    # and verification. The private bridge also restricts field transitions.
+    if account["emailVerifiedUnix"] is not None:
+        require(account["verificationTokenHash"] is None
+                and account["verificationExpiresUnix"] is None
+                and account["verificationSentUnix"]==prior["verificationSentUnix"],
+                "account_api_invalid_verification")
+    else:
+        require(account["verificationTokenHash"] is not None
+                and account["verificationTokenHash"]!=prior["verificationTokenHash"]
+                and account["verificationSentUnix"] is not None
+                and (prior["verificationSentUnix"] is None or
+                     account["verificationSentUnix"]>=prior["verificationSentUnix"]+600),
+                "account_api_invalid_resend")
+    result=update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected,previous,
+                  record["technical"],account,clock=clock)
+    confirmed=load(tenant,alias)
+    require(confirmed["version"]==expected+1 and confirmed["account"]==account
+            and confirmed["technical"]==record["technical"]
+            and digest(confirmed)==result["recordDigest"],"account_api_update_uncertain")
+    return api_projection(confirmed)
+
+
+def api_main(config_path):
+    import sys
+    try:
+        # Fixed operator-owned file. All secrets are separate regular files;
+        # never accept paths or configuration from the stdin request.
+        cfg=decode(read(trust_file(config_path,private=True)))
+        files={"inventory","coordinatorInventory","kubeCa","kubeToken","witnessCa",
+               "aliasCert","aliasKey","coordinatorCert","coordinatorKey","witnessPublic","routingKey"}
+        private={"kubeToken","aliasKey","coordinatorKey","routingKey"}
+        require(isinstance(cfg,dict) and set(cfg)==files|{
+                    "kubeEndpoint","witnessEndpoint","registrationEmails"},
+                "account_api_invalid_config")
+        for field in files:
+            trust_file(cfg[field],private=field in private)
+        require(len({cfg[k] for k in private})==len(private),
+                "account_api_secret_scope_conflict")
+        addresses=cfg["registrationEmails"]
+        require(isinstance(addresses,list) and len(addresses)<=20
+                and all(isinstance(e,str) and e.isascii() and 0<len(e)<=254 for e in addresses)
+                and len(set(addresses))==len(addresses),"account_api_invalid_registration_allowlist")
+        alias=Client(cfg["witnessEndpoint"],cfg["witnessCa"],cfg["aliasCert"],cfg["aliasKey"])
+        coordinator=Client(cfg["witnessEndpoint"],cfg["witnessCa"],cfg["coordinatorCert"],cfg["coordinatorKey"])
+        result=api_request(decode(sys.stdin.buffer.read(MAX+1)),
+            Kube(cfg["kubeEndpoint"],cfg["kubeCa"],cfg["kubeToken"]),alias,coordinator,
+            inventory(decode(read(cfg["inventory"]))),decode(read(cfg["coordinatorInventory"])),
+            cfg["witnessPublic"],read(cfg["routingKey"],4096),addresses)
+        print(json.dumps(result,separators=(",",":")))
+        return 0
+    except (RecoveryError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
+            RuntimeError,subprocess.SubprocessError) as exc:
+        reason=str(exc) if isinstance(exc,RecoveryError) else "account_api_io_failure"
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,100}",reason):
+            reason="account_api_blocked"
+        print(json.dumps({"state":"blocked","reason":reason}))
+        return 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("inventory","coordinator-inventory","tenant","alias",
@@ -387,4 +564,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+    if len(sys.argv)==3 and sys.argv[1]=="--api-config":
+        raise SystemExit(api_main(sys.argv[2]))
     raise SystemExit(main())

@@ -267,7 +267,42 @@ class Tests(unittest.TestCase):
     def test_dynamic_account_trust_bootstrap_and_verification_before_writers(self):
         self.alias_bound_bootstrap(dynamic=True)
 
-    def alias_bound_bootstrap(self, *, dynamic):
+    def test_controlplane_bridge_reads_and_updates_real_git_age(self):
+        self.alias_bound_bootstrap(dynamic=True, api_flow=True)
+
+    def test_controlplane_create_reuses_reservation_and_never_acks_pending(self):
+        from unittest.mock import patch
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/storage-controller"))
+        import account_coordinator as bridge
+        account=self.account()
+        tenant=self.f.tenant
+        request={"action":"create","tenant":tenant,"account":account}
+        state={"state":"unreserved","routingAllowed":False}
+        calls=[]
+        class Alias:
+            def call(self,request):
+                calls.append(request["action"])
+                if request["action"]=="alias-reserve":
+                    state.update(state="pending",tenant=tenant)
+                return dict(state)
+        api=Alias()
+        def run(allowed):
+            return bridge.api_request(request,None,api,None,None,None,None,b"r"*32,allowed)
+        with patch.object(bridge,"bootstrap",return_value={"state":"waiting_for_capacity"}) as create:
+            with self.assertRaisesRegex(RecoveryError,"account_api_registration_disabled"):
+                run([])
+            self.assertEqual(calls,[])
+            with self.assertRaisesRegex(RecoveryError,"account_api_allocation_pending"):
+                run([account["email"]])
+            self.assertEqual(calls,["alias-status","alias-reserve"])
+            with self.assertRaisesRegex(RecoveryError,"account_api_pending_reconciliation"):
+                run([account["email"]])
+            self.assertEqual(create.call_count,1)
+            state["state"]="bound"
+            self.assertEqual(run([account["email"]]),{"state":"conflict"})
+            self.assertEqual(create.call_count,1)
+
+    def alias_bound_bootstrap(self, *, dynamic, api_flow=False):
         import base64
         from recovery_crypto import fingerprint, public_der, sign
         from account_enrollment import authorities
@@ -327,7 +362,7 @@ class Tests(unittest.TestCase):
         alias = derive_alias(account["email"], routing_key)
         reserve(w, alias, tenant)
         class API:
-            def call(self, request):
+            def call(self, request, *, missing_ok=False):
                 return dispatch(w, request)
         api = API()
         a, b = self.root / "bootstrap-a.git", self.root / "bootstrap-b.git"
@@ -533,6 +568,63 @@ class Tests(unittest.TestCase):
             def read_remote(host,request):
                 self.assertEqual(request,{"tenant":tenant,"alias":alias,"action":"read"})
                 return load(a,self.f.age[0]) if host["destination"]=="root@sync.invalid" else load(b,self.f.age[1])
+            if api_flow:
+                # The actual private HTTP bridge uses both signed and
+                # independently decrypted Git replicas; only the SSH
+                # transport and allocation observations are fixtures.
+                real_read=account_coordinator.read_account
+                real_update=account_coordinator.update
+                @contextmanager
+                def api_open(host,request):
+                    self.assertEqual(request["action"],"update-source")
+                    proof=cfg.update_source(a,api,self.f.witness_pub,request["challenge"],tenant,
+                        self.f.config_pub,self.f.config_key,self.f.age[0],keys["sync"],request["expectedVersion"],
+                        request["previousDigest"],request["technical"],request["account"],clock=lambda:now)
+                    export.clear()
+                    export.update(proof["payload"]["refs"])
+                    yield proof
+                def api_receive(host,request):
+                    self.assertEqual(request["action"],"update-target")
+                    with patch.dict(os.environ,env):
+                        return cfg.update_target(b,api,self.f.witness_pub,request["challenge"],tenant,
+                            self.f.config_pub,self.f.age[1],keys["history"],request["sourceProof"],clock=lambda:now)
+                def bridge(request):
+                    return account_coordinator.api_request(request,None,api,api,None,host_config,
+                        self.f.witness_pub,routing_key,[account["email"]],clock=lambda:now)
+                with patch.object(account_coordinator,"host_command",return_value=["ssh"]), \
+                     patch.object(account_coordinator,"read_account",side_effect=lambda *args: real_read(*args,receive=read_remote)), \
+                     patch.object(account_coordinator,"update",side_effect=lambda *args,**kwargs:
+                         real_update(*args,**kwargs,open_source=api_open,receive=api_receive)):
+                    found=bridge({"action":"lookup-email","email":account["email"]})
+                    self.assertEqual(found["account"],account)
+                    self.assertEqual(set(found),{"state","tenant","version","recordDigest","account"})
+                    self.assertEqual(found,bridge({"action":"lookup-id","tenant":tenant}))
+                    self.assertEqual(bridge({"action":"lookup-email","email":"absent@example.test"}),{"state":"missing"})
+                    now+=601
+                    resent=dict(account,verificationTokenHash="B"*64,verificationSentUnix=now,
+                                verificationExpiresUnix=now+86400)
+                    request={"action":"update","tenant":tenant,"expectedVersion":found["version"],
+                             "previousDigest":found["recordDigest"],"account":resent}
+                    with self.assertRaisesRegex(RecoveryError,"account_api_non_auth_change"):
+                        bridge(dict(request,account=dict(resent,plan="pro")))
+                    second=bridge(request)
+                    self.assertEqual(second["version"],2)
+                    self.assertEqual(second,bridge(request)) # lost final ACK
+                    self.assertEqual(load(b,self.f.age[1])["account"],resent)
+                    with self.assertRaisesRegex(RecoveryError,"account_api_update_conflict"):
+                        bridge(dict(request,account=account))
+                    now+=1
+                    verified=dict(resent,emailVerifiedUnix=now,trialUntilUnix=now+2628000,
+                                  verificationTokenHash=None,verificationExpiresUnix=None)
+                    third=bridge(dict(request,expectedVersion=second["version"],
+                                      previousDigest=second["recordDigest"],account=verified))
+                    self.assertEqual(third["version"],3)
+                    self.assertEqual(third["account"],verified)
+                    self.assertEqual(third,bridge({"action":"lookup-id","tenant":tenant}))
+                    self.assertEqual(load(a,self.f.age[0]),load(b,self.f.age[1]))
+                    self.assertIsNone(w.status(tenant).get("writerFence"))
+                    self.assertFalse(status(w,alias)["routingAllowed"])
+                return
             with patch.object(account_coordinator,"host_command",return_value=["ssh"]):
                 self.assertEqual(account_coordinator.read_account(api,api,host_config,tenant,alias,
                     self.f.witness_pub,receive=read_remote),load(a,self.f.age[0]))

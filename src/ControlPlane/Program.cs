@@ -19,10 +19,27 @@ if (string.IsNullOrWhiteSpace(jwtSecret))
 var tokenService = new TokenService(jwtSecret);
 builder.Services.AddSingleton(tokenService);
 builder.Services.AddSingleton<IPasswordHasher<Account>, PasswordHasher<Account>>();
-builder.Services.AddDbContext<AppDb>(o => o.UseSqlite(
-    builder.Configuration["GTM_DB"] ?? "Data Source=gtm.sqlite"));
-builder.Services.AddScoped<TenantProjection>();
-builder.Services.AddHostedService<ProvisioningWorker>();
+// The pre-writer Git auth path is deliberately exclusive: no SQLite or
+// provisioning worker is initialized, and unfinished live endpoints are not mapped.
+var gitAccountMode = !string.IsNullOrWhiteSpace(builder.Configuration["GTM_GIT_ACCOUNT_CONFIG"]);
+if (gitAccountMode)
+{
+    if (!builder.Environment.IsDevelopment())
+        throw new InvalidOperationException("Git pre-writer account mode is development-only.");
+    if (!EmailVerificationService.IsConfigured(builder.Configuration))
+        throw new InvalidOperationException("Git account tests require an isolated verification SMTP configuration.");
+    builder.Services.AddScoped<IAccountAuthStore, GitAccountAuthStore>();
+    // Verification URLs contain a token. Do not log request query strings.
+    builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
+}
+else
+{
+    builder.Services.AddDbContext<AppDb>(o => o.UseSqlite(
+        builder.Configuration["GTM_DB"] ?? "Data Source=gtm.sqlite"));
+    builder.Services.AddScoped<IAccountAuthStore, PreviewAccountAuthStore>();
+    builder.Services.AddScoped<TenantProjection>();
+    builder.Services.AddHostedService<ProvisioningWorker>();
+}
 // Mail is user history. Never auto-expire acknowledged ciphertext.
 builder.Services.AddHttpClient<StripeGateway>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddSingleton<EmailVerificationService>();
@@ -54,7 +71,7 @@ if (!builder.Environment.IsDevelopment() &&
         "GTM_SMTP_USERNAME, GTM_SMTP_PASSWORD and an HTTPS GTM_PUBLIC_URL.");
 var app = builder.Build();
 // Validate explicitly enabled retention credentials on startup.
-_ = app.Services.GetRequiredService<RetentionWitnessClient>();
+if (!gitAccountMode) _ = app.Services.GetRequiredService<RetentionWitnessClient>();
 if (!app.Environment.IsDevelopment()) app.UseHsts();
 app.UseHttpsRedirection();
 app.UseCors("browser");
@@ -63,9 +80,18 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-
-using (var scope = app.Services.CreateScope())
+app.Use(async (context, next) =>
 {
+    try { await next(); }
+    catch (AccountStoreUnavailableException) when (!context.Response.HasStarted)
+    {
+        await Results.Problem("Account temporarily unavailable.", statusCode: 503).ExecuteAsync(context);
+    }
+});
+
+if (!gitAccountMode)
+{
+    using var scope = app.Services.CreateScope();
     var accountsDb = scope.ServiceProvider.GetRequiredService<AppDb>();
     await accountsDb.Database.EnsureCreatedAsync();
     // EnsureCreated does not migrate pre-existing SQLite schemas. On an old
@@ -211,6 +237,9 @@ var localPreview = builder.Environment.IsDevelopment() &&
     builder.Configuration.GetValue<bool>("GTM_LOCAL_PREVIEW_VAULT");
 app.MapGet("/healthz", () => Results.Ok(new { status = "alive" }));
 // Liveness must not be mistaken for a database-backed readiness signal.
+if (gitAccountMode)
+    app.MapGet("/readyz", () => Results.Json(new { status = "pre_writer_only" }, statusCode: 503));
+else
 app.MapGet("/readyz", async (AppDb accounts, CancellationToken ct) =>
 {
     try
@@ -225,7 +254,14 @@ app.MapGet("/api/plans", () => Results.Ok(PlanCatalog.Tiers.Values.Select(p =>
         currency = "usd", monthlyCents = p.MonthlyUsdCents,
         annualCents = p.AnnualUsdCents, trialMonths = 1 })));
 
-app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
+AccountView AuthView(Account account, DateTimeOffset now)
+{
+    var view = PlanCatalog.View(account, now);
+    return gitAccountMode ? view with { CanWrite = false,
+        Entitlement = view.EmailVerified ? "pre_writer" : view.Entitlement } : view;
+}
+
+app.MapPost("/api/auth/register", async (RegisterRequest input, IAccountAuthStore store,
     IPasswordHasher<Account> hasher, TokenService tokens,
     EmailVerificationService emailer, CancellationToken ct) =>
 {
@@ -240,10 +276,9 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
     bool longTrial = app.Environment.IsDevelopment() &&
         builder.Configuration.GetValue<bool>("GTM_DEV_LONG_TRIAL");
     var (account, verificationToken) = AccountRegistration.Create(Guid.NewGuid(), email, plan,
-        input.Password, now, app.Environment.IsDevelopment(), longTrial, hasher);
-    db.Accounts.Add(account);
-    try { await db.SaveChangesAsync(ct); }
-    catch (DbUpdateException) { return Results.Conflict(new { error = "Account already exists." }); }
+        input.Password, now, app.Environment.IsDevelopment() && !gitAccountMode, longTrial, hasher);
+    if (!await store.CreateAsync(account, ct))
+        return Results.Conflict(new { error = "Account already exists." });
     if (verificationToken is not null)
     {
         try { await emailer.SendAsync(account.Email, verificationToken, ct); }
@@ -255,62 +290,73 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
         }
     }
     return Results.Created("/api/account", new AuthResponse(tokens.Issue(account),
-        PlanCatalog.View(account, now)));
+        AuthView(account, now)));
 }).RequireRateLimiting("auth");
 
 app.MapGet("/api/auth/verify-email", async (string email, string token,
-    AppDb db, CancellationToken ct) =>
+    IAccountAuthStore store, CancellationToken ct) =>
 {
     var normalized = AccountEmail.Canonicalize(email);
     if (normalized is null) return Results.BadRequest(new { error = "Link expired or invalid." });
-    var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == normalized, ct);
+    var stored = await store.FindByEmailAsync(normalized, ct);
+    var account = stored?.Account;
     var now = clock.GetUtcNow();
     if (account is null || !AccountRegistration.TryVerify(account, token, now))
         return Results.BadRequest(new { error = "Link expired or invalid." });
-    await db.SaveChangesAsync(ct);
+    await store.SaveAsync(stored!, ct);
     return Results.Redirect("/app/?verified=1");
 }).RequireRateLimiting("auth");
 
 app.MapPost("/api/auth/resend-verification", async (ResendVerificationRequest request,
-    AppDb db, EmailVerificationService emailer, CancellationToken ct) =>
+    IAccountAuthStore store, EmailVerificationService emailer, CancellationToken ct) =>
 {
     var email = AccountEmail.Canonicalize(request.Email);
     if (email is null) return Results.Ok(new { message = "Check your inbox if verification is needed." });
-    var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == email, ct);
+    var stored = await store.FindByEmailAsync(email, ct);
+    var account = stored?.Account;
     if (account is null || account.EmailVerifiedUtc is not null)
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
     var now = clock.GetUtcNow();
     if (account.VerificationSentUtc is { } last && now - last < TimeSpan.FromMinutes(10))
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
     var token = AccountRegistration.IssueVerification(account, now);
-    await db.SaveChangesAsync(ct);
+    await store.SaveAsync(stored!, ct);
     try { await emailer.SendAsync(account.Email, token, ct); }
     catch (Exception) { return Results.Problem("Verification mail unavailable.", statusCode: 503); }
     return Results.Ok(new { message = "Check your inbox if verification is needed." });
 }).RequireRateLimiting("auth");
 
-app.MapPost("/api/auth/login", async (LoginRequest input, AppDb db,
+app.MapPost("/api/auth/login", async (LoginRequest input, IAccountAuthStore store,
     IPasswordHasher<Account> hasher, TokenService tokens, CancellationToken ct) =>
 {
     var email = AccountEmail.Canonicalize(input.Email);
     if (email is null) return Results.Unauthorized();
-    var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == email, ct);
+    var account = (await store.FindByEmailAsync(email, ct))?.Account;
     if (account is null || input.Password is null ||
         hasher.VerifyHashedPassword(account, account.PasswordHash, input.Password)
             == PasswordVerificationResult.Failed)
         return Results.Unauthorized();
     return Results.Ok(new AuthResponse(tokens.Issue(account),
-        PlanCatalog.View(account, clock.GetUtcNow())));
+        AuthView(account, clock.GetUtcNow())));
 }).RequireRateLimiting("auth");
 
 var authenticated = app.MapGroup("/api").RequireAuthorization();
-authenticated.MapGet("/account", async (ClaimsPrincipal user, AppDb db, CancellationToken ct) =>
+authenticated.MapGet("/account", async (ClaimsPrincipal user, IAccountAuthStore store, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var account = id is null ? null : await db.Accounts.FindAsync([id.Value], ct);
+    var account = id is null ? null : (await store.FindByIdAsync(id.Value, ct))?.Account;
     return account is null ? Results.NotFound() :
-        Results.Ok(PlanCatalog.View(account, clock.GetUtcNow()));
+        Results.Ok(AuthView(account, clock.GetUtcNow()));
 });
+
+// The public auth contract uses real committed Git snapshots in this mode,
+// but no live writer, billing, mail or provisioning endpoint is authorized.
+// Keep readiness false until the remaining stage-2 operations are integrated.
+if (gitAccountMode)
+{
+    app.Run();
+    return;
+}
 
 authenticated.MapGet("/tenant", async (ClaimsPrincipal user, TenantProjection db, CancellationToken ct) =>
 {

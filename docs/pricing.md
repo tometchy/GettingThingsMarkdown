@@ -170,3 +170,5 @@ The three delivery milestones do not change plan prices or production cost assum
 
 
 Bootstrap konta 2026-12-07 reużywa docelowe LV, Git, witness i krótkotrwałe mTLS upload-pack w sesji SSH. Nie dodaje stałego kontenera, magazynu, trzeciej kopii ani zmian cen. Zmierz wielokrotne guard API, Git scan/fsync, timeouty i koszt oczekujących alokacji przed rejestracją; gate abuse/reclaim nadal otwarty.
+
+Development Git auth reuses the existing coordinator as one-shot child of ControlPlane, no resident process or extra account store. Python/OpenSSH/OpenSSL runtime packages, repeated exact dual reads, native scans and synchronous reservation latency add CPU/image/operation cost; measure before commercial release. Static preallocated test pools and a bounded synthetic email allowlist avoid new paid resources, but production distributed abuse/cost admission and reclaim after interrupted registrations remain open. No plan or price change.
