@@ -283,6 +283,17 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
         return proof
 
 
+def pool_node(pool,storage,machine_id):
+    require(isinstance(pool,dict) and set(pool) == {"role","machineId","nodeName",
+            "storageClass","clouds","requests","slots","sourceUrlTemplate"}
+            and isinstance(pool["slots"],dict), "invalid_account_pool_inventory")
+    role=pool["role"]
+    node=storage[1].get(pool["nodeName"])
+    require(role in REPOSITORY and node and pool["machineId"]==machine_id
+            and node["cloud"]==pool["clouds"][role], "account_host_identity_mismatch")
+    return node
+
+
 def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time.time):
     """Derive one role's exact final bindings from the native binder.
 
@@ -290,15 +301,10 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
     coordinator and mutable Kubernetes objects cannot choose a host path
     or key. No per-tenant inventory file needs to be written.
     """
-    require(isinstance(pool,dict) and set(pool) == {"role","machineId","nodeName",
-            "storageClass","clouds","requests","slots","sourceUrlTemplate"},
-            "invalid_account_pool_inventory")
+    node=pool_node(pool,storage,machine_id)
     role, tenant, alias = pool["role"], request["tenant"], request["alias"]
     require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
     check_alias(alias)
-    node = storage[1].get(pool["nodeName"])
-    require(role in REPOSITORY and node and pool["machineId"] == machine_id
-            and node["cloud"] == pool["clouds"][role], "account_host_identity_mismatch")
     template=pool["sourceUrlTemplate"]
     require(isinstance(template,str) and template.count("{tenant}")==1
             and "{" not in template.replace("{tenant}","")
@@ -638,6 +644,76 @@ def role_identity_operation(kube,witness,storage,cfg,lvm,cri,machine_id,key_root
             read_current(existing_identity(root,tenant,".age"))
         return "account_role_identities_restored"
 
+def host_paths_outside_volumes(cfg,paths,key_root):
+    for v in cfg["volumes"].values():
+        mount=Path(v["mount"])
+        require(all(mount!=Path(path) and mount not in Path(path).parents for path in paths),
+                "account_trust_file_on_tenant_volume")
+        if key_root is not None:
+            require(key_root!=mount and key_root not in mount.parents and mount not in key_root.parents,
+                    "account_trust_file_on_tenant_volume")
+
+
+def restore_committed_mounts(kube,witness,storage,pool,lvm,cri,machine_id,key_root,
+                             transport_cfg,paths=(),*,clock=time.time):
+    """One local boot pass over pinned primary PV slots, never an allocator.
+
+    An unbound, uncommitted, live-writer or transitional tenant is not a
+    candidate. For each committed pre-writer role use the SAME guarded
+    existing-only LV/remount and actual signed Git read as an SSH request.
+    Never mount from fstab, create an LV, or authorize a writer here.
+    Caller holds the host lock; no additional durable state or daemon.
+    """
+    pool_node(pool,storage,machine_id)
+    key_root=trusted_key_root(key_root)
+    role=pool["role"]
+    candidates={}
+    for pv in kube.list("/api/v1/persistentvolumes"):
+        meta=pv.get("metadata",{})
+        uid=meta.get("uid")
+        if uid not in pool["slots"]:
+            continue
+        slot=pool["slots"][uid]
+        require(isinstance(slot,dict) and set(slot)=={"pvName","mount","vgName","vgUuid"}
+                and meta.get("name")==slot["pvName"] and not meta.get("deletionTimestamp"),
+                "account_boot_pool_slot_mismatch")
+        claim=pv.get("spec",{}).get("claimRef") or {}
+        if pv.get("status",{}).get("phase")!="Bound" or claim.get("name")!=role+"-data":
+            continue
+        tenant=claim.get("namespace")
+        require(isinstance(tenant,str) and TENANT.fullmatch(tenant)
+                and isinstance(claim.get("uid"),str) and tenant not in candidates,
+                "account_boot_claim_mismatch")
+        candidates[tenant]=(uid,claim["uid"])
+    verified=skipped=0
+    for tenant,binding in sorted(candidates.items()):
+        state=witness.call({"action":"status","tenant":tenant},missing_ok=True)
+        if state is None:
+            skipped+=1
+            continue
+        require(isinstance(state,dict) and state.get("tenant")==tenant,
+                "account_boot_status_mismatch")
+        # No boot-time permission for pending bootstrap, live accounts,
+        # repair, handoff, or an in-flight candidate/anchor.
+        if (state.get("activationAllowed") is not False or state.get("writerFence") is not None
+                or state.get("accountBootstrapAlias") is None
+                or state.get("accountWatermark") is None or state.get("challenge") is not None
+                or state.get("repair") is not None or state.get("providerHandoff") is not None):
+            skipped+=1
+            continue
+        request={"tenant":tenant,"alias":state["accountBootstrapAlias"],"action":"read"}
+        cfg=pool_config(kube,witness,storage,pool,request,machine_id,clock=clock)
+        primary=cfg["volumes"][role+"-data"]
+        require((primary["pvUid"],primary["pvcUid"])==binding,"account_boot_claim_changed")
+        host_paths_outside_volumes(cfg,paths,key_root)
+        transport=bootstrap_transport(transport_cfg,role,cfg["volumes"])
+        read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+                  transport["configPublic"],transport["witnessPublic"],clock=clock)
+        verified+=1
+    return {"state":"account_boot_mounts_checked","verified":verified,"skipped":skipped,
+            "activationAllowed":False}
+
+
 def host_file(value, *, private=False):
     p=trusted_file(value)
     require(p.is_absolute() and p==p.resolve(strict=True)
@@ -706,6 +782,7 @@ def main():
     identity_operation=p.add_mutually_exclusive_group()
     identity_operation.add_argument("--backup-role-identities")
     identity_operation.add_argument("--restore-role-identities")
+    identity_operation.add_argument("--restore-committed-mounts",action="store_true")
     p.add_argument("--backup-recipient",action="append",default=[])
     p.add_argument("--recovery-identity")
     p.add_argument("--prepare-development-volumes", action="store_true")
@@ -720,24 +797,27 @@ def main():
                       or (a.restore_role_identities and a.recovery_identity and not a.backup_recipient)))
                 or (identity_operation is None and not a.backup_recipient and not a.recovery_identity),
                 "account_identity_backup_mode_invalid")
+        require(not a.restore_committed_mounts or (a.pool_inventory and a.bootstrap_inventory),
+                "account_boot_requires_pool")
         if a.pool_inventory:
             require(not os.environ.get("SSH_ORIGINAL_COMMAND"),"account_ssh_command_not_allowed")
             require(a.replica_key_root is not None and a.prepare_development_volumes and a.age_recipient is None,
                     "account_pool_requires_local_key_root_and_preparation")
-            raw=sys.stdin.buffer.readline(MAX+1)
-            require(len(raw)<=MAX,"invalid_account_host_request")
-            request = decode(raw)
-            require(isinstance(request,dict)
-                    and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                         request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target")))
-                    and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
-                    "invalid_account_host_request")
-            check_alias(request["alias"])
-            if identity_operation:
-                require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
-                # Only a local operator can select these CLI flags. The SSH
-                # installer fixes argv and cannot invoke identity export/restore.
-                request={**request,"action":"read"}
+            if not a.restore_committed_mounts:
+                raw=sys.stdin.buffer.readline(MAX+1)
+                require(len(raw)<=MAX,"invalid_account_host_request")
+                request = decode(raw)
+                require(isinstance(request,dict)
+                        and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target")))
+                        and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
+                        "invalid_account_host_request")
+                check_alias(request["alias"])
+                if identity_operation:
+                    require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
+                    # Only a local operator can select these CLI flags. The SSH
+                    # installer fixes argv and cannot invoke identity export/restore.
+                    request={**request,"action":"read"}
             key_root=trusted_key_root(a.replica_key_root)
         else:
             require(a.replica_public is not None and valid_age_recipient(a.age_recipient),
@@ -762,14 +842,14 @@ def main():
             storage=inventory(decode(read(a.inventory)))
             machine=Path("/etc/machine-id").read_text().strip()
             cri=Cri(a.cri_socket)
+            if a.restore_committed_mounts:
+                result=restore_committed_mounts(kube,witness,storage,decode(read(a.pool_inventory)),
+                    Lvm(),cri,machine,key_root,decode(read(a.bootstrap_inventory)),paths)
+                print(json.dumps(result,separators=(",",":")))
+                return 0
             cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine) if request else decode(read(a.host_inventory))
-            require(all(Path(v["mount"]) not in Path(path).parents
-                        for v in cfg["volumes"].values() for path in paths),
-                    "account_trust_file_on_tenant_volume")
+            host_paths_outside_volumes(cfg,paths,key_root if request else None)
             if request:
-                require(all(key_root!=Path(v["mount"]) and key_root not in Path(v["mount"]).parents
-                            and Path(v["mount"]) not in key_root.parents for v in cfg["volumes"].values()),
-                        "account_trust_file_on_tenant_volume")
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
                                   bound_only=request.get("action") in ("read","update-source","update-target"))

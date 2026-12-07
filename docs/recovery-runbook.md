@@ -684,3 +684,51 @@ na disposable runnerze, syntetyczny witness/druga rola. Próby obcego
 role/key, duplikacji pliku, aktywnego CRI i brakującego klucza oraz
 odzyskanie przez oba recovery recipients; nie jest to dowód niezależności
 rzeczywistych magazynów sekretów.
+
+
+### Mount po restarcie hosta — committed pre-writer (development)
+
+Nie używaj automatycznego RW fstab/automount dla tenant LV: mount
+bez bieżącego witness i natywnego bindingu mógłby ominąć fencing.
+Trwałe root-owned pool.json (slot PV UID → mount/VG UID) i istniejące
+native PV/PVC/LV tags oraz ext4 UUID są wystarczającym źródłem ścieżki.
+Opcjonalny jednorazowy boot pass `--restore-committed-mounts` w tym
+samym account_host.py, bez danych na stdin, odczytuje pinned native PV,
+pomija niescalone rezerwacje, aktywnych writerów, challenge, repair i
+handoff. Używa dokładnie tego samego read_role, guard i existing-only
+prepare_volume; nie formatuje ani nie tworzy brakującego LV. Odtwarza
+mount oraz weryfikuje signed Git/age/watermark, wypisuje tylko liczniki
+verified/skipped i activationAllowed=false. Operacja jest wyłącznie
+lokalna, niedostępna przez zainstalowany forced SSH command.
+
+Na zaufanym hoście z działającą konfiguracją poprzednich sekcji,
+przygotuj root-owned `/etc/gtmd/account-host/boot.env` (0600):
+```text
+GTM_KUBE_ENDPOINT=https://kube.example
+GTM_WITNESS_ENDPOINT=https://witness.example
+GTM_CRI_SOCKET=/run/containerd/containerd.sock
+```
+Zainstaluj **opcjonalnie**, tylko w izolowanym dev, dostarczoną jednostkę
+`infrastructure/storage-health/gtmd-account-mounts.service`:
+```sh
+install -m 0644 /opt/gtmd/infrastructure/storage-health/gtmd-account-mounts.service /etc/systemd/system/
+systemd-analyze verify /etc/systemd/system/gtmd-account-mounts.service
+systemctl daemon-reload
+systemctl start gtmd-account-mounts.service
+systemctl status gtmd-account-mounts.service
+journalctl -u gtmd-account-mounts.service --no-pager
+# Dopiero po sprawdzeniu konfiguracji i testów izolowanego hosta:
+systemctl enable gtmd-account-mounts.service
+```
+Zakłada istniejący gtmd-disk-report.service, świeży health report,
+działające Kube/CRI/witness i prawdziwą przestrzeń mountów hosta.
+Nie włączaj PrivateTmp, ProtectSystem ani innej izolacji tworzącej
+oddzielny mount namespace. To oneshot, nie resident service; nie
+ponawia operacji w pętli. Błąd blokuje kolejne operacje w tym przebiegu;
+po diagnozie uruchom ponownie. Zweryfikowany count nie jest writer
+permit. Przy braku LV, błędzie bindingu, stale health albo kluczach
+nie twórz wolumenu od nowa i nie zdejmuj fencing. Sprawdź PV/PVC/LV,
+`findmnt`, `lvs`, signed status, native CRI, klucze i read-and-compare
+w obu rolach. Zwykła późniejsza operacja SSH nadal korzysta z tej samej
+lazy remount ścieżki. Automatyczna live-writer admission po restarcie,
+rzeczywisty reboot i niezależne hosty wymagają dalszych testów.

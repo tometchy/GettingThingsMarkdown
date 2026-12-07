@@ -411,7 +411,7 @@ def main():
                         accountWatermark=sign({"schema":1,"kind":"account_config_watermark",
                             "tenant":tenant,"version":1,"recordDigest":digest(recovered)},key))
                     class BoundWitness(BootstrapWitness):
-                        def call(self,request):
+                        def call(self,request,*,missing_ok=False):
                             if request["action"]=="alias-status":
                                 return {"tenant":tenant,"state":"bound","expiresUnix":now-1,
                                         "routingAllowed":False}
@@ -495,6 +495,55 @@ def main():
                     assert identities(recovery_identity=recovery_keys[1])=="account_role_identities_restored"
                     assert read_final()==recovered and private.read_bytes()==first_key and identity.read_bytes()==before_age
                     print("PASS: native age role-local backup and exact same-host missing-key recovery on guarded real LV.",flush=True)
+                    # Boot restoration discovers only the exact root-pinned
+                    # native primary PV and uses the existing role-local read.
+                    # Simulate reboot's inactive LV as well as a lost mount.
+                    boot_pv={**new_pv,"spec":{**new_pv["spec"],"claimRef":{
+                        "uid":new_pvc,"namespace":tenant,"name":"sync-data"}}}
+                    class BootKube(NewKube):
+                        def get(self,path):
+                            assert path=="/api/v1/persistentvolumes/ci-new"
+                            return boot_pv
+                        def list(self,path):
+                            assert path=="/api/v1/persistentvolumes"
+                            # Unpinned PVs are never mount candidates.
+                            return [boot_pv,{**boot_pv,"metadata":{
+                                **boot_pv["metadata"],"uid":uid(),"name":"foreign"}}]
+                    pool={"role":"sync","machineId":cfg["machineId"],"nodeName":"ci-node",
+                          "storageClass":"repair","clouds":host_cfg["clouds"],
+                          "requests":host_cfg["requests"],"slots":{new_cfg["pvUid"]:{
+                            k:new_cfg[k] for k in ("pvName","mount","vgName","vgUuid")}},
+                          "sourceUrlTemplate":"https://sync.example.invalid/{tenant}/repo.git"}
+                    pinned_public=slot_root/"witness.pub"
+                    shutil.copyfile(public,pinned_public)
+                    routing=slot_root/"routing.key"
+                    routing.write_bytes(b"a"*32)
+                    routing.chmod(0o600)
+                    transport={"witnessPublic":str(pinned_public),"configPublic":str(cfg_pub),
+                        "tlsCert":str(cfg_pub),"tlsCa":str(cfg_pub),"tlsKey":str(cfg_key),
+                        "configSigning":str(cfg_key),"routingKey":str(routing),
+                        "bind":"127.0.0.1","targetFingerprint":"a"*64}
+                    def boot(cri=Cri(),pool_cfg=pool):
+                        with patch.object(account_host,"reconcile",return_value=result), f.host_lock():
+                            return account_host.restore_committed_mounts(BootKube(),BoundWitness(),
+                                new_storage,pool_cfg,backend,cri,cfg["machineId"],key_root,transport,
+                                clock=lambda:now)
+                    run("umount",str(final_mount))
+                    lvm("lvchange","-an",vg+"/pvc-"+new_pvc)
+                    # In-flight transaction must not re-activate/mount the LV.
+                    state["challenge"]=bootstrap_challenge
+                    assert boot()=={"state":"account_boot_mounts_checked","verified":0,
+                                    "skipped":1,"activationAllowed":False}
+                    assert not os.path.ismount(final_mount)
+                    state["challenge"]=None
+                    reject(lambda:boot(BusyCri()),"account_runtime_writer_present")
+                    assert not os.path.ismount(final_mount)
+                    assert boot()=={"state":"account_boot_mounts_checked","verified":1,
+                                    "skipped":0,"activationAllowed":False}
+                    assert os.path.ismount(final_mount) and read_final()==recovered
+                    assert lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]==created_lv
+                    assert boot()["verified"]==1
+                    print("PASS: guarded boot pass restores only an exact committed role's inactive LV and mount; in-flight challenge and CRI block.",flush=True)
                     assert refs(final_mount/"git")==manifest
                     assert all(p.stat().st_uid==1000 for p in (final_mount/"git").rglob("*"))
                     reject(prepare_sign,"account_volume_not_empty")
