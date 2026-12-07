@@ -430,6 +430,71 @@ def main():
                             "tenant":tenant,"version":1,"recordDigest":"0"*64},key)
                     reject(read_final,"config_account_watermark_mismatch")
                     state["accountWatermark"]=original_watermark
+                    backup_root=slot_root/"recovery"
+                    backup_root.mkdir(mode=0o700)
+                    recovery_keys=[]
+                    for label in ("offline-a","offline-b"):
+                        path=backup_root/label
+                        run("age-keygen","-o",str(path))
+                        path.chmod(0o600)
+                        recovery_keys.append(path)
+                    recipients=[age_recipient(p) for p in recovery_keys]
+                    bundle=backup_root/"role.age"
+                    def identities(*,destination=bundle,recipients=(),recovery_identity=None,cri=Cri()):
+                        with patch.object(account_host,"reconcile",return_value=result), f.host_lock():
+                            return account_host.role_identity_operation(NewKube(),BoundWitness(),new_storage,
+                                role_cfg,backend,cri,cfg["machineId"],key_root,cfg_pub,public,
+                                destination,recipients=recipients,recovery_identity=recovery_identity,
+                                clock=lambda:now)
+                    reject(lambda:identities(recipients=[recipient,recipients[0]]),
+                           "account_identity_backup_recipients_invalid")
+                    assert not bundle.exists()
+                    reject(lambda:identities(recipients=recipients,cri=BusyCri()),
+                           "account_runtime_writer_present")
+                    assert identities(recipients=recipients)=="account_role_identities_exported"
+                    assert bundle.stat().st_mode & 0o777==0o600
+                    reject(lambda:identities(recipients=recipients),"account_identity_backup_exists")
+                    # Each independent recovery recipient decrypts the SAME
+                    # one-role bundle; never print the decrypted identities.
+                    decoded=[]
+                    for p in recovery_keys:
+                        decoded.append(run("age","-d","-i",str(p),str(bundle)).stdout)
+                    assert decoded[0]==decoded[1] and first_key not in bundle.read_bytes()
+                    data=json.loads(decoded[0])
+                    assert data["role"]=="sync" and set(data["keys"])=={".pem",".age"}
+                    assert base64.b64decode(data["keys"][".pem"])==first_key
+                    assert base64.b64decode(data["keys"][".age"])==before_age
+                    del decoded
+                    # A different enrolled role or forged key cannot be
+                    # imported, even if encrypted to the recovery recipient.
+                    bad=backup_root/"wrong.age"
+                    from anchored_git import encrypt
+                    bad.write_bytes(encrypt(json.dumps({**data,"role":"history"}).encode(),recipients))
+                    bad.chmod(0o600)
+                    reject(lambda:identities(destination=bad,recovery_identity=recovery_keys[0]),
+                           "account_identity_backup_binding_mismatch")
+                    bad.write_bytes(encrypt(json.dumps({**data,"keys":{**data["keys"],
+                        ".pem":base64.b64encode((peer_root/(tenant+".pem")).read_bytes()).decode()}}).encode(),recipients))
+                    reject(lambda:identities(destination=bad,recovery_identity=recovery_keys[0]),
+                           "account_identity_backup_key_mismatch")
+                    del data
+                    # One missing identity, both missing, repeated restore.
+                    # Existing mismatching material is never overwritten.
+                    private.write_bytes((peer_root/(tenant+".pem")).read_bytes())
+                    foreign=private.read_bytes()
+                    reject(lambda:identities(recovery_identity=recovery_keys[0]),
+                           "account_identity_backup_key_mismatch")
+                    assert private.read_bytes()==foreign
+                    private.unlink()
+                    assert identities(recovery_identity=recovery_keys[0])=="account_role_identities_restored"
+                    assert private.read_bytes()==first_key and identity.read_bytes()==before_age
+                    private.unlink()
+                    identity.unlink()
+                    run("umount",str(final_mount))
+                    assert identities(recovery_identity=recovery_keys[1])=="account_role_identities_restored"
+                    assert identities(recovery_identity=recovery_keys[1])=="account_role_identities_restored"
+                    assert read_final()==recovered and private.read_bytes()==first_key and identity.read_bytes()==before_age
+                    print("PASS: native age role-local backup and exact same-host missing-key recovery on guarded real LV.",flush=True)
                     assert refs(final_mount/"git")==manifest
                     assert all(p.stat().st_uid==1000 for p in (final_mount/"git").rglob("*"))
                     reject(prepare_sign,"account_volume_not_empty")

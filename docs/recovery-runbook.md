@@ -628,3 +628,59 @@ niezależnej ścieżki odzyskania i zweryfikowanej zmiany trust.
 Test: `sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/account-ssh.py`
 wyłącznie na disposable runnerze CI. Używa realnego sshd i instalatora,
 ale fixture account_host zamiast rzeczywistych dwóch niezależnych hostów.
+
+
+### Niezależna kopia i odzyskiwanie lokalnych tożsamości repliki (development)
+
+Tylko zaufany root na **tym samym** enrolled hoście, bez writerów, z
+zatwierdzonym snapshotem i dokładnym PVC/node/LV. Nie jest to procedura
+replacement ani zmiany trust. Wygeneruj dwa niezależne publiczne
+odbiorniki age dla kopii **tej roli**, nie używaj recipientów żadnej
+repliki. Prywatne recovery identities pozostają niezależnie dostępne
+po utracie hosta, nie przechowuj ich na PVC ani w coordinator. Nie
+łącz kluczy obu ról w jednym produkcyjnym procesie lub pakiecie.
+Przygotuj root-owned katalog kopii 0700 poza wolumenem i key root.
+
+W osobnej lokalnej sesji root użyj **tych samych stałych argumentów**
+account_host.py co w zainstalowanym wrapperze (inventory, pool,
+bootstrap-inventory, role-local key root, witness/kube/CRI,
+--apply-development-enrollment --prepare-development-volumes).
+Dodatkowe flagi lokalnego eksportu:
+```text
+--backup-role-identities /root/role-backup/tenant-identities.age
+--backup-recipient AGE_RECIPIENT_A --backup-recipient AGE_RECIPIENT_B
+```
+Na stdin podaj dokładnie `{"tenant":"gtm-<UUID>","alias":"e-<HMAC>"}`
+z prywatnego źródła operatora, bez action. Wrapper SSH nie przyjmuje
+dodatkowych argumentów. Nie wypisuj snapshotu ani kluczy. Eksport wymaga
+aktualnego podpisanego anchor/watermark, prawidłowych lokalnych kluczy,
+odczytu Git i braku writerów; zapisuje ciphertext bez nadpisywania.
+Przenieś wyłącznie ciphertext do dwóch niezależnych, odpowiednio
+chronionych lokalizacji. Zweryfikuj odczyt niezależnie z obu odbiorców
+w kontrolowanym środowisku testowym, bez drukowania plaintext.
+
+Odzyskiwanie brakującego klucza na tym samym enrolled hoście:
+```text
+--restore-role-identities /root/role-backup/tenant-identities.age
+--recovery-identity /root/offline-restore/role-recovery.age
+```
+Te same stałe argumenty i stdin. Recovery identity root-owned 0600,
+poza tenant PVC; udostępnij wyłącznie na czas odzyskiwania. Odtwórz
+tylko na dotychczasowym, zweryfikowanym węźle i wolumenie, nie uruchamiaj
+drugiego hosta z tym samym kluczem. Restore sprawdza binding pakietu,
+oba publiczne fingerprinty/recipienty, brak writerów, exact Git i
+signed accountWatermark; istniejących kluczy nigdy nie nadpisuje.
+Jeśli po awarii opublikowano tylko jeden klucz, retry dopisze wyłącznie
+brakujący po pełnej weryfikacji. Jeśli istnieje link/pozostałość
+staging lub klucz nie pasuje, zatrzymaj i diagnozuj w trybie read-only;
+nie usuwaj istniejących kluczy w ciemno. Po sukcesie wykonaj zwykły
+prywatny dual read-and-compare przez coordinator. Nie używaj procedury
+do aktywacji writerów, zmiany role identity lub przy utracie PVC/node.
+Nie zapewnia jeszcze backupu authority, mTLS, routing/signing/globalnych
+sekretów ani kryptograficznej rotacji kluczy; te pozostają obowiązkowe.
+
+Test: real native LVM/Git/age w `tests/integration/local-lvm-fence-real.py`
+na disposable runnerze, syntetyczny witness/druga rola. Próby obcego
+role/key, duplikacji pliku, aktywnego CRI i brakującego klucza oraz
+odzyskanie przez oba recovery recipients; nie jest to dowód niezależności
+rzeczywistych magazynów sekretów.

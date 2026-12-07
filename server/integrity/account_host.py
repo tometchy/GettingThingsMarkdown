@@ -27,12 +27,12 @@ from account_allocator import ROLES, reconcile, reservation_guard
 from account_alias import check_alias
 from account_volume import prepare_volume
 from recovery_binding import size
-from anchored_git import command, git, current
+from anchored_git import command, git, current, encrypt
 from controller import inventory
 from host_runtime_fence import Cri, CID
 from kube_client import ApiError, Kube
 from local_lvm_fence import Lvm, host_lock
-from recovery_crypto import RecoveryError, MAX, age_recipient, valid_age_recipient, decode, fingerprint, public_der, read, sign, verify
+from recovery_crypto import RecoveryError, MAX, canonical, age_recipient, valid_age_recipient, decode, fingerprint, public_der, read, sign, verify
 from recovery_witness import require, TENANT
 from stage_mount_guard import verify_pv, verify_target, volume_configuration
 from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
@@ -477,12 +477,11 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         check()
 
 
-def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
-              config_public,witness_public,*,clock=time.time,prepare_volumes=True):
-    """Private SSH read of the exact committed pre-writer snapshot on one role."""
+@contextmanager
+def committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                   *,clock=time.time,prepare_volumes=True):
+    """Reuse the exact committed pre-writer mount and signed witness guard."""
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
-    require(request=={"tenant":tenant,"alias":alias,"action":"read"},
-            "invalid_account_read_request")
     anchored=current(witness,witness_public,tenant,include_account_watermark=True)
     require(anchored[1]["accountBootstrapAlias"]==alias,"account_read_alias_mismatch")
     def enrolled():
@@ -494,21 +493,150 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
                 "account_read_state_changed")
         return state
     roles=bootstrap_trust(enrolled(),{"tenant":tenant,"alias":alias})
-    replica=existing_identity(key_root,tenant,".pem")
-    age=existing_identity(key_root,tenant,".age")
-    require(fingerprint(replica,True)==roles[role]["fingerprint"]
-            and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
     with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
                      prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=True) as (volumes,_,check):
         root=Path(volumes[role+"-data"]["mount"])
         repo=root/REPOSITORY[role]
         check_repository(root,repo)
-        record=load(repo,witness,witness_public,tenant,config_public,age)
-        require(record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
-                "bootstrap_enrolled_recipients_mismatch")
+        def read_current(age):
+            record=load(repo,witness,witness_public,tenant,config_public,age)
+            require(record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+                    "bootstrap_enrolled_recipients_mismatch")
+            check()
+            return record
         check()
-    return record
+        yield roles,read_current,check
+        check()
 
+
+def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+              config_public,witness_public,*,clock=time.time,prepare_volumes=True):
+    """Private SSH read of the exact committed pre-writer snapshot on one role."""
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    require(request=={"tenant":tenant,"alias":alias,"action":"read"},
+            "invalid_account_read_request")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                        clock=clock,prepare_volumes=prepare_volumes) as (roles,read_current,_):
+        replica=existing_identity(key_root,tenant,".pem")
+        age=existing_identity(key_root,tenant,".age")
+        require(fingerprint(replica,True)==roles[role]["fingerprint"]
+                and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+        return read_current(age)
+
+
+def role_identity_operation(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
+                            config_public,witness_public,bundle,*,recipients=(),recovery_identity=None,
+                            clock=time.time,prepare_volumes=True):
+    """Local root-only export or missing-key restore on the SAME enrolled host.
+
+    No remote SSH action, new role, trust change, writer permit or plaintext
+    bundle on disk. Two independent recovery recipients, neither a replica
+    identity. The two local keys are checked against the live committed
+    enrollment and actual signed Git before any restore. Never overwrite.
+    Caller holds the existing host lock.
+    """
+    require(os.geteuid()==0,"trusted_host_root_required")
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    root=trusted_key_root(key_root)
+    path=Path(bundle)
+    require(path.is_absolute() and path.parent==trusted_key_root(path.parent)
+            and path.parent!=root and root not in path.parents,
+            "account_identity_backup_path_invalid")
+    mounts=[Path(v["mount"]) for v in cfg["volumes"].values()]
+    require(all(path!=m and m not in path.parents for m in mounts),
+            "account_trust_file_on_tenant_volume")
+    restoring=recovery_identity is not None
+    if restoring:
+        require(not recipients,"account_identity_backup_mode_invalid")
+        path=host_file(path,private=True)
+        recovery_identity=host_file(recovery_identity,private=True)
+        require(all(recovery_identity!=m and m not in recovery_identity.parents for m in mounts),
+                "account_trust_file_on_tenant_volume")
+    else:
+        require(not path.exists() and not path.is_symlink(),"account_identity_backup_exists")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                        clock=clock,prepare_volumes=prepare_volumes) as (roles,read_current,check):
+        entry=roles[role]
+        expected={"schema":1,"kind":"account_role_identities","tenant":tenant,"alias":alias,
+                  "role":role,"fingerprint":entry["fingerprint"],"ageRecipient":entry["ageRecipient"]}
+        replica_ages={v["ageRecipient"] for v in roles.values()}
+        validators={".pem":lambda p:fingerprint(p,True)==entry["fingerprint"],
+                    ".age":lambda p:age_recipient(p)==entry["ageRecipient"]}
+        def verify_key(p,suffix):
+            require(validators[suffix](p),"account_identity_backup_key_mismatch")
+        if not restoring:
+            require(len(recipients)==2 and len(set(recipients))==2
+                    and all(valid_age_recipient(x) and x not in replica_ages for x in recipients),
+                    "account_identity_backup_recipients_invalid")
+            keys={}
+            for suffix in validators:
+                p=existing_identity(root,tenant,suffix)
+                verify_key(p,suffix)
+                keys[suffix]=base64.b64encode(read(p,4096)).decode()
+            read_current(existing_identity(root,tenant,".age"))
+            cipher=encrypt(canonical({**expected,"keys":keys}),recipients)
+            require(len(cipher)<=65536,"account_identity_backup_too_large")
+            with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".role-backup-",delete=False) as out:
+                candidate=Path(out.name)
+                try:
+                    out.write(cipher)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    check()
+                    os.link(candidate,path,follow_symlinks=False)
+                    candidate.unlink()
+                    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                finally:
+                    candidate.unlink(missing_ok=True)
+            return "account_role_identities_exported"
+        require(age_recipient(recovery_identity) not in replica_ages,
+                "account_identity_backup_recipients_invalid")
+        raw=command(["age","-d","-i",str(recovery_identity)],data=read(path,65536))
+        data=decode(raw)
+        require(isinstance(data,dict) and set(data)==set(expected)|{"keys"}
+                and all(data[k]==v for k,v in expected.items())
+                and isinstance(data["keys"],dict) and set(data["keys"])==set(validators),
+                "account_identity_backup_binding_mismatch")
+        # Validate both candidates and any existing identity BEFORE publishing
+        # either missing key. Only the role's own root-owned key directory is
+        # used; a crash between publications leaves a safe, exact partial retry.
+        with tempfile.TemporaryDirectory(dir=root,prefix=".restore-role-") as directory:
+            staged={}
+            missing=[]
+            for suffix in validators:
+                candidate=Path(directory)/("identity"+suffix)
+                value=base64.b64decode(data["keys"][suffix],validate=True)
+                require(0<len(value)<=4096,"account_identity_backup_key_invalid")
+                fd=os.open(candidate,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"wb") as out:
+                    out.write(value)
+                    out.flush()
+                    os.fsync(out.fileno())
+                verify_key(candidate,suffix)
+                staged[suffix]=candidate
+                target=root/(tenant+suffix)
+                if target.exists() or target.is_symlink():
+                    verify_key(existing_identity(root,tenant,suffix),suffix)
+                else:
+                    missing.append(suffix)
+            read_current(staged[".age"])
+            for suffix in missing:
+                check()
+                os.link(staged[suffix],root/(tenant+suffix),follow_symlinks=False)
+                staged[suffix].unlink()
+                fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            for suffix in validators:
+                verify_key(existing_identity(root,tenant,suffix),suffix)
+            read_current(existing_identity(root,tenant,".age"))
+        return "account_role_identities_restored"
 
 def host_file(value, *, private=False):
     p=trusted_file(value)
@@ -575,12 +703,23 @@ def main():
     public.add_argument("--replica-key-root")
     p.add_argument("--age-recipient", help="Public recipient for explicit development fixture only")
     p.add_argument("--bootstrap-inventory", help="Root-owned role-local bootstrap transport and trust files")
+    identity_operation=p.add_mutually_exclusive_group()
+    identity_operation.add_argument("--backup-role-identities")
+    identity_operation.add_argument("--restore-role-identities")
+    p.add_argument("--backup-recipient",action="append",default=[])
+    p.add_argument("--recovery-identity")
     p.add_argument("--prepare-development-volumes", action="store_true")
     p.add_argument("--apply-development-enrollment", action="store_true", required=True)
     a = p.parse_args()
     try:
         require(os.geteuid() == 0, "trusted_host_root_required")
         request = None
+        identity_operation=a.backup_role_identities or a.restore_role_identities
+        require((identity_operation is not None and a.pool_inventory and a.bootstrap_inventory
+                 and ((a.backup_role_identities and len(a.backup_recipient)==2 and not a.recovery_identity)
+                      or (a.restore_role_identities and a.recovery_identity and not a.backup_recipient)))
+                or (identity_operation is None and not a.backup_recipient and not a.recovery_identity),
+                "account_identity_backup_mode_invalid")
         if a.pool_inventory:
             require(not os.environ.get("SSH_ORIGINAL_COMMAND"),"account_ssh_command_not_allowed")
             require(a.replica_key_root is not None and a.prepare_development_volumes and a.age_recipient is None,
@@ -594,6 +733,11 @@ def main():
                     and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                     "invalid_account_host_request")
             check_alias(request["alias"])
+            if identity_operation:
+                require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
+                # Only a local operator can select these CLI flags. The SSH
+                # installer fixes argv and cannot invoke identity export/restore.
+                request={**request,"action":"read"}
             key_root=trusted_key_root(a.replica_key_root)
         else:
             require(a.replica_public is not None and valid_age_recipient(a.age_recipient),
@@ -631,6 +775,13 @@ def main():
                                   bound_only=request.get("action") in ("read","update-source","update-target"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
+                    if identity_operation:
+                        result=role_identity_operation(kube,witness,storage,cfg,Lvm(),cri,machine,
+                            key_root,transport["configPublic"],transport["witnessPublic"],
+                            identity_operation,recipients=a.backup_recipient,
+                            recovery_identity=a.recovery_identity)
+                        print(json.dumps({"state":result,"activationAllowed":False}))
+                        return 0
                     if request["action"]=="read":
                         record=read_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
                                          transport["configPublic"],transport["witnessPublic"])

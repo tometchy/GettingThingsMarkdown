@@ -68,9 +68,14 @@ def fixed_wrapper(root, code, kube, witness, cri):
     # The privileged interpreter imports from these installed directories,
     # never from a developer checkout or a user-controlled PYTHONPATH.
     for directory in (integrity, controller):
-        for path in directory.iterdir():
-            if path.name.endswith(".py"):
-                trusted(path)
+        require(re.fullmatch(r"/[A-Za-z0-9_./-]+",str(directory)),
+                "account_ssh_invalid_code_path")
+        # Python can load bytecode and packages as well as .py files.
+        for parent, directories, files in os.walk(directory, followlinks=False):
+            for name in directories:
+                trusted(Path(parent)/name,directory=True)
+            for name in files:
+                trusted(Path(parent)/name)
     program = trusted(integrity / "account_host.py")
     fields = {
         "inventory": "storage.json", "pool-inventory": "pool.json",
