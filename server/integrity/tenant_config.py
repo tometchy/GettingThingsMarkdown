@@ -239,14 +239,16 @@ def load(repo, api, witness_public, tenant, config_public, age_key):
 
 
 def stage(repo, api, witness_public, tenant, config_public, config_signing,
-          age_key, recipients, expected_version, technical, *, account=None):
+          age_key, recipients, expected_version, technical, *, account=None,
+          account_challenge=None, clock=time.time):
     """Stage an append-only candidate in one isolated Git. No push or acknowledgment."""
     validate_technical(technical)
     if account is not None:
         validate_account(account)
     require(type(expected_version) is int and expected_version >= 0, "config_invalid_expected_version")
     repo = Path(repo).resolve(strict=True)
-    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
+    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True,
+                account_challenge=account_challenge, clock=clock)
     manifest = anchored_manifest(repo, snap)
     old = manifest[TENANT]
     prior = read_record(repo, old, anchor, tenant, config_public, age_key)
@@ -275,7 +277,8 @@ def stage(repo, api, witness_public, tenant, config_public, config_signing,
     encrypted = encrypted_record(record, config_public, config_signing, recipients)
     candidate, expected = stage_blob(repo, manifest, BLOB, encrypted,
                                      "Signed encrypted tenant configuration candidate",
-                                     lambda: current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap))
+                                     lambda: current(api, witness_public, tenant, include_account_watermark=True,
+                account_challenge=account_challenge, clock=clock) == (anchor, snap))
     return {"version": record["version"], "generation": record["generation"], "refs": expected,
             "configCommit": candidate, "acknowledged": False, "activationAllowed": False}
 
@@ -423,6 +426,80 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
 
     return receive_candidate(target, str(source), anchor, snap, check, review, tenant,
                              config_public, target_key, timeout)
+
+
+def update_context(api, witness_public, challenge, tenant, clock):
+    """Reuse the committed anchor, permitting only the exact signed update challenge."""
+    def snapshot():
+        return current(api,witness_public,tenant,include_account_watermark=True,
+                       account_challenge=challenge,clock=clock)
+    anchor,snap=snapshot()
+    ch=verify(challenge,witness_public)
+    roles=bootstrap_trust(api.call({"action":"status","tenant":tenant}),ch)
+    def check():
+        require(snapshot()==(anchor,snap),"config_replication_state_changed")
+    check()
+    return ch,anchor,snap,roles,check
+
+
+def update_source(repo,api,witness_public,challenge,tenant,config_public,config_signing,
+                  age_key,replica_key,expected_version,previous_digest,technical,account,*,clock=time.time):
+    """Stage or reuse the identical next commit on role A, then attest it."""
+    from replica_evidence import attest
+    ch,anchor,snap,roles,check=update_context(api,witness_public,challenge,tenant,clock)
+    entry=roles["sync"]
+    require(fingerprint(replica_key,True)==entry["fingerprint"]
+            and age_recipient(age_key)==entry["ageRecipient"],"bootstrap_local_identity_mismatch")
+    watermark=snap["accountWatermark"]
+    require(type(expected_version) is int and watermark["version"]==expected_version
+            and watermark["recordDigest"]==previous_digest,"config_version_conflict")
+    validate_technical(technical)
+    validate_account(account)
+    recipients=sorted(v["ageRecipient"] for v in roles.values())
+    if refs(repo)==snap["refs"]:
+        stage(repo,api,witness_public,tenant,config_public,config_signing,age_key,recipients,
+              expected_version,technical,account=account,account_challenge=challenge,clock=clock)
+    candidate=refs(repo)
+    record=candidate_record(repo,anchor,snap,candidate,tenant,config_public,age_key)
+    require(record["version"]==expected_version+1 and record["previousConfig"]==previous_digest
+            and record["technical"]==technical and record["account"]==account
+            and record["recipients"]==recipients,"config_update_retry_conflict")
+    proof=attest(repo,challenge,witness_public,replica_key,tenant,"sync",entry["cloud"],
+                 clock,120,config_public=config_public,age_key=age_key)
+    require(proof["payload"]["refs"]==candidate
+            and proof["payload"]["accountConfig"]["recordDigest"]==digest(record),
+            "config_replica_changed")
+    check()
+    return proof
+
+
+def update_target(repo,api,witness_public,challenge,tenant,config_public,
+                  age_key,replica_key,source_proof,*,clock=time.time):
+    """Role B independently receives the exact signed candidate and attests it."""
+    from replica_evidence import attest
+    ch,anchor,snap,roles,check=update_context(api,witness_public,challenge,tenant,clock)
+    entry=roles["history"]
+    require(fingerprint(replica_key,True)==entry["fingerprint"]
+            and age_recipient(age_key)==entry["ageRecipient"],"bootstrap_local_identity_mismatch")
+    candidate=verify_scan_evidence(ch,tenant,"sync",roles["sync"],source_proof,clock())
+    account=source_proof["payload"].get("accountConfig")
+    watermark=snap["accountWatermark"]
+    require(isinstance(account,dict) and account.get("version")==watermark["version"]+1
+            and account.get("previousConfig")==watermark["recordDigest"]
+            and account.get("generation")==snap["generation"]+1,
+            "config_update_source_proof_invalid")
+    review={"refs":candidate,"recordDigest":account["recordDigest"]}
+    receive_candidate(repo,roles["sync"]["sourceUrl"],anchor,snap,check,review,tenant,
+                      config_public,age_key,120)
+    record=candidate_record(repo,anchor,snap,candidate,tenant,config_public,age_key)
+    require(record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+            "bootstrap_enrolled_recipients_mismatch")
+    proof=attest(repo,challenge,witness_public,replica_key,tenant,"history",entry["cloud"],
+                 clock,120,config_public=config_public,age_key=age_key)
+    require(proof["payload"]["refs"]==candidate and proof["payload"]["accountConfig"]==account,
+            "config_replica_changed")
+    check()
+    return proof
 
 
 def bootstrap_record(repo, manifest, tenant, alias, config_public, age_key):

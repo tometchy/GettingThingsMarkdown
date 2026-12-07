@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from git_integrity import OID, refs, scan
 from provider_migration import snapshot
@@ -56,7 +57,8 @@ def git(repo, *args, data=None, index=None, worktree=None):
                    data=data, env=env, operation="git_" + args[0].replace("-", "_"))
 
 
-def current(api, public, tenant, *, include_account_watermark=False):
+def current(api, public, tenant, *, include_account_watermark=False,
+            account_challenge=None, clock=time.time):
     require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_recovery_tenant")
     state = api.call({"action": "status", "tenant": tenant})
     require(isinstance(state, dict) and isinstance(state.get("retentionDigest"), str),
@@ -69,14 +71,25 @@ def current(api, public, tenant, *, include_account_watermark=False):
         from recovery_witness import refmap
         from account_alias import check_alias
         check_alias(state["accountBootstrapAlias"])
+        if account_challenge is not None:
+            ch = verify(account_challenge, public)
+            require(ch.get("kind") == "anchor" and ch.get("purpose") == "account_pre_enrollment"
+                    and ch.get("tenant") == tenant and ch.get("alias") == state["accountBootstrapAlias"]
+                    and ch.get("generation") == state["generation"]
+                    and ch.get("previousRefs") == state["refs"] and ch.get("anchorDigest") == state["anchorDigest"]
+                    and ch == state["challenge"] and ch["issuedUnix"] <= clock() < ch["expiresUnix"],
+                    "account_update_challenge_mismatch")
+        else:
+            require(state["challenge"] is None, "account_pre_enrollment_not_current")
         require(state["generation"] > 0 and state["repair"] is None
-                and state["challenge"] is None and state.get("providerHandoff") is None
+                and state.get("providerHandoff") is None
                 and state.get("accountWatermark") is not None,
                 "account_pre_enrollment_not_current")
         snap = {"generation": state["generation"], "refs": refmap(state["refs"]),
                 "anchorDigest": state["anchorDigest"], "trustDigest": state["trustDigest"],
                 "retentionDigest": state["retentionDigest"]}
     else:
+        require(account_challenge is None, "account_pre_enrollment_not_current")
         snap = snapshot(state, frozen=True, retention_hash=state["retentionDigest"])
     anchor = verify(state["anchor"], public)
     require(anchor.get("schema") == 1 and anchor.get("kind") == "generation"

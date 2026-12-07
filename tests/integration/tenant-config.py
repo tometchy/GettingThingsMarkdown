@@ -597,6 +597,40 @@ class Tests(unittest.TestCase):
         self.assertEqual(load(b, self.f.age[1])["account"], changed)
         self.assertEqual(load(a, self.f.age[0])["version"], 2)
         self.assertIsNone(w.status(tenant).get("writerFence"))
+        if dynamic:
+            prior=load(a,self.f.age[0])
+            updated=dict(changed,plan="plus" if changed["plan"]!="plus" else "pro")
+            @contextmanager
+            def update_open(host,request):
+                self.assertEqual(request["action"],"update-source")
+                proof=cfg.update_source(a,api,self.f.witness_pub,request["challenge"],tenant,
+                    self.f.config_pub,self.f.config_key,self.f.age[0],keys["sync"],request["expectedVersion"],
+                    request["previousDigest"],request["technical"],request["account"],clock=lambda:now)
+                export.clear()
+                export.update(proof["payload"]["refs"])
+                yield proof
+            def update_receive(host,request):
+                self.assertEqual(request["action"],"update-target")
+                with patch.dict(os.environ,env):
+                    return cfg.update_target(b,api,self.f.witness_pub,request["challenge"],tenant,
+                        self.f.config_pub,self.f.age[1],keys["history"],request["sourceProof"],clock=lambda:now)
+            def run_update(account=updated,receive=update_receive):
+                return account_coordinator.update(api,api,host_config,tenant,alias,self.f.witness_pub,
+                    prior["version"],digest(prior),technical,account,clock=lambda:now,
+                    open_source=update_open,receive=receive)
+            def lost_target(host,request):
+                update_receive(host,request)
+                raise RecoveryError("fixture_lost_target_ack")
+            with patch.object(account_coordinator,"host_command",return_value=["ssh"]):
+                with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_ack"):
+                    run_update(receive=lost_target)
+                with self.assertRaisesRegex(RecoveryError,"config_update_retry_conflict"):
+                    run_update(account=changed)
+                outcome=run_update()
+                self.assertEqual(outcome["generation"],3)
+                self.assertEqual(run_update(receive=read_remote),outcome)
+                self.assertEqual(load(b,self.f.age[1])["account"],updated)
+                self.assertEqual(load(a,self.f.age[0]),load(b,self.f.age[1]))
 
     def test_account_schema_rejects_plaintext_and_unsafe_values(self):
         account = self.account()

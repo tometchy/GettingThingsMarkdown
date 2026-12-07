@@ -38,7 +38,7 @@ from stage_mount_guard import verify_pv, verify_target, volume_configuration
 from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
 from witness_client import Client
 from git_integrity import IntegrityError, complete_repo
-from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target, load
+from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target, load, update_context, update_source, update_target
 from recovery_source import make_source, tls_context, verify_bootstrap_source
 
 # Same directories and identity as the existing tenant StatefulSets.
@@ -310,7 +310,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action")=="read")
+                           bound_only=request.get("action") in ("read","update-source","update-target"))
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -431,24 +431,40 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
     """
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
     fields={"tenant","alias","action","challenge"}
+    updating=request.get("action") in ("update-source","update-target")
+    prefix="update" if updating else "bootstrap"
+    source_fields={"technical","account"}|({"expectedVersion","previousDigest"} if updating else set())
     require(request.get("tenant")==tenant and request.get("alias")==alias
-            and request.get("action")==("bootstrap-source" if role=="sync" else "bootstrap-target")
-            and set(request)==fields|({"technical","account"} if role=="sync" else {"sourceProof"}),
+            and request.get("action")==prefix+("-source" if role=="sync" else "-target")
+            and set(request)==fields|(source_fields if role=="sync" else {"sourceProof"}),
             "invalid_account_bootstrap_request")
-    ch, enrolled=bootstrap_guard(witness,witness_public,request["challenge"],tenant,clock)
+    if updating:
+        ch,_,_,roles,guard=update_context(witness,witness_public,request["challenge"],tenant,clock)
+        def enrolled():
+            guard()
+            return witness.call({"action":"status","tenant":tenant})
+    else:
+        ch,enrolled=bootstrap_guard(witness,witness_public,request["challenge"],tenant,clock)
+        roles=bootstrap_trust(enrolled(),ch)
     require(ch["alias"]==alias,"bootstrap_challenge_mismatch")
-    roles=bootstrap_trust(enrolled(),ch)
     replica=existing_identity(key_root,tenant,".pem")
     age=existing_identity(key_root,tenant,".age")
     require(fingerprint(replica,True)==roles[role]["fingerprint"]
             and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
     with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
-                     prepare_volumes=prepare_volumes,enrolled=enrolled) as (volumes,_,check):
+                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=updating) as (volumes,_,check):
         root=Path(volumes[role+"-data"]["mount"])
         repo=root/REPOSITORY[role]
         check_repository(root,repo)
         check()
-        if role=="sync":
+        if updating and role=="sync":
+            proof=update_source(repo,witness,witness_public,request["challenge"],tenant,config_public,
+                config_signing,age,replica,request["expectedVersion"],request["previousDigest"],
+                request["technical"],request["account"],clock=clock)
+        elif updating:
+            proof=update_target(repo,witness,witness_public,request["challenge"],tenant,config_public,
+                age,replica,request["sourceProof"],clock=clock)
+        elif role=="sync":
             proof=bootstrap_source(repo,witness,witness_public,request["challenge"],tenant,
                 config_public,config_signing,age,replica,[v["ageRecipient"] for v in roles.values()],
                 routing_key,request["technical"],request["account"],clock=clock)
@@ -519,8 +535,13 @@ def serve_bootstrap(repo, proof, check, cfg, witness, request, transport):
     # This is the existing upload-pack only server, on the exclusively locked
     # final RW mount (no other writers/admission), not a new resident service.
     # Check the host and witness again for each request and before its final ACK.
-    path,expected=verify_bootstrap_source(repo,witness,transport["witnessPublic"],
-        request["challenge"],cfg["tenant"],proof,readonly=False)
+    if request["action"]=="update-source":
+        # update_source already verified the exact candidate under this same lock.
+        check()
+        path,expected=repo,proof["payload"]["refs"]
+    else:
+        path,expected=verify_bootstrap_source(repo,witness,transport["witnessPublic"],
+            request["challenge"],cfg["tenant"],proof,readonly=False)
     url=urlsplit(cfg["sourceUrl"])
     ch=verify(request["challenge"],transport["witnessPublic"])
     tls=tls_context(transport["tlsCert"],transport["tlsKey"],transport["tlsCa"])
@@ -569,7 +590,7 @@ def main():
             request = decode(raw)
             require(isinstance(request,dict)
                     and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                         request.get("action") in ("bootstrap-source","bootstrap-target","read")))
+                         request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target")))
                     and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                     "invalid_account_host_request")
             check_alias(request["alias"])
@@ -607,7 +628,7 @@ def main():
                         "account_trust_file_on_tenant_volume")
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action")=="read")
+                                  bound_only=request.get("action") in ("read","update-source","update-target"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if request["action"]=="read":

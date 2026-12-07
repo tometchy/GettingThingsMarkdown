@@ -286,6 +286,56 @@ def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_pub
             "recordDigest":watermark["recordDigest"],"activationAllowed":False}
 
 
+def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_version,previous_digest,
+           technical,account,*,clock=time.time,open_source=source_session,receive=call_host_request):
+    """Update an already committed pre-writer account; exact retry, no early ACK."""
+    from tenant_config import validate_account,validate_technical,HASH
+    validate_account(account)
+    validate_technical(technical)
+    require(type(expected_version) is int and expected_version>=1
+            and isinstance(previous_digest,str) and HASH.fullmatch(previous_digest),"config_invalid_expected_version")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    existing_enrollment(status,tenant,alias)
+    watermark=account_watermark(status["accountWatermark"],witness_public,tenant)
+    require(watermark is not None,"account_watermark_missing")
+    def result(record_digest,generation):
+        return {"tenant":tenant,"state":"account_update_anchored","generation":generation,
+                "recordDigest":record_digest,"activationAllowed":False}
+    if watermark["version"]==expected_version+1:
+        record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,receive=receive)
+        require(record["previousConfig"]==previous_digest and record["technical"]==technical
+                and record["account"]==account,"config_update_retry_conflict")
+        return result(digest(record),record["generation"])
+    require(watermark["version"]==expected_version and watermark["recordDigest"]==previous_digest,
+            "config_version_conflict")
+    hosts=enrolled_hosts(status,cfg)
+    challenge=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
+                                "targetRole":None,"targetPvcUid":None,"alias":alias})
+    ch=verify(challenge,witness_public)
+    require(ch.get("purpose")=="account_pre_enrollment" and ch.get("tenant")==tenant
+            and ch.get("alias")==alias and ch.get("generation")==status["generation"]
+            and ch.get("anchorDigest")==status["anchorDigest"]
+            and ch.get("previousRefs")==status["refs"] and ch["issuedUnix"]<=clock()<ch["expiresUnix"],
+            "account_update_challenge_mismatch")
+    base={"tenant":tenant,"alias":alias,"challenge":challenge}
+    with open_source(hosts["sync"],{**base,"action":"update-source","expectedVersion":expected_version,
+                                   "previousDigest":previous_digest,"technical":technical,"account":account}) as first:
+        second=receive(hosts["history"],{**base,"action":"update-target","sourceProof":first})
+    proof=first["payload"]["accountConfig"]
+    require(proof["version"]==expected_version+1 and proof["previousConfig"]==previous_digest
+            and proof["generation"]==ch["generation"]+1,"config_update_source_proof_invalid")
+    anchor=coordinator.call({"action":"anchor","tenant":tenant,"sync":first,"history":second})
+    committed=current(coordinator,witness_public,tenant,include_account_watermark=True)
+    require(verify(anchor,witness_public)==committed[0]
+            and committed[1]["generation"]==ch["generation"]+1
+            and committed[1]["refs"]==first["payload"]["refs"]
+            and committed[1]["accountBootstrapAlias"]==alias
+            and committed[1]["accountWatermark"]["version"]==expected_version+1
+            and committed[1]["accountWatermark"]["recordDigest"]==proof["recordDigest"],
+            "account_update_outcome_uncertain")
+    return result(proof["recordDigest"],committed[1]["generation"])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("inventory","coordinator-inventory","tenant","alias",
@@ -293,8 +343,11 @@ def main():
                   "alias-cert","alias-key","coordinator-cert","coordinator-key"):
         p.add_argument("--"+field,required=True)
     p.add_argument("--apply-development-enrollment",action="store_true",required=True)
-    p.add_argument("--bootstrap-request-stdin",action="store_true",
+    operation=p.add_mutually_exclusive_group()
+    operation.add_argument("--bootstrap-request-stdin",action="store_true",
                    help="Read closed technical/account JSON from stdin; no secret CLI arguments")
+    operation.add_argument("--update-request-stdin",action="store_true",
+                   help="Private expectedVersion/previousDigest/technical/account JSON from stdin")
     p.add_argument("--witness-public")
     a = p.parse_args()
     try:
@@ -314,6 +367,14 @@ def main():
             require(isinstance(request,dict) and set(request)=={"technical","account"},
                     "invalid_account_bootstrap_request")
             result=bootstrap(*args,a.witness_public,request["technical"],request["account"])
+        elif a.update_request_stdin:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"expectedVersion","previousDigest","technical","account"},
+                    "invalid_account_update_request")
+            result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                          request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
         else:
             result=enroll(*args)
         print(json.dumps(result,separators=(",",":")))

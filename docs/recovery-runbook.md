@@ -549,3 +549,8 @@ Koordynator: dotychczasowe argumenty --apply-development-enrollment plus --boots
 ### Committed pre-writer account read / uncertain bootstrap ACK
 
 The existing pinned private host SSH command accepts `{"tenant":"<UUID>","alias":"<opaque alias>","action":"read"}` via the coordinator. Do not run interactively or log stdout: it contains the decrypted account and technical snapshot (not replica private keys). The coordinator compares both records and the signed watermark before returning success. `account_bound_claims_missing`, `account_read_state_changed`, `config_account_watermark_mismatch` or `account_bootstrap_retry_conflict` mean stop and inspect status, exact Git refs, native PVC/LV identity and enrolled public recipients; never recreate a missing volume, reset keys, or release an alias to retry. Reproduce in CI using `tests/integration/tenant-config.py`, `tests/integration/local-lvm-fence-real.py` and `tests/integration/account-allocator-kind.py`.
+
+
+### Private pre-writer account update
+
+The existing coordinator accepts `--update-request-stdin` with closed JSON `expectedVersion`, `previousDigest`, `technical`, `account` from the trusted process only. Do not pass snapshot data in shell arguments, write it to logs or create a third copy. A matching signed challenge permits only the same next candidate; a different request returns `config_update_retry_conflict`/`config_version_conflict`. Retry the identical request after an uncertain ACK. Inspect the signed witness status, exact refs and enrolled public recipients; stop on mismatch, do not reset Git or release the alias. This is not live writer admission or routing. Reproduce in `tests/integration/tenant-config.py`.
