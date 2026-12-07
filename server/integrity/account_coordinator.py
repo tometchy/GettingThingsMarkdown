@@ -18,6 +18,7 @@ import subprocess
 import time
 
 from account_alias import check_alias
+from anchored_git import current
 from account_allocator import reconcile, reservation_guard
 from controller import inventory
 from kube_client import Kube, ApiError
@@ -193,6 +194,50 @@ def enroll(kube, alias_client, coordinator, storage, cfg, tenant, alias,
     return confirmed
 
 
+def enrolled_hosts(status,cfg):
+    claims=status["accountEnrollment"]["allocations"]
+    hosts={role:cfg["hosts"][claims[role]["nodeUid"]] for role in ROLES}
+    require(hosts["sync"]["destination"]!=hosts["history"]["destination"]
+            and hosts["sync"]["identityFile"]!=hosts["history"]["identityFile"],
+            "account_hosts_not_independent")
+    for host in hosts.values():
+        host_command(host)
+    return hosts
+
+
+def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,receive=call_host_request):
+    """Compare independently decrypted snapshots with the same signed watermark."""
+    from tenant_config import validate_account, validate_technical
+    before=current(coordinator,witness_public,tenant,include_account_watermark=True)
+    status=coordinator.call({"action":"status","tenant":tenant})
+    enrollment=existing_enrollment(status,tenant,alias)
+    watermark=before[1]["accountWatermark"]
+    require(enrollment["generation"]==before[1]["generation"] and watermark is not None
+            and before[1]["accountBootstrapAlias"]==alias
+            and status["trustDigest"]==before[1]["trustDigest"],"account_read_state_changed")
+    def bound():
+        state=alias_client.call({"action":"alias-status","alias":alias})
+        require(state.get("tenant")==tenant and state.get("state")=="bound"
+                and state.get("routingAllowed") is False,"account_read_alias_mismatch")
+        return state
+    reservation=bound()
+    hosts=enrolled_hosts(status,cfg)
+    records=[]
+    for role in ROLES:
+        record=receive(hosts[role],{"action":"read","tenant":tenant,"alias":alias})
+        require(isinstance(record,dict) and record.get("tenant")==tenant
+                and record.get("routingAlias")==alias and record.get("version")==watermark["version"]
+                and digest(record)==watermark["recordDigest"],"account_read_watermark_mismatch")
+        validate_account(record["account"])
+        validate_technical(record["technical"])
+        records.append(record)
+    require(records[0]==records[1] and bound()==reservation
+            and current(coordinator,witness_public,tenant,include_account_watermark=True)==before
+            and coordinator.call({"action":"status","tenant":tenant})==status,
+            "account_read_state_changed")
+    return records[0]
+
+
 def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_public,
               technical,account,*,clock=time.time,remote=call_host,
               open_source=source_session,receive=call_host_request):
@@ -203,17 +248,15 @@ def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_pub
     enrolled=enroll(kube,alias_client,coordinator,storage,cfg,tenant,alias,clock=clock,remote=remote)
     if enrolled["state"]!="account_trust_enrolled":
         return enrolled
-    # An already anchored account is not proof that this request's account
-    # payload matches. Do not claim idempotent public registration yet.
-    require(enrolled["generation"]==0,"account_already_anchored_read_required")
+    if enrolled["generation"]>0:
+        record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,receive=receive)
+        require(record["version"]==1 and record["generation"]==1
+                and record["technical"]==technical and record["account"]==account,
+                "account_bootstrap_retry_conflict")
+        return {"tenant":tenant,"state":"account_bootstrap_anchored","generation":1,
+                "recordDigest":digest(record),"activationAllowed":False}
     status=coordinator.call({"action":"status","tenant":tenant})
-    claims=status["accountEnrollment"]["allocations"]
-    hosts={role:cfg["hosts"][claims[role]["nodeUid"]] for role in ROLES}
-    require(hosts["sync"]["destination"]!=hosts["history"]["destination"]
-            and hosts["sync"]["identityFile"]!=hosts["history"]["identityFile"],
-            "account_hosts_not_independent")
-    for host in hosts.values():
-        host_command(host)
+    hosts=enrolled_hosts(status,cfg)
     ch=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
                          "targetRole":None,"targetPvcUid":None,"alias":alias})
     signed=verify(ch,witness_public)

@@ -278,6 +278,18 @@ def main():
                 assert coordinator.enroll(api,witness,enrollment,cfg,coord_cfg,tenant,alias,remote=remote)==answer
                 assert calls==["sync","history"] # lost ACK: status, not new host proofs
                 assert reconcile(False)==result
+                class Bound:
+                    def call(self,request):
+                        return {"tenant":tenant,"state":"bound","expiresUnix":1,"routingAllowed":False}
+                def bound(apply=False):
+                    return coordinator.reconcile(api,Bound(),cfg,CLASS,tenant,alias,
+                        coord_cfg["clouds"],requests,apply=apply,bound_only=True)
+                assert bound()==result
+                try:
+                    bound(True)
+                    raise AssertionError("bound alias allowed allocation")
+                except RecoveryError as exc:
+                    assert str(exc)=="account_bound_allocation_read_only"
             print("PASS: pending alias, final PVCs, actual binder, independent role placement, interrupted retry and writer admission denied; coordinator drives exact bindings and no re-sign after enrollment.")
     finally:
         k("delete","validatingadmissionpolicybinding",*POLICIES,"--ignore-not-found",check=False)

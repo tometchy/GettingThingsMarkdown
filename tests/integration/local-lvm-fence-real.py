@@ -403,6 +403,34 @@ def main():
                     recovered=tenant_config.bootstrap_record(final_mount/"git",manifest,tenant,alias_value,cfg_pub,identity)
                     assert recovered["account"]==account
                     assert first["payload"]["accountConfig"]["recordDigest"]==digest(recovered)
+                    anchor={"schema":1,"kind":"generation","tenant":tenant,"generation":1,
+                            "refsDigest":digest(manifest),"previousDigest":None}
+                    state.update(tenant=tenant,generation=1,refs=manifest,challenge=None,
+                        activationAllowed=False,accountBootstrapAlias=alias_value,
+                        anchor=sign(anchor,key),anchorDigest=digest(anchor),retentionDigest="a"*64,
+                        accountWatermark=sign({"schema":1,"kind":"account_config_watermark",
+                            "tenant":tenant,"version":1,"recordDigest":digest(recovered)},key))
+                    class BoundWitness(BootstrapWitness):
+                        def call(self,request):
+                            if request["action"]=="alias-status":
+                                return {"tenant":tenant,"state":"bound","expiresUnix":now-1,
+                                        "routingAllowed":False}
+                            return super().call(request)
+                    def read_final(cri=Cri()):
+                        with patch.object(account_host,"reconcile",return_value=result), f.host_lock():
+                            return account_host.read_role(NewKube(),BoundWitness(),new_storage,role_cfg,
+                                backend,cri,cfg["machineId"],key_root,
+                                {"tenant":tenant,"alias":alias_value,"action":"read"},cfg_pub,public,
+                                clock=lambda:now)
+                    run("umount",str(final_mount))
+                    assert read_final()==recovered
+                    reject(lambda:read_final(BusyCri()),"account_runtime_writer_present")
+                    original_watermark=state["accountWatermark"]
+                    state["accountWatermark"]=sign({"schema":1,"kind":"account_config_watermark",
+                            "tenant":tenant,"version":1,"recordDigest":"0"*64},key)
+                    reject(read_final,"config_account_watermark_mismatch")
+                    state["accountWatermark"]=original_watermark
+                    assert refs(final_mount/"git")==manifest
                     assert all(p.stat().st_uid==1000 for p in (final_mount/"git").rglob("*"))
                     reject(prepare_sign,"account_volume_not_empty")
                     print("PASS: actual final LV remount, enrolled role-local Git/age bootstrap, exact retry, no key regeneration or substituted PVC/CRI writer.",flush=True)

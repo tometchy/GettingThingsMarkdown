@@ -529,6 +529,24 @@ class Tests(unittest.TestCase):
             return cfg.load(repo, api, self.f.witness_pub, tenant, self.f.config_pub, key)
         self.assertEqual(load(a, self.f.age[0])["account"], account)
         self.assertEqual(load(b, self.f.age[1])["routingAlias"], alias)
+        if dynamic:
+            def read_remote(host,request):
+                self.assertEqual(request,{"tenant":tenant,"alias":alias,"action":"read"})
+                return load(a,self.f.age[0]) if host["destination"]=="root@sync.invalid" else load(b,self.f.age[1])
+            with patch.object(account_coordinator,"host_command",return_value=["ssh"]):
+                self.assertEqual(account_coordinator.read_account(api,api,host_config,tenant,alias,
+                    self.f.witness_pub,receive=read_remote),load(a,self.f.age[0]))
+                with self.assertRaisesRegex(RecoveryError,"account_read_watermark_mismatch"):
+                    account_coordinator.read_account(api,api,host_config,tenant,alias,self.f.witness_pub,
+                        receive=lambda host,req: dict(read_remote(host,req),version=2))
+                enrolled=account_coordinator.existing_enrollment(w.status(tenant),tenant,alias)
+                with patch.object(account_coordinator,"enroll",return_value=enrolled):
+                    self.assertEqual(account_coordinator.bootstrap(None,api,api,None,host_config,tenant,alias,
+                        self.f.witness_pub,technical,account,receive=read_remote),outcome)
+                    with self.assertRaisesRegex(RecoveryError,"account_bootstrap_retry_conflict"):
+                        account_coordinator.bootstrap(None,api,api,None,host_config,tenant,alias,
+                            self.f.witness_pub,dict(technical,historyPasswords={
+                                "archive":"z"*32,"sync":"b"*32,"reader":"c"*32}),account,receive=read_remote)
         now += 901  # Alias reservation deadline must not invalidate committed account.
         self.assertEqual(status(w, alias)["state"], "bound")
         with self.assertRaisesRegex(RecoveryError, "account_(pre_enrollment|enrollment)_requires_alias_challenge"):

@@ -27,7 +27,7 @@ from account_allocator import ROLES, reconcile, reservation_guard
 from account_alias import check_alias
 from account_volume import prepare_volume
 from recovery_binding import size
-from anchored_git import command, git
+from anchored_git import command, git, current
 from controller import inventory
 from host_runtime_fence import Cri, CID
 from kube_client import ApiError, Kube
@@ -38,7 +38,7 @@ from stage_mount_guard import verify_pv, verify_target, volume_configuration
 from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
 from witness_client import Client
 from git_integrity import IntegrityError, complete_repo
-from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target
+from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target, load
 from recovery_source import make_source, tls_context, verify_bootstrap_source
 
 # Same directories and identity as the existing tenant StatefulSets.
@@ -158,9 +158,10 @@ def prepare_repository(root, role, check):
 
 @contextmanager
 def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
-                *, clock=time.time, prepare_volumes=False, enrolled=None):
+                *, clock=time.time, prepare_volumes=False, enrolled=None, bound_only=False):
     """The same native allocation/mount checks and pinned FDs for enrollment and Git."""
 
+    require(not bound_only or enrolled is not None, "account_bound_requires_enrollment")
     require(isinstance(cfg, dict) and set(cfg) == {"tenant", "alias", "role", "storageClass",
             "clouds", "requests", "volumes", "sourceUrl"}, "invalid_account_host_inventory")
     tenant, alias, role = cfg["tenant"], cfg["alias"], cfg["role"]
@@ -192,15 +193,15 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
     cloud = cfg["clouds"][role]
     node = storage[1].get(volumes[primary]["nodeName"])
     require(node and node["cloud"] == cloud, "account_host_node_mismatch")
-    initial = reservation_guard(witness, tenant, alias, clock())
+    initial = reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only)
     enrollment = enrolled() if enrolled else None
 
     def check_allocation():
         result = reconcile(kube, witness, storage, cfg["storageClass"], tenant, alias,
-                           cfg["clouds"], cfg["requests"], apply=False, clock=clock)
+                           cfg["clouds"], cfg["requests"], apply=False, clock=clock, bound_only=bound_only)
         require(result["state"] == "allocated" and not result["activationAllowed"],
                 "account_final_allocation_not_verified")
-        require(reservation_guard(witness, tenant, alias, clock()) == initial,
+        require(reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only) == initial,
                 "account_reservation_changed_during_allocation")
         runtime_empty(cri, tenant)
         if enrolled:
@@ -308,7 +309,8 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             and not u.query and not u.fragment and u.path.endswith("/repo.git"),
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
-                           pool["clouds"],pool["requests"],apply=False,clock=clock)
+                           pool["clouds"],pool["requests"],apply=False,clock=clock,
+                           bound_only=request.get("action")=="read")
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -459,6 +461,39 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         check()
 
 
+def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+              config_public,witness_public,*,clock=time.time,prepare_volumes=True):
+    """Private SSH read of the exact committed pre-writer snapshot on one role."""
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    require(request=={"tenant":tenant,"alias":alias,"action":"read"},
+            "invalid_account_read_request")
+    anchored=current(witness,witness_public,tenant,include_account_watermark=True)
+    require(anchored[1]["accountBootstrapAlias"]==alias,"account_read_alias_mismatch")
+    def enrolled():
+        state=witness.call({"action":"status","tenant":tenant})
+        require(state.get("tenant")==tenant and state.get("writerFence") is None
+                and state.get("activationAllowed") is False
+                and state.get("accountBootstrapAlias")==alias
+                and current(witness,witness_public,tenant,include_account_watermark=True)==anchored,
+                "account_read_state_changed")
+        return state
+    roles=bootstrap_trust(enrolled(),{"tenant":tenant,"alias":alias})
+    replica=existing_identity(key_root,tenant,".pem")
+    age=existing_identity(key_root,tenant,".age")
+    require(fingerprint(replica,True)==roles[role]["fingerprint"]
+            and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+    with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
+                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=True) as (volumes,_,check):
+        root=Path(volumes[role+"-data"]["mount"])
+        repo=root/REPOSITORY[role]
+        check_repository(root,repo)
+        record=load(repo,witness,witness_public,tenant,config_public,age)
+        require(record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+                "bootstrap_enrolled_recipients_mismatch")
+        check()
+    return record
+
+
 def host_file(value, *, private=False):
     p=trusted_file(value)
     require(p.is_absolute() and p==p.resolve(strict=True)
@@ -534,7 +569,7 @@ def main():
             request = decode(raw)
             require(isinstance(request,dict)
                     and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                         request.get("action") in ("bootstrap-source","bootstrap-target")))
+                         request.get("action") in ("bootstrap-source","bootstrap-target","read")))
                     and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                     "invalid_account_host_request")
             check_alias(request["alias"])
@@ -571,9 +606,16 @@ def main():
                             and Path(v["mount"]) not in key_root.parents for v in cfg["volumes"].values()),
                         "account_trust_file_on_tenant_volume")
                 runtime_empty(cri,cfg["tenant"])
-                reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time())
+                reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
+                                  bound_only=request.get("action")=="read")
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
+                    if request["action"]=="read":
+                        record=read_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
+                                         transport["configPublic"],transport["witnessPublic"])
+                        # Private pinned SSH stdout only; never log this snapshot.
+                        print(json.dumps(record,separators=(",",":")),flush=True)
+                        return 0
                     if cfg["role"]=="history":
                         for name in ("GIT_SSL_CAPATH","GIT_ASKPASS"):
                             os.environ.pop(name,None)

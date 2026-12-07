@@ -56,8 +56,12 @@ def namespace_guard(api, tenant, alias):
     return m["uid"]
 
 
-def reservation_guard(witness, tenant, alias, now):
+def reservation_guard(witness, tenant, alias, now, *, bound_only=False):
     state = witness.call({"action": "alias-status", "alias": alias})
+    if bound_only:
+        require(state.get("tenant") == tenant and state.get("state") == "bound"
+                and state.get("routingAllowed") is False, "account_allocation_alias_not_bound")
+        return state
     require(state.get("tenant") == tenant and state.get("state") == "pending"
             and type(state.get("expiresUnix")) is int and now < state["expiresUnix"],
             "account_allocation_reservation_not_pending")
@@ -160,7 +164,8 @@ def choose(choices, config):
 
 
 def reconcile(api, witness, config, storage_class, tenant, alias, clouds, requests,
-              *, apply=False, clock=time.time):
+              *, apply=False, clock=time.time, bound_only=False):
+    require(not (apply and bound_only), "account_bound_allocation_read_only")
     require(isinstance(tenant, str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
     check_alias(alias)
     require(set(clouds) == {"sync", "history"} and all(name(c) for c in clouds.values())
@@ -172,13 +177,15 @@ def reconcile(api, witness, config, storage_class, tenant, alias, clouds, reques
     sc = api.get("/apis/storage.k8s.io/v1/storageclasses/" + storage_class)
     require(sc.get("provisioner") == "kubernetes.io/no-provisioner"
             and sc.get("volumeBindingMode") == "Immediate", "account_class_must_be_static_immediate")
-    initial = reservation_guard(witness, tenant, alias, clock())
+    initial = reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only)
     ns_path = "/api/v1/namespaces/" + tenant
     claim_base = ns_path + "/persistentvolumeclaims"
     ns = optional(api, ns_path)
     ns_uid = namespace_guard(api, tenant, alias) if ns is not None else None
     actual = ({ident(c): c for c in api.list(claim_base)} if ns_uid else {})
     require(set(actual) <= set(requests), "unexpected_account_claim")
+    if bound_only:
+        require(ns_uid is not None and set(actual) == set(requests), "account_bound_claims_missing")
     volumes = list(api.list("/api/v1/persistentvolumes"))
     by_name = {ident(v): v for v in volumes}
     health = health_view(api, config[1], clock())
@@ -205,7 +212,7 @@ def reconcile(api, witness, config, storage_class, tenant, alias, clouds, reques
     if not apply and set(actual) != set(requests):
         return result("allocation_required", candidatePVs={c: ident(v) for c, v in selected.items()})
     def guard():
-        require(reservation_guard(witness, tenant, alias, clock()) == initial,
+        require(reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only) == initial,
                 "account_reservation_changed_during_allocation")
         if ns_uid is not None:
             require(namespace_guard(api, tenant, alias) == ns_uid, "account_namespace_changed")
