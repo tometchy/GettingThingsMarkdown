@@ -12,7 +12,7 @@ import struct
 import time
 
 from git_integrity import OID, refs, scan, complete_repo, git as transfer_git
-from recovery_crypto import canonical, decode, digest, fingerprint, public_der, sign, verify
+from recovery_crypto import canonical, decode, digest, fingerprint, public_der, sign, verify, age_recipient, valid_age_recipient
 from recovery_witness import require, REQUIRED, ROLES, refmap, verify_scan_evidence
 from account_alias import check_alias, derive_alias
 from anchored_git import (command, git, MAIN, TENANT, current, anchored_manifest,
@@ -175,7 +175,7 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
                 and HASH.fullmatch(record["previousConfig"])), "config_invalid_version_link")
     recipients = record["recipients"]
     require(isinstance(recipients, list) and len(recipients) == 2
-            and all(isinstance(x, str) and re.fullmatch(r"age1[0-9a-z]{58}", x) for x in recipients)
+            and all(valid_age_recipient(x) for x in recipients)
             and recipients == sorted(set(recipients)), "config_invalid_recipients")
     if check_previous and previous is not None:
         # Validate the immediately preceding signed record, not just the
@@ -393,7 +393,9 @@ def account_update_target(repo, api, witness_public, tenant, config_public, age_
     require(state.get("writerFence") is None and state.get("accountBootstrapAlias") is not None
             and state["trustDigest"] == snap["trustDigest"], "config_pre_writer_required")
     ch = {"tenant": tenant, "alias": snap["accountBootstrapAlias"]}
-    source = bootstrap_trust(state, ch)["sync"]["sourceUrl"]
+    roles = bootstrap_trust(state, ch)
+    require(age_recipient(age_key) == roles["history"]["ageRecipient"], "bootstrap_role_age_mismatch")
+    source = roles["sync"]["sourceUrl"]
     url = urlsplit(source)
     require(url.scheme == "https" and url.hostname and not url.username and not url.password
             and not url.query and not url.fragment and url.path.endswith("/repo.git"),
@@ -508,7 +510,7 @@ def prepare_bootstrap(repo, ch, check, config_public, config_signing, age_key,
     return {"refs": manifest, "recordDigest": digest(record)}
 
 
-def receive_bootstrap(repo, source, ch, check, review, config_public, age_key):
+def receive_bootstrap(repo, source, ch, check, review, config_public, age_key, *, recipients=None):
     """Fetch and verify only on the receiving replica, before publishing any refs.
 
     The caller supplies the source from authenticated enrollment or the local
@@ -526,6 +528,8 @@ def receive_bootstrap(repo, source, ch, check, review, config_public, age_key):
         record = bootstrap_record(repo, manifest, ch["tenant"], ch["alias"],
                                   config_public, age_key)
         require(digest(record) == review["recordDigest"], "bootstrap_replica_record_mismatch")
+        require(recipients is None or record["recipients"] == sorted(recipients),
+                "bootstrap_enrolled_recipients_mismatch")
 
     check()
     if not before:
@@ -557,10 +561,14 @@ def bootstrap_trust(state, ch):
                 and value["alias"] == ch["alias"], "bootstrap_enrollment_mismatch")
         key = public_der(base64.b64decode(value["publicKeyDer"], validate=True))
         roles[role] = {"cloud": value["cloud"], "sourceUrl": value["sourceUrl"],
-                       "publicKey": key, "fingerprint": fingerprint(key)}
+                       "publicKey": key, "fingerprint": fingerprint(key),
+                       "ageRecipient": value.get("ageRecipient")}
     require(digest({r: {k: v[k] for k in ("cloud", "sourceUrl", "fingerprint")}
                     for r, v in roles.items()}) == state["trustDigest"],
             "bootstrap_enrollment_mismatch")
+    recipients = [entry["ageRecipient"] for entry in roles.values()]
+    require(all(valid_age_recipient(x) for x in recipients) and len(set(recipients)) == 2,
+            "bootstrap_enrolled_recipients_mismatch")
     return roles
 
 
@@ -570,8 +578,12 @@ def bootstrap_source(repo, api, witness_public, challenge, tenant, config_public
     """Role A only: stage, independently decrypt and sign the existing scan proof."""
     from replica_evidence import attest
     ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
-    entry = bootstrap_trust(check(), ch)["sync"]
+    roles = bootstrap_trust(check(), ch)
+    entry = roles["sync"]
     require(fingerprint(replica_key, True) == entry["fingerprint"], "bootstrap_role_key_mismatch")
+    require(age_recipient(age_key) == entry["ageRecipient"], "bootstrap_role_age_mismatch")
+    require(sorted(recipients) == sorted(v["ageRecipient"] for v in roles.values()),
+            "bootstrap_enrolled_recipients_mismatch")
     review = prepare_bootstrap(repo, ch, check, config_public, config_signing, age_key,
                               recipients, routing_key, technical, account)
     proof = attest(repo, challenge, witness_public, replica_key, tenant, "sync", entry["cloud"],
@@ -606,8 +618,10 @@ def bootstrap_target(repo, api, witness_public, challenge, tenant, config_public
     from replica_evidence import attest
     ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
     state = check()
-    entry = bootstrap_trust(state, ch)["history"]
+    roles = bootstrap_trust(state, ch)
+    entry = roles["history"]
     require(fingerprint(replica_key, True) == entry["fingerprint"], "bootstrap_role_key_mismatch")
+    require(age_recipient(age_key) == entry["ageRecipient"], "bootstrap_role_age_mismatch")
     source, review = bootstrap_source_review(state, ch, source_proof, clock)
     url = urlsplit(source)
     require(url.scheme == "https" and url.hostname and not url.username and not url.password
@@ -620,7 +634,8 @@ def bootstrap_target(repo, api, witness_public, challenge, tenant, config_public
                 and latest["trustDigest"] == state["trustDigest"], "bootstrap_enrollment_changed")
         return True
 
-    receive_bootstrap(repo, source, ch, guard, review, config_public, age_key)
+    receive_bootstrap(repo, source, ch, guard, review, config_public, age_key,
+                      recipients=[v["ageRecipient"] for v in roles.values()])
     proof = attest(repo, challenge, witness_public, replica_key, tenant, "history", entry["cloud"],
                    clock, 120, config_public=config_public, age_key=age_key)
     require(proof["payload"]["refs"] == review["refs"]

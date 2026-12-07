@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -74,6 +75,22 @@ def public_der(key, private=False):
     if len(der) != 44 or not der.startswith(PREFIX):
         raise RecoveryError("expected_ed25519_key")
     return der
+
+
+def valid_age_recipient(value):
+    return isinstance(value, str) and re.fullmatch(r"age1[0-9a-z]{58}", value) is not None
+
+
+def age_recipient(identity):
+    """Derive exactly one public X25519 recipient without exposing the identity."""
+    try:
+        value = subprocess.check_output(["age-keygen", "-y", str(identity)],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).decode("ascii").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise RecoveryError("account_age_identity_invalid") from exc
+    if not valid_age_recipient(value):
+        raise RecoveryError("account_age_identity_invalid")
+    return value
 
 
 def fingerprint(key, private=False):

@@ -116,7 +116,10 @@ jobs:
       - name: Verify independent witness watermark fault handling
         run: python3 tests/integration/witness-watermark.py
       - name: Verify real three-member etcd witness quorum
-        run: bash tests/integration/witness-etcd.sh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+          bash tests/integration/witness-etcd.sh
       - name: Test storage-health Prometheus alert rules
         run: |
           docker run --rm -v "$PWD/infrastructure/storage-health:/rules:ro" \

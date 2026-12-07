@@ -377,6 +377,7 @@ class Tests(unittest.TestCase):
                 "alias": alias, "role": r, "cloud": r, "pvcUid": r + "-pvc", "nodeUid": r + "-node",
                 "publicKeyDer": base64.b64encode(public_der(roles[r]["publicKey"])).decode(),
                 "sourceUrl": authority_config[r]["sourceUrlTemplate"].replace("{tenant}", tenant),
+                "ageRecipient": self.f.recipients[0 if r == "sync" else 1],
                 "issuedUnix": now, "emptyBareGit": True, "writersAbsent": True}
                 for r in roles}
             def request(values, *, wrong_signer=False):
@@ -387,6 +388,8 @@ class Tests(unittest.TestCase):
                 api.call(request(claims, wrong_signer=True))
             for bad in (dict(claims["history"], pvcUid=claims["sync"]["pvcUid"]),
                         dict(claims["history"], publicKeyDer=claims["sync"]["publicKeyDer"]),
+                        dict(claims["history"], ageRecipient=claims["sync"]["ageRecipient"]),
+                        dict(claims["history"], ageRecipient="not-an-age-recipient"),
                         dict(claims["history"], sourceUrl="https://attacker.example.test/repo.git"),
                         dict(claims["history"], alias="e-" + "a" * 52),
                         dict(claims["history"], issuedUnix=now - 901),
@@ -424,12 +427,16 @@ class Tests(unittest.TestCase):
                        self.f.config_pub, self.f.config_key, self.f.age[0], key,
                        self.f.recipients, routing_key, technical, state, clock=lambda: now)
         if dynamic:
-            def source_proof(key=keys["sync"]):
+            def source_proof(key=keys["sync"], age_key=self.f.age[0], recipients=self.f.recipients):
                 return cfg.bootstrap_source(a, api, self.f.witness_pub, ch, tenant,
-                    self.f.config_pub, self.f.config_key, self.f.age[0], key,
-                    self.f.recipients, routing_key, technical, account, clock=lambda: now)
+                    self.f.config_pub, self.f.config_key, age_key, key,
+                    recipients, routing_key, technical, account, clock=lambda: now)
             with self.assertRaisesRegex(RecoveryError, "bootstrap_role_key_mismatch"):
                 source_proof(keys["history"])
+            with self.assertRaisesRegex(RecoveryError, "bootstrap_role_age_mismatch"):
+                source_proof(age_key=self.f.age[1])
+            with self.assertRaisesRegex(RecoveryError, "bootstrap_enrolled_recipients_mismatch"):
+                source_proof(recipients=[self.f.recipients[0], run("age-keygen", "-y", str(self.f.age[2])).decode().strip()])
             self.assertEqual(refs(a), {})
             proof = source_proof()
             with self.assertRaisesRegex(RecoveryError, "source_mount_not_readonly"):

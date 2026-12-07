@@ -22,7 +22,7 @@ import stage_mount_guard as stage_guard
 import stage_runner
 import account_host
 from account_alias import derive_alias
-from recovery_crypto import verify
+from recovery_crypto import verify, age_recipient
 import shutil
 import sync_startup
 from controller import inventory as storage_inventory
@@ -232,15 +232,19 @@ def main():
             host_result = {"state":"allocated","activationAllowed":False,
                            "bindings":{"sync-data":{"pvcUid":live_pvc,"pvUid":live_cfg["pvUid"],
                                       "nodeUid":node_uid,"cloud":"a"}}}
+            fixture_age = Path(tempfile.mkdtemp(prefix="gtmd-account-age-",dir="/run"))
+            fixture_age.chmod(0o700)
+            self_age = account_host.local_age_recipient(fixture_age,tenant)
             def account_sign(cri=Cri(),config=host_cfg):
                 with patch.object(account_host,"reconcile",return_value=host_result):
                     return account_host.enroll_role(PairKube(),AccountWitness(),storage,config,
-                        backend,cri,cfg["machineId"],key,replica_pub,clock=lambda:now)
+                        backend,cri,cfg["machineId"],key,replica_pub,age_public=self_age,clock=lambda:now)
             proof=account_sign()
             claim=verify(proof,public)
             assert claim["kind"]=="account_repo_allocation" and claim["emptyBareGit"]
             assert claim["writersAbsent"] and claim["pvcUid"]==live_pvc and claim["nodeUid"]==node_uid
             assert claim["role"]=="sync" and claim["alias"]==alias_value
+            assert claim["ageRecipient"]==self_age
             repo=live_mount/"git"
             assert run("git","--git-dir="+str(repo),"rev-parse","--is-bare-repository").stdout.strip()==b"true"
             assert repo.stat().st_uid==1000
@@ -257,6 +261,7 @@ def main():
             # Clean only the fixture repo so the existing paired tests keep
             # their fresh live volume semantics.
             shutil.rmtree(repo)
+            shutil.rmtree(fixture_age)
             print("PASS: actual final bare Git on LVM and host authority signature; dirty repo, CRI and binding rejected.",flush=True)
             # Same signer now creates the exact final LV, filesystem and mount
             # from a trusted empty PV slot, and retries without reformatting.
@@ -274,6 +279,19 @@ def main():
                 private.chmod(0o644)
                 reject(lambda:account_host.local_replica_public(key_root,tenant),"insecure_account_replica_key")
                 private.chmod(0o600)
+                recipient=account_host.local_age_recipient(key_root,tenant)
+                identity=key_root/(tenant+".age")
+                before_age=identity.read_bytes()
+                assert identity.stat().st_mode & 0o777 == 0o600
+                assert account_host.local_age_recipient(key_root,tenant)==recipient==age_recipient(identity)
+                assert identity.read_bytes()==before_age
+                identity.chmod(0o644)
+                reject(lambda:account_host.local_age_recipient(key_root,tenant),"insecure_account_age_identity")
+                identity.chmod(0o600)
+                encrypted=run("age","-r",recipient,"/dev/null").stdout
+                result=subprocess.run(["age","-d","-i",str(identity)],input=encrypted,
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True,timeout=30)
+                assert result.stdout==b""
                 new_pvc=uid()
                 new_cfg={**host_cfg["volumes"]["sync-data"],"pvName":"ci-new",
                          "pvUid":uid(),"pvcUid":new_pvc,"mount":str(final_mount),"lvUuid":None}
@@ -293,7 +311,8 @@ def main():
                     with patch.object(account_host,"reconcile",return_value=result):
                         return account_host.enroll_role(NewKube(),AccountWitness(),new_storage,
                             {**host_cfg,"volumes":{"sync-data":config}},backend,cri,
-                            cfg["machineId"],key,local_public,clock=lambda:now,prepare_volumes=True)
+                            cfg["machineId"],key,local_public,age_public=recipient,
+                            clock=lambda:now,prepare_volumes=True)
                 try:
                     reject(lambda:prepare_sign({**new_cfg,"vgUuid":"000000-0000-0000-0000-0000-0000-000000"}),
                            "account_pool_vg_mismatch")
@@ -301,6 +320,7 @@ def main():
                     assert not (Path("/dev")/vg/("pvc-"+new_pvc)).exists()
                     created=prepare_sign()
                     assert verify(created,public)["pvcUid"]==new_pvc
+                    assert verify(created,public)["ageRecipient"]==recipient
                     assert (final_mount/"git"/"HEAD").read_bytes()==b"ref: refs/heads/main\n"
                     assert prepare_sign()==created
                     created_lv=lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]

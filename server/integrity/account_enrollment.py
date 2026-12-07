@@ -9,7 +9,7 @@ import hashlib
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from recovery_crypto import canonical, decode, digest, fingerprint, public_der, read, sign, verify
+from recovery_crypto import canonical, decode, digest, fingerprint, public_der, read, sign, verify, valid_age_recipient
 from recovery_witness import TENANT, ROLES, identifier, require
 from account_alias import check_alias, status, store_for, RESERVATION_SECONDS
 
@@ -49,18 +49,19 @@ def entries(w, tenant, alias, claims):
     """Validate public trust and allocation bindings, without persisting keys on disk."""
     require(isinstance(claims, dict) and set(claims) == set(ROLES),
             "invalid_account_allocation_pair")
-    result, fps, pvcs, nodes = {}, {fingerprint(w.key, True)}, set(), set()
+    result, fps, pvcs, nodes, recipients = {}, {fingerprint(w.key, True)}, set(), set(), set()
     fps.update(x["fingerprint"] for x in w.account_authorities.values())
     for role, p in claims.items():
         authority = w.account_authorities[role]
         require(isinstance(p, dict) and set(p) == {"schema", "kind", "tenant", "alias", "role",
-                "cloud", "pvcUid", "nodeUid", "publicKeyDer", "sourceUrl", "issuedUnix",
+                "cloud", "pvcUid", "nodeUid", "publicKeyDer", "sourceUrl", "ageRecipient", "issuedUnix",
                 "emptyBareGit", "writersAbsent"}
                 and type(p["schema"]) is int and p["schema"] == 1
                 and p["kind"] == "account_repo_allocation" and p["tenant"] == tenant
                 and p["alias"] == alias and p["role"] == role and p["cloud"] == authority["cloud"]
                 and p["sourceUrl"] == authority["sourceUrlTemplate"].replace("{tenant}", tenant)
                 and identifier(p["pvcUid"]) and identifier(p["nodeUid"])
+                and valid_age_recipient(p["ageRecipient"])
                 and p["emptyBareGit"] is True and p["writersAbsent"] is True
                 and type(p["issuedUnix"]) is int and p["issuedUnix"] > 0,
                 "invalid_account_allocation")
@@ -71,11 +72,13 @@ def entries(w, tenant, alias, claims):
         except (ValueError, TypeError):
             require(False, "invalid_account_replica_key")
         fp = hashlib.sha256(der).hexdigest()
-        require(fp not in fps and p["pvcUid"] not in pvcs and p["nodeUid"] not in nodes,
+        require(fp not in fps and p["pvcUid"] not in pvcs and p["nodeUid"] not in nodes
+                and p["ageRecipient"] not in recipients,
                 "account_allocations_not_independent")
         fps.add(fp)
         pvcs.add(p["pvcUid"])
         nodes.add(p["nodeUid"])
+        recipients.add(p["ageRecipient"])
         result[role] = {"cloud": p["cloud"], "publicKey": der, "fingerprint": fp,
                         "sourceUrl": p["sourceUrl"]}
     return result

@@ -30,7 +30,7 @@ from controller import inventory
 from host_runtime_fence import Cri, CID
 from kube_client import ApiError, Kube
 from local_lvm_fence import Lvm, host_lock
-from recovery_crypto import RecoveryError, decode, public_der, read, sign
+from recovery_crypto import RecoveryError, age_recipient, valid_age_recipient, decode, public_der, read, sign
 from recovery_witness import require, TENANT
 from stage_mount_guard import verify_pv, verify_target, volume_configuration
 from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
@@ -148,7 +148,7 @@ def prepare_repository(root, role, check):
 
 
 def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key, replica_public,
-                *, clock=time.time, prepare_volumes=False):
+                *, age_public, clock=time.time, prepare_volumes=False):
     require(isinstance(cfg, dict) and set(cfg) == {"tenant", "alias", "role", "storageClass",
             "clouds", "requests", "volumes", "sourceUrl"}, "invalid_account_host_inventory")
     tenant, alias, role = cfg["tenant"], cfg["alias"], cfg["role"]
@@ -177,6 +177,7 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
     require(u.scheme == "https" and u.hostname and not u.username and not u.password
             and not u.query and not u.fragment and u.path.endswith("/repo.git"),
             "invalid_account_source_url")
+    require(valid_age_recipient(age_public), "invalid_account_age_recipient")
     replica = public_der(replica_public)
     require(replica != public_der(authority_key, True), "account_authority_is_replica_key")
     cloud = cfg["clouds"][role]
@@ -240,7 +241,7 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
         payload = {"schema":1, "kind":"account_repo_allocation", "tenant":tenant, "alias":alias,
                    "role":role, "cloud":cloud, "pvcUid":volumes[primary]["pvcUid"],
                    "nodeUid":node["uid"], "publicKeyDer":base64.b64encode(replica).decode(),
-                   "sourceUrl":cfg["sourceUrl"], "issuedUnix":int(clock()),
+                   "sourceUrl":cfg["sourceUrl"], "ageRecipient":age_public, "issuedUnix":int(clock()),
                    "emptyBareGit":True, "writersAbsent":True}
         proof = sign(payload, authority_key)
         require(check() == observed, "account_host_binding_changed")
@@ -306,27 +307,21 @@ def trusted_key_root(value):
     return p
 
 
-def local_replica_public(root,tenant):
-    """Create one local Ed25519 identity once, atomically, outside the PVC.
-
-    The fixed root-owned host command may create the private key for its
-    own role; only its public DER is passed to the allocation signer.
-    Never overwrite an existing identity or transmit the private key.
-    """
+def local_identity(root, tenant, suffix, generator, validate, reason):
+    """Publish a validated local identity once; never overwrite existing keys."""
     require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
     root=trusted_key_root(root)
-    target=root/(tenant+".pem")
+    target=root/(tenant+suffix)
     if not target.exists() and not target.is_symlink():
-        with tempfile.NamedTemporaryFile(dir=root,prefix=".replica-",delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(dir=root,prefix=".identity-",delete=False) as tmp:
             path=Path(tmp.name)
             try:
-                result=subprocess.run(["openssl","genpkey","-algorithm","ED25519"],
-                    stdin=subprocess.DEVNULL,stdout=tmp,stderr=subprocess.DEVNULL,
-                    env={"PATH":os.defpath,"LC_ALL":"C"},timeout=30)
-                require(result.returncode==0,"account_replica_key_generation_failed")
+                result=subprocess.run(generator, stdin=subprocess.DEVNULL,stdout=tmp,
+                    stderr=subprocess.DEVNULL,env={"PATH":os.defpath,"LC_ALL":"C"},timeout=30)
+                require(result.returncode==0,reason)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-                public_der(path,True)
+                validate(path)
                 os.link(path,target,follow_symlinks=False)
                 fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
                 try:
@@ -336,9 +331,19 @@ def local_replica_public(root,tenant):
             finally:
                 path.unlink()
     p=trusted_file(target)
-    require(p.stat().st_nlink==1 and not p.stat().st_mode&0o077,
-            "insecure_account_replica_key")
-    return public_der(p,True)
+    require(p.stat().st_nlink==1 and not p.stat().st_mode&0o077,reason)
+    return validate(p)
+
+
+def local_replica_public(root,tenant):
+    return local_identity(root,tenant,".pem",["openssl","genpkey","-algorithm","ED25519"],
+                          lambda p:public_der(p,True),"insecure_account_replica_key")
+
+
+def local_age_recipient(root,tenant):
+    # Separate native X25519 identity; only its public recipient is returned.
+    return local_identity(root,tenant,".age",["age-keygen"],age_recipient,
+                          "insecure_account_age_identity")
 
 
 def main():
@@ -353,6 +358,7 @@ def main():
     public = p.add_mutually_exclusive_group(required=True)
     public.add_argument("--replica-public")
     public.add_argument("--replica-key-root")
+    p.add_argument("--age-recipient", help="Public recipient for explicit development fixture only")
     p.add_argument("--prepare-development-volumes", action="store_true")
     p.add_argument("--apply-development-enrollment", action="store_true", required=True)
     a = p.parse_args()
@@ -360,7 +366,7 @@ def main():
         require(os.geteuid() == 0, "trusted_host_root_required")
         request = None
         if a.pool_inventory:
-            require(a.replica_key_root is not None and a.prepare_development_volumes,
+            require(a.replica_key_root is not None and a.prepare_development_volumes and a.age_recipient is None,
                     "account_pool_requires_local_key_root_and_preparation")
             raw=sys.stdin.buffer.read(4097)
             require(len(raw)<=4096,"invalid_account_host_request")
@@ -371,7 +377,8 @@ def main():
             check_alias(request["alias"])
             key_root=trusted_key_root(a.replica_key_root)
         else:
-            require(a.replica_public is not None, "account_host_public_file_required")
+            require(a.replica_public is not None and valid_age_recipient(a.age_recipient),
+                    "account_host_public_file_required")
         paths = (a.inventory,a.pool_inventory or a.host_inventory,a.authority_key,a.kube_ca,
                  a.kube_token,a.witness_ca,a.witness_cert,a.witness_key)
         if a.replica_public:
@@ -400,10 +407,13 @@ def main():
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time())
                 replica_public=local_replica_public(key_root,cfg["tenant"])
+                age_public=local_age_recipient(key_root,cfg["tenant"])
             else:
                 replica_public=a.replica_public
+                age_public=a.age_recipient
             proof = enroll_role(kube,witness,storage,cfg,Lvm(),cri,machine,
-                a.authority_key,replica_public,prepare_volumes=a.prepare_development_volumes)
+                a.authority_key,replica_public,age_public=age_public,
+                prepare_volumes=a.prepare_development_volumes)
         print(json.dumps(proof, separators=(",",":")))
     except (RecoveryError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
             RuntimeError,subprocess.SubprocessError) as exc:

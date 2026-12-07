@@ -140,11 +140,14 @@ def main():
         for r in ("sync","history"):
             key=root/(r+"-tenant.key")
             subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],check=True)
+            age_key=root/(r+"-tenant.age")
+            subprocess.run(["age-keygen","-o",str(age_key)],check=True,stderr=subprocess.DEVNULL)
+            recipient=subprocess.check_output(["age-keygen","-y",str(age_key)]).decode().strip()
             proofs[r]=sign({"schema":1,"kind":"account_repo_allocation","tenant":dynamic_tenant,
                 "alias":dynamic_alias,"role":r,"cloud":r,"pvcUid":r+"-data","nodeUid":r+"-node",
                 "publicKeyDer":base64.b64encode(public_der(key,True)).decode(),
                 "sourceUrl":trusted[r]["sourceUrlTemplate"].replace("{tenant}",dynamic_tenant),
-                "issuedUnix":now[0],"emptyBareGit":True,"writersAbsent":True},keys[r][0])
+                "ageRecipient":recipient,"issuedUnix":now[0],"emptyBareGit":True,"writersAbsent":True},keys[r][0])
         request={"action":"account-enroll","tenant":dynamic_tenant,"alias":dynamic_alias,"allocations":proofs}
         def enroll(w):
             try:
