@@ -78,6 +78,8 @@ Git/age (frozen development, CI 47571022943 safety i dotnet PASS, 9/10 przy kont
 etapu 2 nie jest jeszcze ukończona: live bootstrap, routing, koordynacja i
 usunięcie SQLite pozostają obowiązkowe.
 
+Development 2026-12-07: head 4aab72bedd0cb840c4352ad26309cb11ec237d4a, CI 47791124969: 9/10 PASS przy kontroli; images w toku. Poprzedni head f3754f35706f6e17b00b92b2f6bd91281f127ea8, CI 47687099895 10/10 PASS. Host-local enrollment tworzy niezależne native X25519 age identity obok Ed25519, w istniejącym root-owned katalogu 0700 poza PVC; atomowy create bez nadpisania, prywatny plik 0600. Podpis alokacji i istniejący watermarked accountEnrollment wiążą publiczny ageRecipient; witness wymaga dwóch różnych odbiorców. Role-local bootstrap sprawdza własny klucz age i dokładną parę z enrollmentu przed zapisem, odbiorca sprawdza podpisany rekord przed publikacją refów; pre-writer target sprawdza lokalny age key. Testy real age/LVM, Git/age/mTLS i etcd PASS. Brak nowego magazynu, serwisu, stałych kopii, zmiany ceny lub kluczy E2EE użytkownika. Dawny development enrollment bez ageRecipient nie spełnia nowego kontraktu; nie resetuj rzeczywistych enrollmentów. Nadal brak pełnego hostowego wykonania Git/age na finalnych mountach, trwałego mountu, rzeczywistej instalacji SSH, niezależnego backup/rotation oraz publicznego API/routingu i AppDb removal. Żadna bramka etapu 2 nie jest zamknięta.
+
 ## Etap 3 — komplet klienta i odbiór MVP
 
 - [ ] Avalonia: Windows, Linux x64/ARM64 Flatpak, Android, iOS i WWW,
