@@ -554,3 +554,77 @@ The existing pinned private host SSH command accepts `{"tenant":"<UUID>","alias"
 ### Private pre-writer account update
 
 The existing coordinator accepts `--update-request-stdin` with closed JSON `expectedVersion`, `previousDigest`, `technical`, `account` from the trusted process only. Do not pass snapshot data in shell arguments, write it to logs or create a third copy. A matching signed challenge permits only the same next candidate; a different request returns `config_update_retry_conflict`/`config_version_conflict`. Retry the identical request after an uncertain ACK. Inspect the signed witness status, exact refs and enrolled public recipients; stop on mismatch, do not reset Git or release the alias. This is not live writer admission or routing. Reproduce in `tests/integration/tenant-config.py`.
+
+
+### Instalacja restricted SSH na każdym hoście roli (development)
+
+Użyj istniejącego OpenSSH, nie kolejnego demona. Z zaufanego wydania
+zainstaluj katalogi `server/integrity` i `server/storage-controller` pod
+root-owned `/opt/gtmd` (bez zapisu group/other, bez symlinków). Na każdym
+hoście osobno przygotuj `/etc/gtmd/account-host` i `keys` (root:root 0700).
+Umieść tam storage.json, pool.json, bootstrap.json, authority.pem,
+kube.ca, kube.token, witness.ca, witness.crt, witness.key; prywatne
+pliki 0600. Nie kopiuj kluczy repliki drugiej roli. Bootstrap JSON
+pozostaje zgodny z poprzednią sekcją. Wygeneruj **odrębny** klucz
+transportowy coordinator dla każdego hosta i przekaż wyłącznie publiczny
+klucz, np. coordinator.pub. W zaufanej sesji root:
+
+```sh
+python3 /opt/gtmd/server/integrity/account_ssh_install.py \
+  --config-root /etc/gtmd/account-host --code-root /opt/gtmd \
+  --coordinator-public-key /etc/gtmd/account-host/coordinator.pub \
+  --kube-endpoint "$KUBE_ENDPOINT" --witness-endpoint "$WITNESS_ENDPOINT" \
+  --cri-socket /run/containerd/containerd.sock
+```
+
+Instalator zapisuje atomowo wyłącznie gtmd-account-host (0700) i
+authorized_keys (0600) w katalogu config-root. Nie edytuje sshd_config,
+nie tworzy kluczy i nie restartuje sshd. Na dedykowanym hoście, zachowując
+osobny dostęp operatora przez konto non-root + sudo, skonfiguruj istniejący
+sshd (przykład dla Match User root, sprawdź kolejność Match/Include):
+
+```text
+Match User root
+    AuthorizedKeysFile /etc/gtmd/account-host/authorized_keys
+    AuthorizedKeysCommand none
+    PermitRootLogin forced-commands-only
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    PermitTTY no
+    DisableForwarding yes
+    PermitUserEnvironment no
+    PermitUserRC no
+```
+
+Nie akceptuj dowolnych zmiennych środowiska przez AcceptEnv (tylko
+niezbędne locale). Nie umieszczaj tego samego transportowego klucza
+w innych authorized_keys, CA lub kontach. Przed przeładowaniem zachowaj
+niezależną sesję operatora i sprawdź `sshd -t` oraz
+`sshd -T -C user=root,host=COORDINATOR,addr=COORDINATOR_IP` dla każdej
+dozwolonej lokalizacji coordinator. Sprawdź dokładny AuthorizedKeysFile,
+brak alternatywnego AuthorizedKeysCommand, root forced-commands-only,
+brak forwarding/PTY i haseł. Dopiero wtedy przeładuj istniejący sshd
+zgodnie z dystrybucją. Przypnij rzeczywisty host key niezależnym kanałem
+w known_hosts coordinator. Testuj brak zdalnej komendy (np. echo),
+forwardingu i logowania obcym kluczem, potem normalną prywatną operację
+przez account_coordinator. Nie loguj snapshotu ze stdout.
+
+Rotacja **wyłącznie klucza transportowego SSH**: przygotuj nowy klucz
+coordinator i publiczny plik na właściwym hoście. Wstrzymaj operacje
+na tej roli, uruchom identyczne polecenie instalatora z nowym
+--coordinator-public-key i --previous-public-key wskazującym stary
+publiczny klucz. Zmiana jest atomowa, retry identycznej rotacji bezpieczny.
+Zmień przypiętą tożsamość coordinator dla tej jednej roli, sprawdź
+odmowę starego i poprawność nowego klucza. Nie zmieniaj jednocześnie obu
+ról. Istniejące sesje SSH nie są zamykane przez rotację pliku; przed
+wznowieniem sprawdź zakończenie sesji i rozstrzygnij niepewne ACK przez
+dotychczasowy witness/Git read-and-compare. W razie konfliktu nie
+nadpisuj wrappera ani klucza w ciemno: porównaj bezpieczne publiczne
+fingerprinty i ustal faktyczny stan. Zmiana transportu nie jest rotacją
+age, Ed25519 replica, mTLS ani globalnych sekretów; te nadal wymagają
+niezależnej ścieżki odzyskania i zweryfikowanej zmiany trust.
+
+Test: `sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/account-ssh.py`
+wyłącznie na disposable runnerze CI. Używa realnego sshd i instalatora,
+ale fixture account_host zamiast rzeczywistych dwóch niezależnych hostów.

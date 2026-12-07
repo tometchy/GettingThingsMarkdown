@@ -17,6 +17,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/"server/integrity"),str(ROOT/"server/storage-controller")]
 from account_coordinator import call_host_request, host_command, source_session
 from recovery_crypto import RecoveryError
+from account_ssh_install import install
 
 
 def run(*args,check=True,input=None):
@@ -30,20 +31,58 @@ def main():
         root=Path(tmp)
         for name in ("host","client","wrong"):
             run("ssh-keygen","-q","-t","ed25519","-N","","-f",str(root/name))
-        forced=root/"forced.py"
+        # Exercise the actual root-only installer, with a tiny account_host
+        # transport fixture at the installed code path. Native Git/age and
+        # volume operations are covered in the separate existing tests.
+        code=root/"code"
+        integrity=code/"server/integrity"
+        integrity.mkdir(parents=True)
+        (code/"server/storage-controller").mkdir()
+        forced=integrity/"account_host.py"
         forced.write_text("""import json, os, sys
-if os.environ.get("SSH_ORIGINAL_COMMAND"):
-    sys.exit(1)
+assert os.environ.get("PATH") == "/usr/sbin:/usr/bin:/sbin:/bin"
+assert "SSH_ORIGINAL_COMMAND" not in os.environ
+assert "--pool-inventory" in sys.argv and "--bootstrap-inventory" in sys.argv
+assert "--replica-key-root" in sys.argv
 request=json.loads(sys.stdin.buffer.readline())
 print(json.dumps({"action":request["action"],"proof":"fixture"}),flush=True)
 if request["action"]=="bootstrap-source":
     if sys.stdin.buffer.read(1):
         sys.exit(1)
 """)
-        authorized=root/"authorized_keys"
-        authorized.write_text('restrict,command="/usr/bin/python3 -B '+str(forced)+'" '+
-                              (root/"client.pub").read_text())
-        authorized.chmod(0o600)
+        cfg=root/"config"
+        cfg.mkdir(mode=0o700)
+        (cfg/"keys").mkdir(mode=0o700)
+        for name in ("storage.json","pool.json","bootstrap.json","authority.pem",
+                     "kube.ca","kube.token","witness.ca","witness.crt","witness.key"):
+            (cfg/name).write_text("fixture")
+            (cfg/name).chmod(0o600)
+        args=(cfg,code,root/"client.pub","https://kube.example",
+              "https://witness.example","/run/containerd/containerd.sock")
+        install(*args)
+        authorized=cfg/"authorized_keys"
+        wrapper=cfg/"gtmd-account-host"
+        original=authorized.read_bytes()
+        assert wrapper.stat().st_mode & 0o777 == 0o700
+        assert authorized.stat().st_mode & 0o777 == 0o600
+        install(*args)
+        assert authorized.read_bytes()==original
+        wrong=(cfg,code,root/"wrong.pub",*args[3:])
+        try:
+            install(*wrong)
+        except ValueError as exc:
+            assert str(exc)=="account_ssh_key_conflict"
+        else:
+            raise AssertionError("unapproved replacement of coordinator key")
+        assert authorized.read_bytes()==original
+        # Existing wrapper is immutable to the installer, even on key rotation.
+        try:
+            install(*args[:-1],"/run/different.sock")
+        except ValueError as exc:
+            assert str(exc)=="account_ssh_wrapper_conflict"
+        else:
+            raise AssertionError("unexpected command replacement")
+        assert authorized.read_bytes()==original
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0))
             port=sock.getsockname()[1]
@@ -87,7 +126,21 @@ if request["action"]=="bootstrap-source":
                     assert str(exc)=="account_host_command_failed"
                 else:
                     raise AssertionError("incorrect SSH host key accepted")
-                print("PASS: actual restricted OpenSSH source session, independent target call, command override and wrong host key denied.")
+                known.write_text("[127.0.0.1]:"+str(port)+" "+(root/"host.pub").read_text())
+                # Rotation compares the exact old authorized line, does not
+                # change the wrapper, and revokes the old transport key.
+                install(*wrong,previous=root/"client.pub")
+                install(*wrong,previous=root/"client.pub")
+                try:
+                    call_host_request(host,{"action":"bootstrap-target"})
+                except RecoveryError as exc:
+                    assert str(exc)=="account_host_command_failed"
+                else:
+                    raise AssertionError("old transport key still accepted")
+                rotated={**host,"identityFile":str(root/"wrong")}
+                assert call_host_request(rotated,{"action":"bootstrap-target"})=={
+                    "action":"bootstrap-target","proof":"fixture"}
+                print("PASS: installed restricted OpenSSH wrapper, bounded sessions, command override, wrong host key and old transport key denied.")
             finally:
                 server.terminate()
                 server.wait(timeout=10)
