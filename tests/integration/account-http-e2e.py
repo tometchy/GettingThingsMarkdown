@@ -342,6 +342,21 @@ def main(endpoints):
         api_dir = root/"api"
         api_dir.mkdir(mode=0o700)
         daemons = {}
+        def stop_host(p,m):
+            if p.poll() is None:
+                run("nsenter","--mount=/proc/"+str(p.pid)+"/ns/mnt","umount",m,check=False)
+                p.terminate()
+                p.wait(timeout=15)
+
+        def start_host(role):
+            host,mount,address,ssh_port,_,_ = host_info[role]
+            daemon = subprocess.Popen(["unshare","--mount","--propagation","private","sh","-ec",
+                'mount --bind "$1" /run/lock; mount --bind "$2" /etc/machine-id; exec /usr/sbin/sshd -D -e -f "$3"',
+                "sh",str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            daemons[role] = daemon
+            stack.callback(stop_host,daemon,mount)
+            eventually(lambda: listening(address,ssh_port))
         Path("/run/sshd").mkdir(exist_ok=True,mode=0o755)
         for role,(host,mount,address,ssh_port,node_name,node_uid) in host_info.items():
             write(host/"storage.json",storage)
@@ -373,18 +388,7 @@ def main(endpoints):
                 "UsePAM yes","StrictModes yes","AllowUsers root","PermitTTY no","AllowTcpForwarding no",
                 "X11Forwarding no","AllowAgentForwarding no","PermitTunnel no","PermitUserEnvironment no"])+"\n")
             run("/usr/sbin/sshd","-t","-f",ssh_config)
-            daemon = subprocess.Popen(["unshare","--mount","--propagation","private","sh","-ec",
-                'mount --bind "$1" /run/lock; mount --bind "$2" /etc/machine-id; exec /usr/sbin/sshd -D -e -f "$3"',
-                "sh",str(host/"lock"),str(host/"machine-id"),str(ssh_config)],
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            daemons[role] = daemon
-            def stop_host(p,m):
-                if p.poll() is None:
-                    run("nsenter","--mount=/proc/"+str(p.pid)+"/ns/mnt","umount",m,check=False)
-                    p.terminate()
-                    p.wait(timeout=15)
-            stack.callback(stop_host,daemon,mount)
-            eventually(lambda: listening(address,ssh_port))
+            start_host(role)
         assert os.readlink(f"/proc/{daemons['sync'].pid}/ns/mnt") != os.readlink(f"/proc/{daemons['history'].pid}/ns/mnt")
         write(api_dir/"inventory.json",storage)
         write(api_dir/"coordinator.json",cfg)
@@ -482,6 +486,24 @@ def main(endpoints):
             view = http(b,"/api/account",200,token=final["accessToken"])
             assert view["id"]==account["id"] and view["emailVerified"] and not view["canWrite"]
             http(a,"/api/tenant",404,token=final["accessToken"])
+            # Stop one actual role process after an explicit native unmount.
+            # No replacement repo, reset, clone or recovery fixture.
+            old = daemons["history"]
+            mount = host_info["history"][1]
+            pinned = witness.status(tenant)
+            run("nsenter","--mount=/proc/"+str(old.pid)+"/ns/mnt","umount",mount)
+            stop_host(old,mount)
+            health()
+            http(b,"/api/account",503,token=final["accessToken"])
+            assert witness.status(tenant)==pinned
+            start_host("history")
+            fresh = daemons["history"]
+            assert not run("nsenter","--mount=/proc/"+str(fresh.pid)+"/ns/mnt",
+                           "findmnt","--mountpoint",mount,check=False).strip()
+            recovered = http(b,"/api/account",200,token=final["accessToken"])
+            assert recovered==view and witness.status(tenant)==pinned
+            committed(tenant,3)
+            assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery; no SQLite or writer",flush=True)
