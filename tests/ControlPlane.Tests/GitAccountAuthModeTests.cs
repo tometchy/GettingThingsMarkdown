@@ -25,10 +25,12 @@ public sealed class GitAccountAuthModeTests
         private AccountGitSnapshot current = AccountGitSnapshot.Capture(account);
         private long version = 1;
         public bool BlockWrites { get; set; }
+        public bool RateLimited { get; set; }
         public Account Snapshot => current.Restore(account.Id);
         public int Attempts { get; private set; }
 
         public Task<AuthAccountRecord?> FindByEmailAsync(string email, CancellationToken ct) =>
+            RateLimited ? throw new AccountRateLimitedException() :
             Task.FromResult<AuthAccountRecord?>(email == current.Email
                 ? new(Snapshot, version, new string('a', 64)) : null);
         public Task<AuthAccountRecord?> FindByIdAsync(Guid id, CancellationToken ct) =>
@@ -125,6 +127,11 @@ public sealed class GitAccountAuthModeTests
             Assert.False(File.Exists(db));
             using var scope = factory.Services.CreateScope();
             Assert.Null(scope.ServiceProvider.GetService<AppDb>());
+            store.RateLimited = true;
+            using var limited = await client.PostAsJsonAsync("/api/auth/login",
+                new { email = seed.Email, password = "a long fixture password" });
+            Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+            Assert.Equal(4, store.Attempts);
         }
         finally
         {

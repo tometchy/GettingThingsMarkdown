@@ -391,14 +391,14 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     credentials or proofs from HTTP. No live writer, DNS or repair authority.
     """
     import secrets
-    from account_alias import derive_alias
+    from account_alias import derive_alias, derive_auth_source
     from tenant_config import validate_account,validate_initial_account,HASH
     require(isinstance(request,dict),"account_api_invalid_request")
     action=request.get("action")
     fields={
-        "lookup-email":{"action","email"},
+        "lookup-email":{"action","email","source"},
         "lookup-id":{"action","tenant"},
-        "create":{"action","tenant","account"},
+        "create":{"action","tenant","account","source"},
         "update":{"action","tenant","expectedVersion","previousDigest","account"}}
     require(isinstance(action,str) and action in fields and set(request)==fields[action],
             "account_api_invalid_request")
@@ -406,6 +406,12 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         require(isinstance(email,str) and email.isascii() and 0<len(email)<=254,
                 "account_api_invalid_email")
         return derive_alias(email,routing_key)
+    def admitted(alias):
+        source=derive_auth_source(request["source"],routing_key)
+        answer=alias_client.call({"action":"auth-admit","alias":alias,"source":source})
+        require(answer in ({"state":"admitted"},{"state":"rate_limited"}),
+                "auth_admission_invalid_reply")
+        return answer["state"]=="admitted"
     def alias_state(alias):
         state=alias_client.call({"action":"alias-status","alias":alias})
         require(isinstance(state,dict) and state.get("routingAllowed") is False
@@ -449,6 +455,8 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         return record
     if action=="lookup-email":
         alias=alias_for(request["email"])
+        if not admitted(alias):
+            return {"state":"rate_limited"}
         state=alias_state(alias)
         if state["state"]=="unreserved":
             return {"state":"missing"}
@@ -465,6 +473,8 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         # preallocated static PV pool. No production abuse/capacity waiver.
         require(account["email"] in registration_emails,"account_api_registration_disabled")
         alias=alias_for(account["email"])
+        if not admitted(alias):
+            return {"state":"rate_limited"}
         state=alias_state(alias)
         if state["state"] in ("bound","pending"):
             # Even a bound alias alone is not proof of a usable account.

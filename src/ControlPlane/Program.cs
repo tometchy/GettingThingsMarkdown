@@ -30,6 +30,7 @@ if (gitAccountMode)
     if (!EmailVerificationService.IsConfigured(builder.Configuration))
         throw new InvalidOperationException("Git account tests require an isolated verification SMTP configuration.");
     verificationKey = AccountRegistration.ReadVerificationKey(builder.Configuration["GTM_VERIFICATION_TOKEN_KEY"]);
+    builder.Services.AddHttpContextAccessor();
     builder.Services.AddScoped<IAccountAuthStore, GitAccountAuthStore>();
     // Verification URLs contain a token. Do not log request query strings.
     builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
@@ -85,6 +86,10 @@ app.UseStaticFiles();
 app.Use(async (context, next) =>
 {
     try { await next(); }
+    catch (AccountRateLimitedException) when (!context.Response.HasStarted)
+    {
+        await Results.Problem("Too many account requests.", statusCode: 429).ExecuteAsync(context);
+    }
     catch (AccountStoreUnavailableException) when (!context.Response.HasStarted)
     {
         await Results.Problem("Account temporarily unavailable.", statusCode: 503).ExecuteAsync(context);

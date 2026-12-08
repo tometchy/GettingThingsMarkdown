@@ -885,3 +885,8 @@ ponowienie po cooldown zastępuje nieodtwarzalny token. Incydent kompromitacji
 wymaga odrębnej procedury unieważnienia aktywnych tokenów i rotacji; nie uznawaj
 samej zmiany klucza za unieważnienie. Nie wypisuj sekretu, tokena, hasha ani
 odszyfrowanego konta. Reproduce: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~AccountGitSnapshotTests"` i `python3 tests/integration/tenant-config.py`.
+
+
+### Distributed auth admission (Git Development)
+
+Before create or lookup-email the coordinator calls auth-admit through the existing alias mTLS scope. HTTP 429 means rolling budget exhausted; 503 means unavailable or uncertain, not an absent account. Inspect the signed auth-admission record with the existing read-only witness diagnostics. Limits are development ceilings, not production sizing. The direct peer may be a proxy. Reproduce with tests/integration/witness-etcd.sh, witness-api.py, tenant-config.py and GitAccountAuthModeTests. Exact-head CI pending.

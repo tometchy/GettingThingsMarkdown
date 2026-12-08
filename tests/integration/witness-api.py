@@ -157,6 +157,8 @@ class Tests(unittest.TestCase):
                 self.connect(name).call({"action":"alias-status","alias":alias})
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 self.connect(name).call({"action":"alias-reserve","alias":alias,"tenant":TENANT})
+            with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
+                self.connect(name).call({"action":"auth-admit","alias":alias,"source":"a"*64})
         c=self.connect("alias")
         for action in ("status","anchor","writer-permit","retention-intent-open","initialize","account-enroll"):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
@@ -164,7 +166,9 @@ class Tests(unittest.TestCase):
         for request in ({"action":"alias-status","alias":alias},
                         {"action":"alias-status","alias":"user@example.invalid"},
                         {"action":"alias-reserve","alias":alias,"tenant":TENANT},
-                        {"action":"alias-reserve","alias":alias,"tenant":TENANT,"email":"test@example.invalid"}):
+                        {"action":"alias-reserve","alias":alias,"tenant":TENANT,"email":"test@example.invalid"},
+                        {"action":"auth-admit","alias":alias,"source":"a"*64},
+                        {"action":"auth-admit","alias":alias,"source":"192.0.2.1"}):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
                 c.call(request)
 
@@ -173,7 +177,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.call({"action":"status","tenant":TENANT})["generation"],7)
         with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
             c.call({"action":"alias-status","alias":"e-"+"a"*52})
-        for action in ("alias-reserve","account-enroll","challenge","anchor","writer-permit",
+        for action in ("alias-reserve","auth-admit","account-enroll","challenge","anchor","writer-permit",
                        "freeze-writers","retention-intent-open"):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 c.call({"action":action,"tenant":TENANT,"alias":"e-"+"a"*52})

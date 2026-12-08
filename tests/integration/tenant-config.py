@@ -276,12 +276,17 @@ class Tests(unittest.TestCase):
         import account_coordinator as bridge
         account=self.account()
         tenant=self.f.tenant
-        request={"action":"create","tenant":tenant,"account":account}
+        request={"action":"create","tenant":tenant,"account":account,"source":"192.0.2.1"}
         state={"state":"unreserved","routingAllowed":False}
         calls=[]
+        admission={"state":"admitted"}
         class Alias:
             def call(self,request,*,missing_ok=False):
                 calls.append(request["action"])
+                if request["action"]=="auth-admit":
+                    assert set(request)=={"action","alias","source"}
+                    assert len(request["source"])==64
+                    return dict(admission)
                 if request["action"]=="status":
                     assert missing_ok
                     return None
@@ -295,9 +300,15 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(RecoveryError,"account_api_registration_disabled"):
                 run([])
             self.assertEqual(calls,[])
+            admission["state"]="rate_limited"
+            self.assertEqual(run([account["email"]]),{"state":"rate_limited"})
+            self.assertEqual(calls,["auth-admit"])
+            self.assertEqual(create.call_count,0)
+            calls.clear()
+            admission["state"]="admitted"
             with self.assertRaisesRegex(RecoveryError,"account_api_allocation_pending"):
                 run([account["email"]])
-            self.assertEqual(calls,["alias-status","alias-reserve"])
+            self.assertEqual(calls,["auth-admit","alias-status","alias-reserve"])
             with self.assertRaisesRegex(RecoveryError,"account_api_pending_reconciliation"):
                 run([account["email"]])
             self.assertEqual(create.call_count,1)
@@ -577,7 +588,7 @@ class Tests(unittest.TestCase):
                              real_read(*args,receive=read_pending))):
                         # A restarted HTTP process has no original account or
                         # technical password payload in RAM.
-                        found=account_coordinator.api_request({"action":"lookup-email","email":account["email"]},
+                        found=account_coordinator.api_request({"action":"lookup-email","email":account["email"],"source":"192.0.2.1"},
                             None,api,api,None,host_config,self.f.witness_pub,routing_key,[account["email"]],
                             clock=lambda:now)
                         self.assertEqual(found["tenant"],tenant)
@@ -640,6 +651,8 @@ class Tests(unittest.TestCase):
                         raise RecoveryError("fixture_lost_target_ack")
                     return result
                 def bridge(request):
+                    if request["action"] in ("lookup-email","create"):
+                        request={**request,"source":"192.0.2.1"}
                     return account_coordinator.api_request(request,None,api,api,None,host_config,
                         self.f.witness_pub,routing_key,[account["email"]],clock=lambda:now)
                 with patch.object(account_coordinator,"host_command",return_value=["ssh"]), \
@@ -670,15 +683,6 @@ class Tests(unittest.TestCase):
                              "previousDigest":found["recordDigest"],"account":resent}
                     with self.assertRaisesRegex(RecoveryError,"account_api_non_auth_change"):
                         bridge(dict(request,account=dict(resent,plan="pro")))
-                    same_token=dict(account,verificationSentUnix=now)
-                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_resend"):
-                        bridge(dict(request,account=dict(same_token,verificationExpiresUnix=now+86400)))
-                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_resend"):
-                        bridge(dict(request,account=dict(same_token,verificationSentUnix=account["verificationSentUnix"]+1)))
-                    # Recover the original committed token without extending
-                    # its deadline, through native dual Git/age.
-                    resent=same_token
-                    request=dict(request,account=resent)
                     loss[0]="after"
                     with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_ack"):
                         bridge(request)
@@ -690,19 +694,34 @@ class Tests(unittest.TestCase):
                     self.assertEqual(load(b,self.f.age[1])["account"],resent)
                     with self.assertRaisesRegex(RecoveryError,"account_api_update_conflict"):
                         bridge(dict(request,account=account))
+                    # The 48-hour expired challenge above necessarily also
+                    # expires the original 24-hour verification link. Recover
+                    # the newly committed token while it is still valid.
+                    now+=601
+                    same_token=dict(resent,verificationSentUnix=now)
+                    same_request=dict(request,expectedVersion=second["version"],
+                        previousDigest=second["recordDigest"],account=same_token)
+                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_resend"):
+                        bridge(dict(same_request,account=dict(same_token,verificationExpiresUnix=now+86400)))
+                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_resend"):
+                        bridge(dict(same_request,account=dict(same_token,verificationSentUnix=resent["verificationSentUnix"]+1)))
+                    third=bridge(same_request)
+                    self.assertEqual(third["version"],3)
+                    self.assertEqual(third["account"],same_token)
+                    self.assertEqual(load(b,self.f.age[1])["account"],same_token)
                     now+=1
-                    verified=dict(resent,emailVerifiedUnix=now,trialUntilUnix=now+2628000,
+                    verified=dict(same_token,emailVerifiedUnix=now,trialUntilUnix=now+2628000,
                                   verificationTokenHash=None,verificationExpiresUnix=None)
                     loss[0]="before"
                     with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_request"):
-                        bridge(dict(request,expectedVersion=second["version"],
-                                    previousDigest=second["recordDigest"],account=verified))
+                        bridge(dict(request,expectedVersion=third["version"],
+                                    previousDigest=third["recordDigest"],account=verified))
                     self.assertNotEqual(refs(a),refs(b))
-                    self.assertEqual(w.status(tenant)["generation"],2)
-                    third=bridge({"action":"lookup-id","tenant":tenant})
-                    self.assertEqual(third["version"],3)
-                    self.assertEqual(third["account"],verified)
-                    self.assertEqual(third,bridge({"action":"lookup-id","tenant":tenant}))
+                    self.assertEqual(w.status(tenant)["generation"],3)
+                    fourth=bridge({"action":"lookup-id","tenant":tenant})
+                    self.assertEqual(fourth["version"],4)
+                    self.assertEqual(fourth["account"],verified)
+                    self.assertEqual(fourth,bridge({"action":"lookup-id","tenant":tenant}))
                     self.assertEqual(load(a,self.f.age[0]),load(b,self.f.age[1]))
                     self.assertIsNone(w.status(tenant).get("writerFence"))
                     self.assertFalse(status(w,alias)["routingAllowed"])

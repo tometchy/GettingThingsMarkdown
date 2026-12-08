@@ -16,7 +16,7 @@ PREFIX = b"/gtmd/recovery/v1/"
 MAX_VALUE = 512 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 # Disjoint, bounded coordination keys in the existing witness namespace.
-COORDINATION_KEY = re.compile(r"(?:gtm-[0-9a-f]{32}|e-[a-z2-7]{51}[aq]|registration-admission)\Z")
+COORDINATION_KEY = re.compile(r"(?:gtm-[0-9a-f]{32}|e-[a-z2-7]{51}[aq]|registration-admission|auth-admission)\Z")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

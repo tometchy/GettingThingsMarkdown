@@ -48,12 +48,13 @@ public sealed class PreviewAccountAuthStore(AppDb db) : IAccountAuthStore
 }
 
 public sealed class AccountStoreUnavailableException() : Exception("account_store_unavailable") { }
+public sealed class AccountRateLimitedException() : Exception("account_rate_limited") { }
 
 /// <summary>One-shot private coordinator, no account cache or second store.
 /// Only the existing pre-writer Git/age/witness path may acknowledge writes.
 /// The HTTP caller cannot choose paths, hosts, credentials or command arguments.</summary>
 public sealed class GitAccountAuthStore(IConfiguration configuration,
-    ILogger<GitAccountAuthStore> logger) : IAccountAuthStore
+    ILogger<GitAccountAuthStore> logger, IHttpContextAccessor httpContext) : IAccountAuthStore
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly SemaphoreSlim Gate = new(1, 1);
@@ -65,9 +66,19 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
     private sealed record Reply(string State, string? Tenant, long? Version, string? RecordDigest,
         AccountGitSnapshot? Account, string? Reason);
 
+    // Do not trust X-Forwarded-For from an unauthenticated caller. The
+    // current Development deployment uses the direct peer, conservatively
+    // grouping shared proxies; production ingress identity is a separate gate.
+    private string Peer()
+    {
+        var address = httpContext.HttpContext?.Connection.RemoteIpAddress;
+        return address is null ? "unknown" :
+            new System.Net.IPAddress(address.GetAddressBytes()).ToString();
+    }
+
     public async Task<AuthAccountRecord?> FindByEmailAsync(string email, CancellationToken ct)
     {
-        var reply = await CallAsync(new { action = "lookup-email", email }, ct);
+        var reply = await CallAsync(new { action = "lookup-email", email, source = Peer() }, ct);
         if (reply.State == "missing") return null;
         var record = Restore(reply);
         if (record.Account.Email != email) throw new AccountStoreUnavailableException();
@@ -86,7 +97,7 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
     public async Task<bool> CreateAsync(Account account, CancellationToken ct)
     {
         var snapshot = AccountGitSnapshot.Capture(account);
-        var reply = await CallAsync(new { action = "create", tenant = Tenant(account.Id), account = snapshot }, ct);
+        var reply = await CallAsync(new { action = "create", tenant = Tenant(account.Id), account = snapshot, source = Peer() }, ct);
         if (reply.State == "conflict") return false;
         Confirm(reply, account.Id, 1, snapshot);
         return true;
@@ -182,6 +193,8 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
                 await errors;
                 var reply = JsonSerializer.Deserialize<Reply>(raw, Json)
                     ?? throw new AccountStoreUnavailableException();
+                if (process.ExitCode == 0 && reply.State == "rate_limited")
+                    throw new AccountRateLimitedException();
                 if (process.ExitCode != 0 || reply.State is not ("found" or "missing" or "conflict"))
                 {
                     logger.LogWarning("Account coordinator blocked: {Reason}",

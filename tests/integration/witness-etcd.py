@@ -167,6 +167,67 @@ def main():
         assert store.read(dynamic_tenant)==enrolled
         assert status(dw2,dynamic_alias)["state"]=="pending"
         assert not dw2.cfg
+        # Expensive anonymous operations share a separate bounded minute
+        # ledger in the same quorum, not one durable key per client.
+        from account_alias import (derive_auth_source, derive_alias, AUTH_BUDGET_KEY,
+                                   AUTH_LIMIT, AUTH_SUBJECT_LIMIT, AUTH_WINDOW_SECONDS)
+        source_key=b"z"*32
+        assert derive_auth_source("192.0.2.1",source_key)==derive_auth_source("::ffff:192.0.2.1",source_key)
+        assert derive_auth_source("2001:db8:1::1",source_key)==derive_auth_source("2001:db8:1::9",source_key)
+        assert derive_auth_source("2001:db8:1::1",source_key)!=derive_auth_source("2001:db8:2::1",source_key)
+        def auth_alias(i):
+            return derive_alias(f"auth-{i}@example.test",source_key)
+        def auth_source(i):
+            return f"{i:064x}"
+        def auth(w,al,source):
+            return dispatch(w,{"action":"auth-admit","alias":al,"source":source})["state"]
+        def auth_records():
+            return decode(store.read(AUTH_BUDGET_KEY)[0])["payload"]["attempts"]
+        for i in range(AUTH_SUBJECT_LIMIT):
+            assert auth(aw if i%2 else aw2,auth_alias(i),auth_source(1))=="admitted"
+        full_source=store.read(AUTH_BUDGET_KEY)
+        assert auth(aw2,auth_alias(999),auth_source(1))=="rate_limited"
+        assert store.read(AUTH_BUDGET_KEY)==full_source
+        for i in range(AUTH_SUBJECT_LIMIT):
+            assert auth(aw if i%2 else aw2,auth_alias(999),auth_source(i+2))=="admitted"
+        assert auth(aw,auth_alias(999),auth_source(999))=="rate_limited"
+        assert len(auth_records())==2*AUTH_SUBJECT_LIMIT
+        while len(auth_records())<AUTH_LIMIT-1:
+            i=len(auth_records())+1000
+            assert auth(aw,auth_alias(i),auth_source(i))=="admitted"
+        def last_auth(item):
+            w,i=item
+            try:
+                return auth(w,auth_alias(i),auth_source(i))
+            except RecoveryError as exc:
+                assert str(exc) in ("auth_admission_busy","auth_admission_uncertain"),str(exc)
+                return "blocked"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(last_auth,[(aw,2000),(aw2,2001)]))
+        assert outcomes.count("admitted")==1
+        assert len(auth_records())==AUTH_LIMIT
+        assert auth(aw2,auth_alias(2002),auth_source(2002))=="rate_limited"
+        full_auth=store.read(AUTH_BUDGET_KEY)
+        assert store.cas(AUTH_BUDGET_KEY,full_auth[1],full_source[0])
+        try:
+            auth(aw,auth_alias(2003),auth_source(2003))
+        except RecoveryError as exc:
+            assert str(exc)=="witness_state_rollback_or_substitution",str(exc)
+        else:
+            raise AssertionError("rolled-back auth ledger accepted")
+        assert store.cas(AUTH_BUDGET_KEY,store.read(AUTH_BUDGET_KEY)[1],full_auth[0])
+        now[0]-=1
+        try:
+            auth(aw2,auth_alias(2003),auth_source(2003))
+        except RecoveryError as exc:
+            assert str(exc)=="auth_admission_clock_rollback",str(exc)
+        else:
+            raise AssertionError("auth ledger accepted backward clock")
+        now[0]+=1+AUTH_WINDOW_SECONDS
+        assert auth(aw2,auth_alias(2003),auth_source(2003))=="admitted"
+        assert len(auth_records())==1
+        now[0]-=AUTH_WINDOW_SECONDS
+        print("PASS: real quorum bounded global, source and alias admission; normalized peers, last-slot race, rollback and rolling expiry")
         # All coordinators share one rolling allocation budget, even for
         # distinct aliases. No new alias may be created after exhaustion.
         from account_alias import derive_alias
@@ -245,6 +306,7 @@ def main():
                 store=WatermarkedStore(single,alias_journal))
             for operation in (lambda:status(minority,alias),
                               lambda:reserve(minority,"e-"+"b"*51+"q",loser),
+                              lambda:auth(minority,auth_alias(3000),auth_source(3000)),
                               lambda:dispatch(dynamic_witness(single),request)):
                 try:
                     operation()

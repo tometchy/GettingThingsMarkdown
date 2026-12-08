@@ -8,6 +8,7 @@ may release it. No email, password, key or Git content is stored here.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import re
 
 from recovery_crypto import canonical, decode, sign, verify
@@ -23,6 +24,12 @@ RESERVATION_SECONDS = 15 * 60
 REGISTRATION_WINDOW_SECONDS = 24 * 60 * 60
 REGISTRATION_LIMIT = 20
 REGISTRATION_BUDGET_KEY = "registration-admission"
+# Development-only ceilings for expensive anonymous account operations.
+AUTH_BUDGET_KEY = "auth-admission"
+AUTH_WINDOW_SECONDS = 60
+AUTH_LIMIT = 60
+AUTH_SUBJECT_LIMIT = 10
+AUTH_SOURCE = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def check_alias(alias):
@@ -38,6 +45,72 @@ def derive_alias(canonical_email, key):
     hashed = hmac.new(key, b"gtmd:email-routing:v1:" + canonical_email.encode("ascii"),
                       hashlib.sha256).digest()
     return "e-" + base64.b32encode(hashed).decode("ascii").lower().rstrip("=")
+
+
+def derive_auth_source(source, key):
+    """Pseudonymize only the direct HTTP peer (never caller-supplied headers).
+
+    Aggregate IPv6 by /64 and normalize mapped IPv4. An unavailable peer
+    shares one conservative bucket. The private coordinator owns the HMAC
+    key; witness metadata contains no raw network address.
+    """
+    require(isinstance(key,bytes) and len(key)>=32,"routing_key_too_short")
+    require(isinstance(source,str) and 0<len(source)<=64 and "%" not in source,
+            "invalid_auth_source")
+    if source=="unknown":
+        identity="unknown"
+    else:
+        address=ipaddress.ip_address(source)
+        if isinstance(address,ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address=address.ipv4_mapped
+        identity=str(ipaddress.ip_network((address,64),strict=False)) if address.version==6 else str(address)
+    return hmac.new(key,b"gtmd:auth-source:v1:"+identity.encode("ascii"),
+                    hashlib.sha256).hexdigest()
+
+
+def auth_admit(witness, alias, source):
+    """One bounded, signed minute ledger on the existing watermarked quorum.
+
+    Charge even failed/absent-account lookups, before any expensive host
+    work. Never allocate a persistent key per arbitrary email or network
+    source. Limits are provisional Development budgets, not production
+    capacity or a guarantee against denial of service.
+    """
+    check_alias(alias)
+    require(isinstance(source,str) and AUTH_SOURCE.fullmatch(source),"invalid_auth_source")
+    store=store_for(witness)
+    now=witness.now()
+    require(type(now) is int and now>0,"auth_admission_clock_invalid")
+    raw,revision=store.read(AUTH_BUDGET_KEY)
+    attempts=[]
+    if raw is not None:
+        value=verify(decode(raw),witness.key,private=True)
+        require(isinstance(value,dict) and set(value)=={"schema","kind","attempts"}
+                and type(value["schema"]) is int and value["schema"]==1
+                and value["kind"]=="account_auth_admission"
+                and isinstance(value["attempts"],list),"auth_admission_invalid_record")
+        attempts=value["attempts"]
+        require(0<len(attempts)<=AUTH_LIMIT,"auth_admission_invalid_record")
+        previous=0
+        for item in attempts:
+            require(isinstance(item,list) and len(item)==3 and type(item[0]) is int
+                    and item[0]>0 and item[0]>=previous
+                    and isinstance(item[1],str) and ALIAS.fullmatch(item[1])
+                    and isinstance(item[2],str) and AUTH_SOURCE.fullmatch(item[2]),
+                    "auth_admission_invalid_record")
+            previous=item[0]
+        require(now>=previous,"auth_admission_clock_rollback")
+    recent=[item for item in attempts if item[0]>now-AUTH_WINDOW_SECONDS]
+    if (len(recent)>=AUTH_LIMIT or
+        sum(item[1]==alias for item in recent)>=AUTH_SUBJECT_LIMIT or
+        sum(item[2]==source for item in recent)>=AUTH_SUBJECT_LIMIT):
+        return {"state":"rate_limited"}
+    successor=canonical(sign({"schema":1,"kind":"account_auth_admission",
+                              "attempts":recent+[[now,alias,source]]},witness.key))
+    require(store.cas(AUTH_BUDGET_KEY,revision,successor),"auth_admission_busy")
+    confirmed,_=store.read(AUTH_BUDGET_KEY)
+    require(confirmed==successor,"auth_admission_uncertain")
+    return {"state":"admitted"}
 
 
 def store_for(witness):

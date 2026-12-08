@@ -19,12 +19,15 @@ from recovery_witness import Witness, config, require, TENANT
 
 
 RETENTION_ACTIONS={"retention-intent-open","retention-intent-cancel","retention-intent-status","retention-incident-extend"}
-ACCOUNT_ALIAS_ACTIONS={"alias-reserve", "alias-status"}
+ACCOUNT_ALIAS_ACTIONS={"alias-reserve", "alias-status", "auth-admit"}
 
 
 def dispatch(witness, data):
     if isinstance(data, dict) and isinstance(data.get("action"), str) and data["action"] in ACCOUNT_ALIAS_ACTIONS:
-        from account_alias import reserve, status
+        from account_alias import reserve, status, auth_admit
+        if data["action"] == "auth-admit":
+            require(set(data) == {"action", "alias", "source"}, "invalid_request_fields")
+            return auth_admit(witness,data["alias"],data["source"])
         if data["action"] == "alias-status":
             require(set(data) == {"action", "alias"}, "invalid_request_fields")
             return status(witness, data["alias"])
