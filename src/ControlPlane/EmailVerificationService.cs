@@ -6,7 +6,8 @@ using System.Text;
 namespace GettingThingsMarkdown.ControlPlane;
 
 /// <summary>Email validation is required before any paid cloud tenant is
-/// provisioned. All token material is random and stored only as SHA256.</summary>
+/// provisioned. Verification tokens are stored only as SHA256; Git-mode
+/// recovery derives a token with an independent secret and committed identity.</summary>
 public sealed class EmailVerificationService(IConfiguration config)
 {
     private readonly Func<MailMessage, CancellationToken, Task>? transport;

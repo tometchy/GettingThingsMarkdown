@@ -670,6 +670,15 @@ class Tests(unittest.TestCase):
                              "previousDigest":found["recordDigest"],"account":resent}
                     with self.assertRaisesRegex(RecoveryError,"account_api_non_auth_change"):
                         bridge(dict(request,account=dict(resent,plan="pro")))
+                    same_token=dict(account,verificationSentUnix=now)
+                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_resend"):
+                        bridge(dict(request,account=dict(same_token,verificationExpiresUnix=now+86400)))
+                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_resend"):
+                        bridge(dict(request,account=dict(same_token,verificationSentUnix=account["verificationSentUnix"]+1)))
+                    # Recover the original committed token without extending
+                    # its deadline, through native dual Git/age.
+                    resent=same_token
+                    request=dict(request,account=resent)
                     loss[0]="after"
                     with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_ack"):
                         bridge(request)

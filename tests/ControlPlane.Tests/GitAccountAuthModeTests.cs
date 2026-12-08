@@ -62,6 +62,7 @@ public sealed class GitAccountAuthModeTests
             ["GTM_DB"] = "Data Source=" + db,
             ["GTM_JWT_SECRET"] = "isolated-git-auth-tests-only-secret-over-32-bytes",
             ["GTM_GIT_ACCOUNT_CONFIG"] = "/test-only/coordinator.json",
+            ["GTM_VERIFICATION_TOKEN_KEY"] = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("isolated verification key fixture"))),
             ["GTM_SMTP_HOST"] = "127.0.0.1",
             ["GTM_SMTP_PORT"] = "1",
             ["GTM_SMTP_USERNAME"] = "fixture",
@@ -133,11 +134,14 @@ public sealed class GitAccountAuthModeTests
         }
     }
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task ResendAfterLostSmtpAckReusesCommittedToken(bool loseBothAcks, bool nativeSmtp)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task ResendAfterLostSmtpAckReusesCommittedToken(bool loseBothAcks, bool nativeSmtp,
+        bool recoverExisting)
     {
         var db = Path.Combine(Path.GetTempPath(), "gtm-git-ack-" + Guid.NewGuid() + ".db");
         var settings = new Dictionary<string, string>
@@ -145,6 +149,7 @@ public sealed class GitAccountAuthModeTests
             ["GTM_DB"] = "Data Source=" + db,
             ["GTM_JWT_SECRET"] = "isolated-git-auth-tests-only-secret-over-32-bytes",
             ["GTM_GIT_ACCOUNT_CONFIG"] = "/test-only/coordinator.json",
+            ["GTM_VERIFICATION_TOKEN_KEY"] = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("isolated verification key fixture"))),
             ["GTM_SMTP_HOST"] = "127.0.0.1",
             ["GTM_SMTP_PORT"] = "1",
             ["GTM_SMTP_USERNAME"] = "fixture",
@@ -158,8 +163,11 @@ public sealed class GitAccountAuthModeTests
             foreach (var (key, value) in settings) Environment.SetEnvironmentVariable(key, value);
             var (seed, oldToken) = AccountRegistration.Create(Guid.NewGuid(), "User@example.test",
                 "basic", "a long fixture password", DateTimeOffset.UtcNow.AddMinutes(-11),
-                false, false, new PasswordHasher<Account>());
-            var store = new Store(seed);
+                false, false, new PasswordHasher<Account>(), recoverExisting
+                    ? AccountRegistration.ReadVerificationKey(settings["GTM_VERIFICATION_TOKEN_KEY"]) : null);
+            // Simulate process loss after a committed registration: only
+            // the signed account fields and independently loaded key survive.
+            var store = new Store(AccountGitSnapshot.Capture(seed).Restore(seed.Id));
             var delivered = new List<string>();
             void Accept(string body)
             {
@@ -205,7 +213,13 @@ public sealed class GitAccountAuthModeTests
             Assert.Equal(loseBothAcks ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK, resend.StatusCode);
             Assert.Equal(2, delivered.Count);
             Assert.Equal(delivered[0], delivered[1]);
-            Assert.NotEqual(oldToken, delivered[0]);
+            if (recoverExisting)
+            {
+                Assert.Equal(oldToken, delivered[0]);
+                Assert.Equal(seed.VerificationExpiresUtc!.Value.ToUnixTimeSeconds(),
+                    store.Snapshot.VerificationExpiresUtc!.Value.ToUnixTimeSeconds());
+            }
+            else Assert.NotEqual(oldToken, delivered[0]);
             Assert.Equal(1, store.Attempts);
             Assert.Null(store.Snapshot.EmailVerifiedUtc);
             // Even two uncertain ACKs never cause a third immediate send or
@@ -216,7 +230,8 @@ public sealed class GitAccountAuthModeTests
             Assert.Equal(2, delivered.Count);
             Assert.Equal(1, store.Attempts);
             var link = "/api/auth/verify-email?email=" + Uri.EscapeDataString(seed.Email) + "&token=";
-            Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(link + oldToken)).StatusCode);
+            if (!recoverExisting)
+                Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(link + oldToken)).StatusCode);
             Assert.Equal(HttpStatusCode.Redirect, (await client.GetAsync(link + delivered[0])).StatusCode);
             Assert.NotNull(store.Snapshot.EmailVerifiedUtc);
             Assert.Null(store.Snapshot.VerificationTokenHash);

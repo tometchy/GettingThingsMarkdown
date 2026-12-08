@@ -533,11 +533,19 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
                 and account["verificationSentUnix"]==prior["verificationSentUnix"],
                 "account_api_invalid_verification")
     else:
+        sent=account["verificationSentUnix"]
+        expiry=account["verificationExpiresUnix"]
         require(account["verificationTokenHash"] is not None
-                and account["verificationTokenHash"]!=prior["verificationTokenHash"]
-                and account["verificationSentUnix"] is not None
+                and sent is not None and expiry is not None
                 and (prior["verificationSentUnix"] is None or
-                     account["verificationSentUnix"]>=prior["verificationSentUnix"]+600),
+                     sent>=prior["verificationSentUnix"]+600),
+                "account_api_invalid_resend")
+        # A recoverable valid token may be sent again after cooldown,
+        # but its original expiry must not move. A newly issued token
+        # must have the ordinary 24-hour validity.
+        same_token=account["verificationTokenHash"]==prior["verificationTokenHash"]
+        require((same_token and expiry==prior["verificationExpiresUnix"] and sent<expiry)
+                or (not same_token and expiry==sent+86400),
                 "account_api_invalid_resend")
     result=update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected,previous,
                   record["technical"],account,clock=clock)

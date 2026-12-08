@@ -57,6 +57,33 @@ public sealed class AccountGitSnapshotTests
     }
 
     [Fact]
+    public void VerificationRecoveryKeepsDeadlineAndBindsIdentityAcrossSnapshot()
+    {
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var otherKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var (account, token) = AccountRegistration.Create(Guid.NewGuid(), "User@example.test",
+            "basic", Password, Now, false, false, new PasswordHasher<Account>(), key);
+        var snapshot = AccountGitSnapshot.Capture(account);
+        var restored = snapshot.Restore(account.Id);
+        Assert.Equal(token, AccountRegistration.IssueVerification(restored, Now.AddMinutes(11), key));
+        Assert.Equal(snapshot.VerificationTokenHash, restored.VerificationTokenHash);
+        Assert.Equal(account.VerificationExpiresUtc, restored.VerificationExpiresUtc);
+        Assert.Equal(Now.AddMinutes(11), restored.VerificationSentUtc);
+        var changedKey = snapshot.Restore(account.Id);
+        var replacement = AccountRegistration.IssueVerification(changedKey, Now.AddMinutes(11), otherKey);
+        Assert.NotEqual(token, replacement);
+        Assert.False(AccountRegistration.TryVerify(changedKey, token!, Now.AddMinutes(12)));
+        var changedId = snapshot.Restore(Guid.NewGuid());
+        Assert.NotEqual(token, AccountRegistration.IssueVerification(changedId, Now.AddMinutes(11), key));
+        var expired = snapshot.Restore(account.Id);
+        Assert.NotEqual(token, AccountRegistration.IssueVerification(expired, Now.AddHours(24), key));
+        Assert.False(AccountRegistration.TryVerify(restored, token!, Now.AddHours(24)));
+        Assert.True(AccountRegistration.TryVerify(restored, token!, Now.AddMinutes(12)));
+        Assert.Throws<InvalidOperationException>(() => AccountRegistration.ReadVerificationKey(null));
+        Assert.Throws<InvalidOperationException>(() => AccountRegistration.ReadVerificationKey("invalid"));
+    }
+
+    [Fact]
     public void SnapshotPreservesEntitlementAndRejectsLegacyQuotaAndInvalidTrial()
     {
         var hasher = new PasswordHasher<Account>();

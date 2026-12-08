@@ -22,12 +22,14 @@ builder.Services.AddSingleton<IPasswordHasher<Account>, PasswordHasher<Account>>
 // The pre-writer Git auth path is deliberately exclusive: no SQLite or
 // provisioning worker is initialized, and unfinished live endpoints are not mapped.
 var gitAccountMode = !string.IsNullOrWhiteSpace(builder.Configuration["GTM_GIT_ACCOUNT_CONFIG"]);
+byte[]? verificationKey = null;
 if (gitAccountMode)
 {
     if (!builder.Environment.IsDevelopment())
         throw new InvalidOperationException("Git pre-writer account mode is development-only.");
     if (!EmailVerificationService.IsConfigured(builder.Configuration))
         throw new InvalidOperationException("Git account tests require an isolated verification SMTP configuration.");
+    verificationKey = AccountRegistration.ReadVerificationKey(builder.Configuration["GTM_VERIFICATION_TOKEN_KEY"]);
     builder.Services.AddScoped<IAccountAuthStore, GitAccountAuthStore>();
     // Verification URLs contain a token. Do not log request query strings.
     builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
@@ -276,7 +278,7 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, IAccountAuthStor
     bool longTrial = app.Environment.IsDevelopment() &&
         builder.Configuration.GetValue<bool>("GTM_DEV_LONG_TRIAL");
     var (account, verificationToken) = AccountRegistration.Create(Guid.NewGuid(), email, plan,
-        input.Password, now, app.Environment.IsDevelopment() && !gitAccountMode, longTrial, hasher);
+        input.Password, now, app.Environment.IsDevelopment() && !gitAccountMode, longTrial, hasher, verificationKey);
     if (!await store.CreateAsync(account, ct))
         return Results.Conflict(new { error = "Account already exists." });
     if (verificationToken is not null)
@@ -319,7 +321,7 @@ app.MapPost("/api/auth/resend-verification", async (ResendVerificationRequest re
     var now = clock.GetUtcNow();
     if (account.VerificationSentUtc is { } last && now - last < TimeSpan.FromMinutes(10))
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
-    var token = AccountRegistration.IssueVerification(account, now);
+    var token = AccountRegistration.IssueVerification(account, now, verificationKey);
     await store.SaveAsync(stored!, ct);
     try { await emailer.SendAsync(account.Email, token, ct); }
     catch (Exception) { return Results.Problem("Verification mail unavailable.", statusCode: 503); }

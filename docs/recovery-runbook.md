@@ -858,8 +858,9 @@ na nowym połączeniu ten sam link przy niepewnym ACK, błędzie 4xx lub
 HTTP 503 po dwóch błędach nie oznacza, że SMTP nie przyjęło wiadomości.
 Sprawdź skrzynkę; link zachowuje ważność, a resend po 10 min tworzy nowy.
 Nie resetuj konta, aliasu, refów, hash tokena ani czasu weryfikacji. Nie loguj
-linku/tokena lub SMTP credentials. Po utracie procesu tokenu nie da się
-odtworzyć z SHA-256; recovery po cooldown pozostaje ograniczeniem.
+linku/tokena lub SMTP credentials. Git mode: po utracie procesu użyj resend po 10 min. Nowe tokeny są
+odtwarzalne z osobnego sekretu i zatwierdzonego snapshotu, bez przedłużenia
+ważności. Stare losowe tokeny lub tokeny po zmianie klucza są zastępowane.
 Test: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~EmailVerificationTests"`.
 Test ma również wariant z rzeczywistym TCP/STARTTLS, AUTH LOGIN i MIME DATA
 na loopback: serwer zamyka połączenie po przyjęciu DATA bez finalnego 250.
@@ -868,3 +869,19 @@ Certyfikat jednorazowy przypięty wyłącznie w teście, kontrola hosta pozostaj
 Przy błędzie sprawdź etap EHLO/STARTTLS/AUTH/DATA i kod HTTP, bez wypisywania
 MIME, tokena, hasła lub klucza. CI nowego head oczekuje. Poprzedni 6d4db59
 CI 48049490700 10/10 PASS. Pełne E2E HTTP → dwa niezależne hosty Git/age → STARTTLS pozostaje otwarte.
+
+
+### Klucz odzyskiwania wysyłki weryfikacyjnej (Git Development)
+
+W każdej instancji ControlPlane w trybie `GTM_GIT_ACCOUNT_CONFIG` ustaw
+`GTM_VERIFICATION_TOKEN_KEY` na ten sam niezależny sekret 32 bajtów w base64.
+Wygeneruj raz przez `openssl rand -base64 32` bez zapisywania wyniku do logów,
+repozytorium lub IaC state; przenieś przez zatwierdzone niezależne secret stores.
+Nie używaj sekretu JWT, routing ani klucza użytkownika. Przy braku/błędnej
+wartości API odmawia startu. Po utracie procesu nie resetuj konta ani refów:
+po cooldown ponów resend, zweryfikuj wynik HTTP i wersję/watermark obu Git.
+Przy zmianie sekretu stary hash nadal umożliwia użycie już dostarczonego linku;
+ponowienie po cooldown zastępuje nieodtwarzalny token. Incydent kompromitacji
+wymaga odrębnej procedury unieważnienia aktywnych tokenów i rotacji; nie uznawaj
+samej zmiany klucza za unieważnienie. Nie wypisuj sekretu, tokena, hasha ani
+odszyfrowanego konta. Reproduce: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~AccountGitSnapshotTests"` i `python3 tests/integration/tenant-config.py`.
