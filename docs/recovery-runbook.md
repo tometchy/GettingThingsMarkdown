@@ -413,6 +413,22 @@ nie ma jeszcze procedury bezpiecznego release. Przy 403 sprawdź scope certyfika
 przy 409 sprawdź kategorie alias_requires_watermarked_quorum,
 account_alias_reserved, account_alias_cas_conflict, watermark rollback
 oraz quorum. Nie przywracaj wcześniejszego stanu. routingAllowed jest zawsze false.
+
+Nowa rezerwacja zużywa slot przed alokacją w tym samym etcd/watermark.
+account_registration_budget_exhausted: odczekaj, aż najstarszy zapis
+przekroczy 24h; nie kasuj aliasów ani journalu. account_registration_admission_busy
+lub account_registration_admission_uncertain: sprawdź alias-status i ponów
+tylko zgodnie z tym samym UUID; brak rezerwacji nie gwarantuje zwrotu slotu.
+account_registration_clock_rollback: sprawdź UTC/NTP i ostatni podpisany
+znacznik, nie przestawiaj zegara do przodu w celu obejścia limitu.
+Read-only diagnoza na uprawnionym hoście etcd (istniejące mTLS):
+`ETCDCTL_API=3 etcdctl --endpoints "$ETCD_ENDPOINT" --cacert "$ETCD_CA" --cert "$ETCD_CERT" --key "$ETCD_KEY" get /gtmd/recovery/v1/registration-admission --print-value-only`.
+Porównaj podpisane attemptsUnix z UTC i niezależnym journalem
+registration-admission.json; nie wyświetlaj sekretów ani nie zapisuj
+wartości ręcznie. Maks. 20 prób w 24h w development, nie limit komercyjny.
+Test: bash tests/integration/witness-etcd.sh; rzeczywisty trzywęzłowy etcd,
+konkurencja o ostatni slot, rollback i retry. Nie uznawaj tego za pełną
+ochronę przed abuse ani za zgodę na produkcję.
 Reprodukcja: `python3 tests/integration/witness-api.py` i istniejący
 `bash tests/integration/witness-etcd.sh` (disposable lokalny etcd, nie produkcja).
 

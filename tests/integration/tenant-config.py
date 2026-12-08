@@ -302,7 +302,10 @@ class Tests(unittest.TestCase):
                 run([account["email"]])
             self.assertEqual(create.call_count,1)
             state["state"]="bound"
-            self.assertEqual(run([account["email"]]),{"state":"conflict"})
+            # A bound alias without independent anchored account reads is
+            # unavailable, not a confirmed registration conflict.
+            with self.assertRaisesRegex(RecoveryError,"account_api_pending_reconciliation"):
+                run([account["email"]])
             self.assertEqual(create.call_count,1)
 
     def alias_bound_bootstrap(self, *, dynamic, api_flow=False):
@@ -646,6 +649,9 @@ class Tests(unittest.TestCase):
                     found=bridge({"action":"lookup-email","email":account["email"]})
                     self.assertEqual(found["account"],account)
                     self.assertEqual(set(found),{"state","tenant","version","recordDigest","account"})
+                    self.assertEqual(found,bridge({"action":"lookup-id","tenant":tenant}))
+                    self.assertEqual(bridge({"action":"create","tenant":"gtm-"+"b"*32,
+                                             "account":account}),{"state":"conflict"})
                     self.assertEqual(found,bridge({"action":"lookup-id","tenant":tenant}))
                     self.assertEqual(bridge({"action":"lookup-email","email":"absent@example.test"}),{"state":"missing"})
                     # A lost request before the first Git write must not strand a bound account.

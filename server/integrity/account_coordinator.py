@@ -466,12 +466,13 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         require(account["email"] in registration_emails,"account_api_registration_disabled")
         alias=alias_for(account["email"])
         state=alias_state(alias)
-        if state["state"]=="bound":
-            return {"state":"conflict"}
-        if state["state"]=="pending":
-            # Never grant a token to the new registration request or replace
-            # the original UUID/credentials. Finish the signed candidate only.
-            load(state["tenant"],alias)
+        if state["state"] in ("bound","pending"):
+            # Even a bound alias alone is not proof of a usable account.
+            # Finish or read the original account independently on both roles.
+            # Never grant a token or replace its UUID/credentials.
+            existing=load(state["tenant"],alias)
+            require(existing["account"]["email"]==account["email"],
+                    "account_api_identity_mismatch")
             return {"state":"conflict"}
         require(state["state"]=="unreserved","account_api_pending_reconciliation")
         reserved=alias_client.call({"action":"alias-reserve","alias":alias,"tenant":tenant})

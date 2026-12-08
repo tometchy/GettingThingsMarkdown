@@ -11,7 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"server/integrity"))
 from witness_etcd import EtcdStore
 from recovery_crypto import RecoveryError, sign, canonical, decode
-from account_alias import reserve, status, RESERVATION_SECONDS
+from account_alias import (reserve, status, RESERVATION_SECONDS,
+                           REGISTRATION_BUDGET_KEY, REGISTRATION_LIMIT, REGISTRATION_WINDOW_SECONDS)
 from witness_watermark import WatermarkedStore
 import writer_fence
 from recovery_witness import Witness, config
@@ -85,7 +86,9 @@ def main():
             try:
                 return reserve(w,alias,tenant)
             except RecoveryError as exc:
-                assert str(exc) in ("account_alias_reserved","account_alias_cas_conflict"),str(exc)
+                assert str(exc) in ("account_alias_reserved","account_alias_cas_conflict",
+                                    "account_registration_admission_busy",
+                                    "account_registration_admission_uncertain"),str(exc)
                 return None
         # Both alias candidates are genuinely unenrolled. OTHER already
         # has unwatermarked test state; it must not be used as a bootstrap
@@ -164,6 +167,64 @@ def main():
         assert store.read(dynamic_tenant)==enrolled
         assert status(dw2,dynamic_alias)["state"]=="pending"
         assert not dw2.cfg
+        # All coordinators share one rolling allocation budget, even for
+        # distinct aliases. No new alias may be created after exhaustion.
+        from account_alias import derive_alias
+        def budget():
+            return decode(store.read(REGISTRATION_BUDGET_KEY)[0])["payload"]["attemptsUnix"]
+        older_budget=store.read(REGISTRATION_BUDGET_KEY)[0]
+        def candidate(i):
+            return derive_alias(f"budget-{i}@example.test",b"b"*32), "gtm-"+f"{i+100:032x}"
+        i=0
+        while len(budget()) < REGISTRATION_LIMIT-1:
+            al,tn=candidate(i)
+            reserve(aw,al,tn)
+            i+=1
+        contenders=[candidate(i),candidate(i+1)]
+        def admit(item):
+            w,(al,tn)=item
+            try:
+                return reserve(w,al,tn)
+            except RecoveryError as exc:
+                assert str(exc) in ("account_registration_budget_exhausted",
+                                    "account_registration_admission_busy",
+                                    "account_registration_admission_uncertain"),str(exc)
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            admitted=list(pool.map(admit,zip((aw,aw2),contenders)))
+        assert sum(x is not None for x in admitted)==1
+        assert len(budget())==REGISTRATION_LIMIT
+        full=store.read(REGISTRATION_BUDGET_KEY)
+        denied=contenders[admitted.index(None)]
+        assert status(aw2,denied[0])["state"]=="unreserved"
+        assert admit((aw2,denied)) is None
+        assert reserve(aw2,dynamic_alias,dynamic_tenant)["state"]=="pending"
+        assert store.read(REGISTRATION_BUDGET_KEY)==full
+        # A valid older signed counter cannot reopen the budget.
+        assert store.cas(REGISTRATION_BUDGET_KEY,full[1],older_budget)
+        try:
+            reserve(aw, *candidate(i+2))
+        except RecoveryError as exc:
+            assert str(exc)=="witness_state_rollback_or_substitution",str(exc)
+        else:
+            raise AssertionError("rolled-back registration budget accepted")
+        assert store.cas(REGISTRATION_BUDGET_KEY,store.read(REGISTRATION_BUDGET_KEY)[1],full[0])
+        now[0]-=1
+        try:
+            reserve(aw2,*denied)
+        except RecoveryError as exc:
+            assert str(exc)=="account_registration_clock_rollback",str(exc)
+        else:
+            raise AssertionError("backward clock accepted for new reservation")
+        now[0]+=1
+        now[0]+=REGISTRATION_WINDOW_SECONDS
+        assert reserve(aw2,*denied)["state"]=="pending"
+        assert len(budget())==1
+        assert status(aw2,alias)["state"]=="expired_pending"
+        # Restore the fixture clock for the following enrollment retry
+        # assertions; no further successful admissions at an older time.
+        now[0]-=REGISTRATION_WINDOW_SECONDS
+        print("PASS: real quorum rolling registration cap, cross-instance race, retry, rollback and expiry without alias reuse")
         before=store.read(OTHER)
         subprocess.run(["docker","stop",*a.stop],check=True,stdout=subprocess.DEVNULL)
         try:

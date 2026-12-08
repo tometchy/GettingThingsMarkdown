@@ -970,7 +970,14 @@ alias-status or alias-reserve. The latter requires a preselected tenant
 UUID, not enrollment or account contents; a signed reservation stores
 only the opaque alias, UUID and fixed deadline. The linearizable CAS and
 independent journal prevent competing owners and stale substitution.
-The 15-minute timeout leaves expired_pending, not reusable: release must
+Before a new alias CAS, consume one admission slot in the same watermarked
+etcd namespace (registration-admission). The signed bounded record contains
+timestamps only; maximum 20 attempts per rolling 24 hours in development.
+Exact existing reservation retry does not consume another slot; failed or
+uncertain operations may conservatively waste a slot. Clock rollback,
+counter rollback and quorum loss fail closed. No scope or API action was
+added. This global ceiling is not per-client rate limiting or production
+capacity admission. The 15-minute timeout leaves expired_pending, not reusable: release must
 wait for verified dual Git bootstrap reconciliation (not implemented).
 No public DNS, registration/login, activation or tenant-data authority is
 granted. Do not configure this scope in production yet. The same single

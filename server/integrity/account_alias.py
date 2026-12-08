@@ -17,6 +17,12 @@ from witness_watermark import WatermarkedStore
 # 256-bit base32 has 51 full symbols and one padded bit (a or q).
 ALIAS = re.compile(r"e-[a-z2-7]{51}[aq]\Z")
 RESERVATION_SECONDS = 15 * 60
+# Provisional development ceiling, shared across every API instance.
+# The static pool still enforces physical capacity. This is not a
+# production sizing recommendation or a per-client abuse control.
+REGISTRATION_WINDOW_SECONDS = 24 * 60 * 60
+REGISTRATION_LIMIT = 20
+REGISTRATION_BUDGET_KEY = "registration-admission"
 
 
 def check_alias(alias):
@@ -81,6 +87,43 @@ def status(witness, alias):
     return view(witness, alias, raw)
 
 
+def charge_registration(witness, store, now):
+    """Consume before creating a new alias, on the same watermarked quorum.
+
+    Only timestamps are persisted. A failed or uncertain later alias CAS
+    may waste a slot; never refund it or guess that allocation did not
+    happen. The fixed rolling window bounds new reservations across clouds.
+    """
+    require(type(now) is int and now > 0, "account_registration_clock_invalid")
+    raw, revision = store.read(REGISTRATION_BUDGET_KEY)
+    attempts = []
+    if raw is not None:
+        value = verify(decode(raw), witness.key, private=True)
+        require(isinstance(value, dict)
+                and set(value) == {"schema", "kind", "attemptsUnix"}
+                and type(value["schema"]) is int and value["schema"] == 1
+                and value["kind"] == "account_registration_admission"
+                and isinstance(value["attemptsUnix"], list),
+                "account_registration_budget_invalid")
+        attempts = value["attemptsUnix"]
+        require(0 < len(attempts) <= REGISTRATION_LIMIT
+                and all(type(t) is int and t > 0 for t in attempts)
+                and attempts == sorted(attempts),
+                "account_registration_budget_invalid")
+        require(now >= attempts[-1], "account_registration_clock_rollback")
+    recent = [t for t in attempts if t > now - REGISTRATION_WINDOW_SECONDS]
+    require(len(recent) < REGISTRATION_LIMIT, "account_registration_budget_exhausted")
+    successor = canonical(sign({"schema": 1, "kind": "account_registration_admission",
+                                "attemptsUnix": recent + [now]}, witness.key))
+    require(store.cas(REGISTRATION_BUDGET_KEY, revision, successor),
+            "account_registration_admission_busy")
+    confirmed, _ = store.read(REGISTRATION_BUDGET_KEY)
+    # A concurrent successful admission may already have advanced this
+    # record. In that case the caller may lose its slot, but cannot create
+    # an uncharged alias. Do not retry blindly on uncertain outcomes.
+    require(confirmed == successor, "account_registration_admission_uncertain")
+
+
 def reserve(witness, alias, tenant):
     check_alias(alias)
     require(isinstance(tenant, str) and TENANT.fullmatch(tenant), "invalid_alias_tenant")
@@ -91,6 +134,7 @@ def reserve(witness, alias, tenant):
         require(existing["tenant"] == tenant, "account_alias_reserved")
         return existing  # Same UUID retry does not extend the deadline.
     now = witness.now()
+    charge_registration(witness, store, now)
     raw = canonical(sign({"schema": 1, "kind": "account_alias_reservation",
                           "alias": alias, "tenant": tenant, "reservedUnix": now,
                           "expiresUnix": now + RESERVATION_SECONDS}, witness.key))
