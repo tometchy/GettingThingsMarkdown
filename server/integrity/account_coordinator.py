@@ -210,10 +210,14 @@ def enrolled_hosts(status,cfg):
     return hosts
 
 
-def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,receive=call_host_request):
+def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,receive=call_host_request,
+                 account_challenge=None,clock=time.time):
     """Compare independently decrypted snapshots with the same signed watermark."""
     from tenant_config import validate_account, validate_technical
-    before=current(coordinator,witness_public,tenant,include_account_watermark=True)
+    def snapshot():
+        return current(coordinator,witness_public,tenant,include_account_watermark=True,
+                       account_challenge=account_challenge,clock=clock)
+    before=snapshot()
     status=coordinator.call({"action":"status","tenant":tenant})
     enrollment=existing_enrollment(status,tenant,alias)
     watermark=before[1]["accountWatermark"]
@@ -228,8 +232,11 @@ def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,rece
     reservation=bound()
     hosts=enrolled_hosts(status,cfg)
     records=[]
+    request={"action":"read","tenant":tenant,"alias":alias}
+    if account_challenge is not None:
+        request["challenge"]=account_challenge
     for role in ROLES:
-        record=receive(hosts[role],{"action":"read","tenant":tenant,"alias":alias})
+        record=receive(hosts[role],request)
         require(isinstance(record,dict) and record.get("tenant")==tenant
                 and record.get("routingAlias")==alias and record.get("version")==watermark["version"]
                 and digest(record)==watermark["recordDigest"],"account_read_watermark_mismatch")
@@ -237,7 +244,7 @@ def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,rece
         validate_technical(record["technical"])
         records.append(record)
     require(records[0]==records[1] and bound()==reservation
-            and current(coordinator,witness_public,tenant,include_account_watermark=True)==before
+            and snapshot()==before
             and coordinator.call({"action":"status","tenant":tenant})==status,
             "account_read_state_changed")
     return records[0]
@@ -412,9 +419,29 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         state=coordinator.call({"action":"status","tenant":tenant},missing_ok=True)
         require(state is not None,"account_api_pending_reconciliation")
         resumed=None
+        read_options={}
         if state.get("challenge") is not None:
-            resumed=resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,clock=clock)
-        record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public)
+            try:
+                resumed=resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,clock=clock)
+            except RecoveryError as exc:
+                if str(exc)!="account_resume_candidate_missing" or state["generation"]<1:
+                    raise
+                # A crash before publishing a candidate can leave an existing
+                # account challenge active. Return the OLD committed snapshot
+                # only if BOTH roles still independently match its exact refs.
+                # Never acknowledge or reset an unpublished operation.
+                latest=coordinator.call({"action":"status","tenant":tenant})
+                require(latest["generation"]==state["generation"]
+                        and latest["anchorDigest"]==state["anchorDigest"]
+                        and latest.get("challenge") is not None,"account_resume_state_changed")
+                ch=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
+                                     "targetRole":None,"targetPvcUid":None,"alias":alias})
+                signed=verify(ch,witness_public)
+                require(signed.get("generation")==state["generation"]
+                        and signed.get("anchorDigest")==state["anchorDigest"],
+                        "account_resume_state_changed")
+                read_options={"account_challenge":ch,"clock":clock}
+        record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,**read_options)
         require(record["tenant"]==tenant and alias_for(record["account"]["email"])==alias,
                 "account_api_identity_mismatch")
         require(resumed is None or digest(record)==resumed["recordDigest"],

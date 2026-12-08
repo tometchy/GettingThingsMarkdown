@@ -225,16 +225,19 @@ def check_account_watermark(record, snapshot):
             "config_account_watermark_mismatch")
 
 
-def load(repo, api, witness_public, tenant, config_public, age_key):
-    """Read only from exact current anchored refs. Never print the returned secrets."""
+def load(repo, api, witness_public, tenant, config_public, age_key, *,
+         account_challenge=None, clock=time.time):
+    """Read exact anchored refs, optionally under the signed pre-writer update challenge."""
     repo = Path(repo).resolve(strict=True)
-    anchor, snap = current(api, witness_public, tenant, include_account_watermark=True)
+    def snapshot():
+        return current(api, witness_public, tenant, include_account_watermark=True,
+                       account_challenge=account_challenge, clock=clock)
+    anchor, snap = snapshot()
     manifest = anchored_manifest(repo, snap)
     record = read_record(repo, manifest[TENANT], anchor, tenant, config_public, age_key)
     require(record is not None, "config_missing")
     check_account_watermark(record, snap)
-    require(refs(repo) == manifest and current(api, witness_public, tenant, include_account_watermark=True) == (anchor, snap),
-            "config_state_changed")
+    require(refs(repo) == manifest and snapshot() == (anchor, snap), "config_state_changed")
     return record
 
 

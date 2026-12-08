@@ -598,8 +598,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(load(b, self.f.age[1])["routingAlias"], alias)
         if dynamic:
             def read_remote(host,request):
-                self.assertEqual(request,{"tenant":tenant,"alias":alias,"action":"read"})
-                return load(a,self.f.age[0]) if host["destination"]=="root@sync.invalid" else load(b,self.f.age[1])
+                base={"tenant":tenant,"alias":alias,"action":"read"}
+                role=0 if host["destination"]=="root@sync.invalid" else 1
+                if "challenge" in request:
+                    self.assertTrue(api_flow)
+                    self.assertEqual(request,{**base,"challenge":request["challenge"]})
+                    return cfg.load((a,b)[role],api,self.f.witness_pub,tenant,self.f.config_pub,
+                                    self.f.age[role],account_challenge=request["challenge"],clock=lambda:now)
+                self.assertEqual(request,base)
+                return load((a,b)[role],self.f.age[role])
             if api_flow:
                 # The actual private HTTP bridge uses both signed and
                 # independently decrypted Git replicas; only the SSH
@@ -633,7 +640,7 @@ class Tests(unittest.TestCase):
                     return account_coordinator.api_request(request,None,api,api,None,host_config,
                         self.f.witness_pub,routing_key,[account["email"]],clock=lambda:now)
                 with patch.object(account_coordinator,"host_command",return_value=["ssh"]), \
-                     patch.object(account_coordinator,"read_account",side_effect=lambda *args: real_read(*args,receive=read_remote)), \
+                     patch.object(account_coordinator,"read_account",side_effect=lambda *args,**kwargs: real_read(*args,receive=read_remote,**kwargs)), \
                      patch.object(account_coordinator,"update",side_effect=lambda *args,**kwargs:
                          real_update(*args,**kwargs,open_source=api_open,receive=api_receive)):
                     found=bridge({"action":"lookup-email","email":account["email"]})
@@ -641,6 +648,15 @@ class Tests(unittest.TestCase):
                     self.assertEqual(set(found),{"state","tenant","version","recordDigest","account"})
                     self.assertEqual(found,bridge({"action":"lookup-id","tenant":tenant}))
                     self.assertEqual(bridge({"action":"lookup-email","email":"absent@example.test"}),{"state":"missing"})
+                    # A lost request before the first Git write must not strand a bound account.
+                    interrupted=challenge(alias)
+                    original_refs=refs(a)
+                    now=interrupted["payload"]["expiresUnix"]+1
+                    self.assertEqual(found,bridge({"action":"lookup-email","email":account["email"]}))
+                    self.assertEqual(refs(a),original_refs)
+                    self.assertEqual(refs(b),original_refs)
+                    self.assertEqual(w.status(tenant)["generation"],1)
+                    self.assertNotEqual(w.status(tenant)["challenge"]["nonce"],interrupted["payload"]["nonce"])
                     now+=601
                     resent=dict(account,verificationTokenHash="B"*64,verificationSentUnix=now,
                                 verificationExpiresUnix=now+86400)

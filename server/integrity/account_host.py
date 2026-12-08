@@ -487,18 +487,20 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
 
 @contextmanager
 def committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
-                   *,clock=time.time,prepare_volumes=True):
+                   *,clock=time.time,prepare_volumes=True,account_challenge=None):
     """Reuse the exact committed pre-writer mount and signed witness guard."""
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
-    anchored=current(witness,witness_public,tenant,include_account_watermark=True)
+    def snapshot():
+        return current(witness,witness_public,tenant,include_account_watermark=True,
+                       account_challenge=account_challenge,clock=clock)
+    anchored=snapshot()
     require(anchored[1]["accountBootstrapAlias"]==alias,"account_read_alias_mismatch")
     def enrolled():
         state=witness.call({"action":"status","tenant":tenant})
         require(state.get("tenant")==tenant and state.get("writerFence") is None
                 and state.get("activationAllowed") is False
                 and state.get("accountBootstrapAlias")==alias
-                and current(witness,witness_public,tenant,include_account_watermark=True)==anchored,
-                "account_read_state_changed")
+                and snapshot()==anchored,"account_read_state_changed")
         return state
     roles=bootstrap_trust(enrolled(),{"tenant":tenant,"alias":alias})
     with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
@@ -507,7 +509,8 @@ def committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,wit
         repo=root/REPOSITORY[role]
         check_repository(root,repo)
         def read_current(age):
-            record=load(repo,witness,witness_public,tenant,config_public,age)
+            record=load(repo,witness,witness_public,tenant,config_public,age,
+                        account_challenge=account_challenge,clock=clock)
             require(record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
                     "bootstrap_enrolled_recipients_mismatch")
             check()
@@ -521,10 +524,13 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
               config_public,witness_public,*,clock=time.time,prepare_volumes=True):
     """Private SSH read of the exact committed pre-writer snapshot on one role."""
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
-    require(request=={"tenant":tenant,"alias":alias,"action":"read"},
+    base={"tenant":tenant,"alias":alias,"action":"read"}
+    challenge=request.get("challenge")
+    require(request==base or (isinstance(challenge,dict) and request=={**base,"challenge":challenge}),
             "invalid_account_read_request")
     with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
-                        clock=clock,prepare_volumes=prepare_volumes) as (roles,read_current,_):
+                        clock=clock,prepare_volumes=prepare_volumes,
+                        account_challenge=challenge) as (roles,read_current,_):
         replica=existing_identity(key_root,tenant,".pem")
         age=existing_identity(key_root,tenant,".age")
         require(fingerprint(replica,True)==roles[role]["fingerprint"]

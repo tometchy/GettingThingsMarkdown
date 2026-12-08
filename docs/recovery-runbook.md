@@ -807,11 +807,16 @@ only the existing signed candidate from Sync, sends its proof to History
 and commits the same two-proof anchor before dual read. A new request's
 credentials are never used to recreate the lost candidate. A bound
 challenge may be renewed; an expired unbound alias remains blocked.
+For a bound account with no published candidate, lookup may read the OLD
+committed snapshot only after both hosts independently verify the exact
+anchored refs and watermark under the signed account challenge (renewed if
+expired). This does not acknowledge the interrupted mutation; a subsequent
+auth update can proceed using that challenge. A divergent host still blocks.
 If logs report account_resume_candidate_missing or account_api_pending_reconciliation,
 inspect existing witness challenge/enrollment and exact refs on both hosts.
 Do not reset, create an alternate UUID, extend/release the alias or manually
-publish a candidate. Missing, dirty or partially initialized candidates
-before signing still need a separately verified recovery procedure. No
+publish a candidate. Missing, dirty or partially initialized bootstrap
+candidates still need a separately verified recovery procedure. No
 automatic SMTP delivery of a lost plaintext token; resend after cooldown.
 This is development-only; repeated recovery has a cost and distributed
 abuse/cost admission and real two-host HTTP/SMTP tests remain required.
