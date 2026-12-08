@@ -23,4 +23,9 @@ for n in "${names[@]}"; do
   endpoint="$(docker port "$n" 2379/tcp | head -n1)"
   args+=(--endpoint "http://$endpoint")
 done
-python3 tests/integration/witness-etcd.py "${args[@]}" --stop "${names[1]}" --stop "${names[2]}"
+if [[ "${1:-}" == --account-http-e2e ]]; then
+  sudo --preserve-env=GITHUB_ACTIONS env KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}" \
+    python3 tests/integration/account-http-e2e.py "${args[@]}"
+else
+  python3 tests/integration/witness-etcd.py "${args[@]}" --stop "${names[1]}" --stop "${names[2]}"
+fi

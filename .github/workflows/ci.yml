@@ -303,7 +303,7 @@ jobs:
           done
   storage-controller-kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Build only the storage controller
@@ -336,6 +336,12 @@ jobs:
       - name: Verify native final account allocation and bootstrap admission
         if: ${{ !cancelled() && steps.kind_ready.outcome == 'success' && steps.helm_ready.outcome == 'success' && steps.controller_ready.outcome == 'success' }}
         run: python3 tests/integration/account-allocator-kind.py
+      - name: Real public HTTP account recovery on two native pre-writer replicas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age openssh-server
+          docker build --target api-runtime -f src/ControlPlane/Dockerfile -t gtm/controlplane:account-e2e .
+          bash tests/integration/witness-etcd.sh --account-http-e2e
   infrastructure:
     runs-on: ubuntu-latest
     steps:

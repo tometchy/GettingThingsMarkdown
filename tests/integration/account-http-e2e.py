@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Public HTTP -> native two-role account bootstrap/update, on disposable CI.
+
+Two separate loop-backed VGs, mount namespaces, SSH daemons, role keys and
+kind worker CRI sockets; one runner/kernel, synthetic disk health, loopback
+etcd transport. No mock account store, SSH command, Git or SMTP transport.
+Never run against a non-disposable cluster or physical disk.
+"""
+import argparse
+import base64
+from contextlib import ExitStack
+from email import policy
+from email.parser import BytesParser
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
+from account_enrollment import authorities
+from account_ssh_install import install
+from account_host import REPOSITORY
+from recovery_crypto import RecoveryError
+from recovery_witness import Witness, account_watermark
+from witness_api import make_server, tls_context
+from witness_etcd import EtcdStore
+from witness_watermark import WatermarkedStore
+
+EMAIL = "account-e2e@example.invalid"
+IMAGE = "gtm/controlplane:account-e2e"
+CLASS = "gtmd-ci-http-account"
+ROLES = ("sync", "history")
+
+
+def run(*args, data=None, check=True, timeout=120):
+    p = subprocess.run([str(x) for x in args], input=data, capture_output=True, timeout=timeout)
+    if check and p.returncode:
+        # Never include arbitrary stdout/stderr (credentials or account data).
+        raise RuntimeError(f"{args[0]} {args[1]} failed ({p.returncode})")
+    return p.stdout
+
+
+def k(*args, **kw):
+    return run("kubectl", "--context", "kind-gtm", *args, **kw)
+
+
+def obj(*args):
+    return json.loads(k(*args, "-o", "json"))
+
+
+def apply(value):
+    k("apply", "-f", "-", data=json.dumps(value).encode())
+
+
+def write(path, value):
+    path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+    path.chmod(0o600)
+    return str(path)
+
+
+def copy(src, dest):
+    shutil.copyfile(src, dest)
+    dest.chmod(0o600)
+    return str(dest)
+
+
+def port(host="127.0.0.1"):
+    with socket.socket() as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
+
+
+def eventually(fn, seconds=60):
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            if fn():
+                return
+        except (OSError, RecoveryError):
+            pass
+        if time.monotonic() >= deadline:
+            raise AssertionError("fixture readiness timeout")
+        time.sleep(1)
+
+
+def listening(host, p):
+    with socket.create_connection((host, p), timeout=1):
+        return True
+
+
+def edkey(root, name):
+    key, pub = root/(name+".pem"), root/(name+".pub")
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-out", key)
+    key.chmod(0o600)
+    run("openssl", "pkey", "-in", key, "-pubout", "-out", pub)
+    return str(key), str(pub)
+
+
+def certificate(root, name, ca, ca_key, usage):
+    key, cert, csr, ext = (root/(name+s) for s in (".key", ".crt", ".csr", ".ext"))
+    run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj",
+        "/CN="+name, "-keyout", key, "-out", csr)
+    ext.write_text("extendedKeyUsage="+usage+"\nsubjectAltName=IP:127.0.0.1,IP:127.0.0.2\n")
+    run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+        "-set_serial", str(secrets.randbits(120)+1), "-days", "1", "-sha256",
+        "-extfile", ext, "-out", cert)
+    key.chmod(0o600)
+    fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    return str(cert), str(key), fp
+
+
+class MailSink(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, cert, key):
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(cert, key)
+        self.links = []
+        self.lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), MailHandler)
+
+
+class MailHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        conn = self.request
+        conn.settimeout(15)
+        reader = conn.makefile("rb")
+        tls = False
+        authorized = False
+        def reply(line):
+            conn.sendall(line+b"\r\n")
+        try:
+            reply(b"220 gtmd-ci ESMTP")
+            while True:
+                line = reader.readline(8192)
+                if not line:
+                    return
+                command = line.strip().upper()
+                if command.startswith(b"EHLO"):
+                    conn.sendall(b"250-gtmd-ci\r\n250 AUTH LOGIN\r\n" if tls
+                                 else b"250-gtmd-ci\r\n250 STARTTLS\r\n")
+                elif command == b"STARTTLS" and not tls:
+                    reply(b"220 Ready")
+                    reader.close()
+                    conn = self.server.tls.wrap_socket(conn, server_side=True)
+                    reader = conn.makefile("rb")
+                    tls = True
+                elif command.startswith(b"AUTH LOGIN") and tls:
+                    if len(line.split()) == 2:
+                        reply(b"334 VXNlcm5hbWU6")
+                        reader.readline(8192)
+                    reply(b"334 UGFzc3dvcmQ6")
+                    reader.readline(8192)
+                    authorized = True
+                    reply(b"235 authenticated")
+                elif authorized and (command.startswith(b"MAIL FROM:") or command.startswith(b"RCPT TO:")):
+                    reply(b"250 OK")
+                elif authorized and command == b"DATA":
+                    reply(b"354 End with dot")
+                    raw = bytearray()
+                    while True:
+                        part = reader.readline(8192)
+                        if part == b".\r\n":
+                            break
+                        if not part or len(raw)+len(part) > 65536:
+                            return
+                        raw.extend(part[1:] if part.startswith(b"..") else part)
+                    msg = BytesParser(policy=policy.default).parsebytes(raw)
+                    body = msg.get_body(preferencelist=("plain",)).get_content()
+                    links = re.findall(r"https://[^\s]+/api/auth/verify-email\?[^\s]+", body)
+                    if len(set(links)) != 1:
+                        return
+                    with self.server.lock:
+                        self.server.links.append(links[0])
+                        lose_ack = len(self.server.links) <= 2
+                    if lose_ack:
+                        return  # deliberately drop both DATA acknowledgments
+                    reply(b"250 stored")
+                elif command == b"QUIT":
+                    reply(b"221 Bye")
+                    return
+                else:
+                    reply(b"503 invalid command")
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            reader.close()
+            conn.close()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def http(p, path, expected, payload=None, token=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{p}"+path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Content-Type":"application/json", **({"Authorization":"Bearer "+token} if token else {})})
+    try:
+        response = HTTP.open(req, timeout=500)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        raw = response.read(65536)
+        if response.status != expected:
+            raise AssertionError(f"{path.split('?')[0]}: expected {expected}, got {response.status}")
+        return json.loads(raw) if raw and response.headers.get_content_type().endswith("json") else None
+
+
+def main(endpoints):
+    assert os.geteuid() == 0 and os.environ.get("GITHUB_ACTIONS") == "true"
+    assert run("kubectl", "config", "current-context").strip() == b"kind-gtm"
+    assert set(run("kind", "get", "nodes", "--name", "gtm").decode().split()) >= {"gtm-worker","gtm-worker2"}
+    os.umask(0o077)
+    suffix = uuid.uuid4().hex[:8]
+    with tempfile.TemporaryDirectory(prefix="gtmd-http-ci-", dir="/run") as tmp, ExitStack() as stack:
+        root = Path(tmp)
+        ca, ca_key = root/"ca.crt", root/"ca.key"
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=GTMD disposable CI", "-keyout", ca_key, "-out", ca)
+        witness_key, witness_pub = edkey(root, "witness-sign")
+        config_key, config_pub = edkey(root, "config-sign")
+        routing = os.urandom(32)
+        routing_path = write(root/"routing", routing)
+        certs = {n:certificate(root,n,ca,ca_key,usage) for n,usage in (
+            ("witness","serverAuth"), ("coordinator","clientAuth"), ("alias","clientAuth"),
+            ("sync-host","clientAuth"), ("history-host","clientAuth"),
+            ("source","serverAuth"), ("target","clientAuth"), ("smtp","serverAuth"))}
+        storage = {"storageClasses":[CLASS], "nodes":[]}
+        clouds = dict(zip(ROLES, ("a","b")))
+        requests = {role+"-data":64*1024**2 for role in ROLES}
+        cfg = {"storageClass":CLASS,"clouds":clouds,"requests":requests,"hosts":{}}
+        host_info, authority_cfg = {}, {}
+        code = root/"code"
+        for folder in ("server/integrity","server/storage-controller"):
+            dest = code/folder
+            dest.mkdir(parents=True)
+            for py in (ROOT/folder).glob("*.py"):
+                copy(py,dest/py.name)
+        k("create","namespace","gtm-storage-reports",check=False)
+        apply({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":CLASS},
+               "provisioner":"kubernetes.io/no-provisioner","volumeBindingMode":"Immediate"})
+        manifest = run("helm","template","gtm",ROOT/"infrastructure/helm/gtm-controlplane",
+            "--show-only","templates/account-allocator.yaml","--set","accountAllocator.enabled=true",
+            "--set","accountAllocator.storageClass="+CLASS)
+        k("apply","-f","-",data=manifest)
+        kc = json.loads(k("config","view","--raw","--minify","-o","json"))["clusters"][0]["cluster"]
+        kube_ca = base64.b64decode(kc["certificate-authority-data"])
+        api_token = k("-n","gtm-system","create","token","gtm-account-allocator","--duration=45m")
+        host_token = k("-n","gtm-system","create","token","gtm-account-host-reader","--duration=45m")
+        if not Path("/usr/bin/crictl").exists():
+            run("docker","cp","gtm-worker:/usr/bin/crictl","/usr/bin/crictl")
+            stack.callback(Path("/usr/bin/crictl").unlink)
+        for i, role in enumerate(ROLES):
+            node_name = ("gtm-worker","gtm-worker2")[i]
+            node = obj("get","node",node_name)["metadata"]
+            host = root/role
+            host.mkdir(mode=0o700)
+            (host/"keys").mkdir(mode=0o700)
+            (host/"lock").mkdir(mode=0o700)
+            pool = host/"pool"
+            pool.mkdir(mode=0o700)
+            pv_name = "ci-http-"+role+"-"+suffix
+            mount = pool/pv_name
+            mount.mkdir(mode=0o700)
+            disk_id = str(i+1)*24
+            storage["nodes"].append({"name":node_name,"uid":node["uid"],
+                "hostname":node["labels"]["kubernetes.io/hostname"],"cloud":clouds[role],
+                "disks":[{"id":disk_id,"mount":str(pool)}]})
+            image = host/"disk.img"
+            with image.open("wb") as f:
+                f.truncate(256*1024**2)
+            loop = run("losetup","--find","--show",image).decode().strip()
+            assert re.fullmatch(r"/dev/loop\d+",loop)
+            stack.callback(run,"losetup","-d",loop,check=False)
+            run("lvm","pvcreate","--yes",loop)
+            vg = "gtmd-ci-"+role+"-"+suffix
+            run("lvm","vgcreate",vg,loop)
+            stack.callback(run,"lvm","vgremove","-ff","--yes",vg,check=False)
+            vg_uuid = run("lvm","vgs","--noheadings","-o","vg_uuid",vg).decode().strip()
+            apply({"apiVersion":"v1","kind":"PersistentVolume",
+                "metadata":{"name":pv_name,"labels":{"gtmd.io/account-pool":"true"},
+                "annotations":{"gtmd.io/node":node_name,"gtmd.io/node-uid":node["uid"],"gtmd.io/disk-id":disk_id}},
+                "spec":{"storageClassName":CLASS,"capacity":{"storage":"64Mi"},"accessModes":["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy":"Retain","local":{"path":str(mount)},
+                "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                    {"key":"kubernetes.io/hostname","operator":"In","values":[node["labels"]["kubernetes.io/hostname"]]}]}]}}}})
+            k("wait","--for=jsonpath={.status.phase}=Available","pv/"+pv_name,"--timeout=60s")
+            pv_uid = obj("get","pv",pv_name)["metadata"]["uid"]
+            address = ("127.0.0.1","127.0.0.2")[i]
+            url = f"https://{address}:{port(address)}"+"/{tenant}/repo.git"
+            authority_key, authority_pub = edkey(host,"authority")
+            authority_cfg[role] = {"cloud":clouds[role],"publicKey":authority_pub,"sourceUrlTemplate":url}
+            machine = uuid.uuid4().hex
+            (host/"machine-id").write_text(machine+"\n")
+            write(host/"pool.json",{"role":role,"machineId":machine,"nodeName":node_name,"storageClass":CLASS,
+                "clouds":clouds,"requests":requests,"sourceUrlTemplate":url,
+                "slots":{pv_uid:{"pvName":pv_name,"mount":str(mount),"vgName":vg,"vgUuid":vg_uuid}}})
+            for name in ("ssh-host","ssh-client"):
+                run("ssh-keygen","-q","-t","ed25519","-N","","-f",host/name)
+            host_info[role] = (host,mount,address,port(address),node_name,node["uid"])
+        store = EtcdStore(endpoints,insecure_test=True)
+        eventually(lambda: store.read("registration-admission") is not None)
+        watermark = root/"watermark"
+        watermark.mkdir(mode=0o700)
+        auth_path = write(root/"authorities.json",authority_cfg)
+        witness = Witness(None,{},witness_key,store=WatermarkedStore(store,watermark),
+                          account_authorities=authorities(auth_path,witness_key))
+        wc,wk,_ = certs["witness"]
+        wserver = make_server(("127.0.0.1",0),tls_context(wc,wk,str(ca)),witness,
+            {certs["coordinator"][2]},alias_fingerprints={certs["alias"][2]},
+            account_host_fingerprints={certs[r+"-host"][2] for r in ROLES})
+        def serve(server):
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+        serve(wserver)
+        witness_url = "https://127.0.0.1:"+str(wserver.server_address[1])
+        smtp = MailSink(*certs["smtp"][:2])
+        serve(smtp)
+        api_dir = root/"api"
+        api_dir.mkdir(mode=0o700)
+        daemons = {}
+        Path("/run/sshd").mkdir(exist_ok=True,mode=0o755)
+        for role,(host,mount,address,ssh_port,node_name,node_uid) in host_info.items():
+            write(host/"storage.json",storage)
+            write(host/"kube.ca",kube_ca)
+            write(host/"kube.token",host_token)
+            copy(ca,host/"witness.ca")
+            copy(certs[role+"-host"][0],host/"witness.crt")
+            copy(certs[role+"-host"][1],host/"witness.key")
+            transport = {"witnessPublic":witness_pub,"configPublic":config_pub,
+                         "tlsCa":str(ca),"tlsCert":certs["source" if role=="sync" else "target"][0],
+                         "tlsKey":certs["source" if role=="sync" else "target"][1]}
+            if role=="sync":
+                transport.update(configSigning=config_key,routingKey=routing_path,bind=address,
+                                 targetFingerprint=certs["target"][2])
+            write(host/"bootstrap.json",transport)
+            node_pid = run("docker","inspect","-f","{{.State.Pid}}",node_name).decode().strip()
+            cri = f"/proc/{int(node_pid)}/root/run/containerd/containerd.sock"
+            install(host,code,host/"ssh-client.pub",kc["server"],witness_url,cri)
+            known = "["+address+"]:"+str(ssh_port)+" "+" ".join((host/"ssh-host.pub").read_text().split()[:2])+"\n"
+            write(api_dir/(role+".known"),known.encode())
+            copy(host/"ssh-client",api_dir/(role+".ssh"))
+            cfg["hosts"][node_uid] = {"destination":"root@"+address,"port":ssh_port,
+                "identityFile":"/config/"+role+".ssh","knownHostsFile":"/config/"+role+".known"}
+            ssh_config = host/"sshd_config"
+            ssh_config.write_text("\n".join([f"Port {ssh_port}",f"ListenAddress {address}",
+                f"HostKey {host/'ssh-host'}",f"PidFile {host/'sshd.pid'}",
+                f"AuthorizedKeysFile {host/'authorized_keys'}","PermitRootLogin forced-commands-only",
+                "PasswordAuthentication no","KbdInteractiveAuthentication no","PubkeyAuthentication yes",
+                "UsePAM yes","StrictModes yes","AllowUsers root","PermitTTY no","AllowTcpForwarding no",
+                "X11Forwarding no","AllowAgentForwarding no","PermitTunnel no","PermitUserEnvironment no"])+"\n")
+            run("/usr/sbin/sshd","-t","-f",ssh_config)
+            daemon = subprocess.Popen(["unshare","--mount","--propagation","private","sh","-ec",
+                'mount --bind "$1" /run/lock; mount --bind "$2" /etc/machine-id; exec /usr/sbin/sshd -D -e -f "$3"',
+                "sh",str(host/"lock"),str(host/"machine-id"),str(ssh_config)],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            daemons[role] = daemon
+            def stop_host(p,m):
+                if p.poll() is None:
+                    run("nsenter","--mount=/proc/"+str(p.pid)+"/ns/mnt","umount",m,check=False)
+                    p.terminate()
+                    p.wait(timeout=15)
+            stack.callback(stop_host,daemon,mount)
+            eventually(lambda: listening(address,ssh_port))
+        assert os.readlink(f"/proc/{daemons['sync'].pid}/ns/mnt") != os.readlink(f"/proc/{daemons['history'].pid}/ns/mnt")
+        write(api_dir/"inventory.json",storage)
+        write(api_dir/"coordinator.json",cfg)
+        write(api_dir/"kube.ca",kube_ca)
+        write(api_dir/"kube.token",api_token)
+        copy(ca,api_dir/"ca.crt")
+        copy(witness_pub,api_dir/"witness.pub")
+        write(api_dir/"routing",routing)
+        for n in ("alias","coordinator"):
+            copy(certs[n][0],api_dir/(n+".crt"))
+            copy(certs[n][1],api_dir/(n+".key"))
+        files = {"inventory":"inventory.json","coordinatorInventory":"coordinator.json","kubeCa":"kube.ca",
+            "kubeToken":"kube.token","witnessCa":"ca.crt","aliasCert":"alias.crt","aliasKey":"alias.key",
+            "coordinatorCert":"coordinator.crt","coordinatorKey":"coordinator.key",
+            "witnessPublic":"witness.pub","routingKey":"routing"}
+        write(api_dir/"api.json",{**{k:"/config/"+v for k,v in files.items()},
+            "kubeEndpoint":kc["server"],"witnessEndpoint":witness_url,"registrationEmails":[EMAIL]})
+        for path in [api_dir,*api_dir.iterdir()]:
+            os.chown(path,1000,1000)
+        env = root/"api.env"
+        env.write_text("\n".join([ "ASPNETCORE_ENVIRONMENT=Development",
+            "GTM_GIT_ACCOUNT_CONFIG=/config/api.json","GTM_DB=Data Source=/app/data/forbidden.sqlite",
+            "GTM_JWT_SECRET="+secrets.token_hex(32),
+            "GTM_VERIFICATION_TOKEN_KEY="+base64.b64encode(os.urandom(32)).decode(),
+            "GTM_SMTP_HOST=127.0.0.1","GTM_SMTP_PORT="+str(smtp.server_address[1]),
+            "GTM_SMTP_USERNAME=fixture","GTM_SMTP_PASSWORD="+secrets.token_hex(16),
+            "GTM_SMTP_FROM=verify@example.invalid","GTM_PUBLIC_URL=https://127.0.0.1",
+            "SSL_CERT_FILE=/config/ca.crt"])+"\n")
+        ports = [port(),port()]
+        assert ports[0]!=ports[1]
+        containers = ["gtmd-http-"+suffix+"-a","gtmd-http-"+suffix+"-b"]
+        for name,p in zip(containers,ports):
+            run("docker","run","-d","--network","host","--name",name,"--env-file",env,
+                "-e",f"ASPNETCORE_URLS=http://127.0.0.1:{p}",
+                "-v",f"{api_dir}:/config:ro",IMAGE)
+            stack.callback(run,"docker","rm","-f",name,check=False)
+            eventually(lambda: http(p,"/healthz",200) is not None)
+        def health():
+            now = time.time()
+            for n in storage["nodes"]:
+                report = {"node":n["name"],"nodeUid":n["uid"],"inventoryOk":True,"checkedUnix":now,
+                          "disks":[{"id":n["disks"][0]["id"],"state":"healthy","checkedUnix":now}]}
+                apply({"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"gtm-storage-reports",
+                    "name":n["name"],"annotations":{"gtmd.io/node-uid":n["uid"]}},
+                    "data":{"report.json":json.dumps(report)}})
+        def committed(tenant,version):
+            state = witness.status(tenant)
+            assert account_watermark(state["accountWatermark"],witness_pub,tenant)["version"] == version
+            assert state["generation"] == version and not state.get("challenge")
+            refs = []
+            for role,daemon in daemons.items():
+                repo = host_info[role][1]/REPOSITORY[role]
+                prefix = ["nsenter","--mount=/proc/"+str(daemon.pid)+"/ns/mnt",
+                          "git","-c","safe.directory="+str(repo),"--git-dir",str(repo)]
+                run(*prefix,"fsck","--full","--strict")
+                lines = run(*prefix,"for-each-ref","--format=%(refname) %(objectname)").decode().splitlines()
+                refs.append(dict(line.split() for line in lines))
+            assert refs[0] == refs[1] == state["refs"]
+        a,b = ports
+        password = secrets.token_hex(20)
+        login = {"email":EMAIL,"password":password}
+        health()
+        try:
+            for p in ports:
+                http(p,"/readyz",503)
+            print("HTTP E2E: register through real coordinator; lose both SMTP DATA ACKs",flush=True)
+            http(a,"/api/auth/register",503,{**login,"plan":"basic"})
+            assert len(smtp.links)==2 and smtp.links[0]==smtp.links[1]
+            first = http(b,"/api/auth/login",200,login)
+            account = first["account"]
+            assert not account["emailVerified"] and not account["canWrite"]
+            tenant = "gtm-"+uuid.UUID(account["id"]).hex
+            committed(tenant,1)
+            http(b,"/api/auth/register",409,{**login,"password":secrets.token_hex(20),"plan":"basic"})
+            http(b,"/api/auth/resend-verification",200,{"email":EMAIL})
+            assert len(smtp.links)==2
+            # Restart the accepting API and let the actual 10-minute cooldown
+            # elapse. No clock manipulation or direct mutation of signed state.
+            run("docker","restart",containers[0])
+            eventually(lambda: http(a,"/healthz",200) is not None)
+            print("HTTP E2E: real verification cooldown; independent API recovers committed link",flush=True)
+            time.sleep(601)
+            health()
+            http(a,"/api/auth/resend-verification",200,{"email":EMAIL})
+            assert len(smtp.links)==3 and smtp.links[2]==smtp.links[0]
+            committed(tenant,2)
+            parsed = urllib.parse.urlsplit(smtp.links[0])
+            http(b,parsed.path+"?"+parsed.query,302)
+            committed(tenant,3)
+            http(a,parsed.path+"?"+parsed.query,400)
+            final = http(a,"/api/auth/login",200,login)
+            assert final["account"]["id"]==account["id"] and final["account"]["emailVerified"]
+            assert not final["account"]["canWrite"]
+            http(b,"/api/auth/login",401,{**login,"password":secrets.token_hex(20)})
+            view = http(b,"/api/account",200,token=final["accessToken"])
+            assert view["id"]==account["id"] and view["emailVerified"] and not view["canWrite"]
+            http(a,"/api/tenant",404,token=final["accessToken"])
+            for name in containers:
+                run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
+            print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery; no SQLite or writer",flush=True)
+        except Exception:
+            for name in containers:
+                logs = run("docker","logs",name,check=False).decode(errors="replace")
+                for reason in re.findall(r"Account coordinator blocked: ([a-z][a-z0-9_]{0,100})",logs):
+                    print("account coordinator:",reason,flush=True)
+            raise
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--endpoint",action="append",required=True)
+    main(p.parse_args().endpoint)
