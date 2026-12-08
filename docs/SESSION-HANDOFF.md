@@ -19,9 +19,11 @@ Sprawdź aktualny main, wszystkie otwarte PR-y, ich dokładne head SHA, konflikt
 
 ## 2. Aktualny stan prac — punkt kontrolny 2026-12-08
 
-### 2026-12-08 — wspólny HTTP E2E (CI, oczekuje na dowód)
+### 2026-12-08 — wspólny HTTP E2E (pierwszy CI FAIL, poprawka fixture)
 
-Development: the integrated HTTP test additionally stops History after native unmount, checks HTTP 503 and unchanged witness state, restarts the role in a new mount namespace, checks existing-only remount and exact dual Git/age account read. This is a controlled pre-writer role outage on one disposable runner, not production failover. New CI pending.
+Exact-head CI 48110434817 (`67c668dbc1d386142d8d2c81209224009e105c1b`) finished 9/10 PASS; `storage-controller-kind` failed before HTTP assertions while copying crictl from a hard-coded kind node path. Fixture now discovers the actual node executable, follows symlinks on copy into the restricted wrapper PATH and checks each real CRI socket before installing the host command. The source URL intentionally retains the literal `{tenant}` placeholder; no tenant UUID exists before registration. Quorum readiness still requires a successful linearizable read. No runtime/security requirement changed, no gate closed, new exact-head CI required.
+
+Development: the integrated HTTP test additionally stops History after native unmount, checks HTTP 503 and unchanged witness state, restarts the role in a new mount namespace, checks existing-only remount and exact dual Git/age account read. This is a controlled pre-writer role outage on one disposable runner, not production failover. CI 48110434817 failed during fixture setup; see above.
 
 Development integration fix: Git upload-pack rejects a UID-1000 bare repository when the restricted root host starts it (reproduced with real local Git; explicit --git-dir rev-parse succeeded, unscoped upload-pack failed). The existing guarded source now supplies command-scoped safe.directory for only the canonical path already validated by its guard; no wildcard or global setting. ControlPlane image also guarantees a passwd/group entry for UID/GID 1000, required by native OpenSSH, without switching to root. Full integration CI remains required.
 

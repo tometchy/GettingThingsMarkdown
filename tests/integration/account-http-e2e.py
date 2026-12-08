@@ -269,9 +269,17 @@ def main(endpoints):
         kube_ca = base64.b64decode(kc["certificate-authority-data"])
         api_token = k("-n","gtm-system","create","token","gtm-account-allocator","--duration=45m")
         host_token = k("-n","gtm-system","create","token","gtm-account-host-reader","--duration=45m")
-        if not Path("/usr/bin/crictl").exists():
-            run("docker","cp","gtm-worker:/usr/bin/crictl","/usr/bin/crictl")
-            stack.callback(Path("/usr/bin/crictl").unlink)
+        # The restricted host wrapper deliberately excludes /usr/local/bin.
+        # kind images may install crictl there instead of /usr/bin.
+        cri_tool = Path("/usr/bin/crictl")
+        if not cri_tool.exists():
+            node_tool = run("docker", "exec", "gtm-worker", "sh", "-ec",
+                            "command -v crictl").decode().strip()
+            if not re.fullmatch(r"/[A-Za-z0-9_./-]+/crictl", node_tool):
+                raise RuntimeError("kind_crictl_path_invalid")
+            stack.callback(cri_tool.unlink, missing_ok=True)
+            run("docker", "cp", "-L", "gtm-worker:"+node_tool, cri_tool)
+        run(cri_tool, "--version")
         for i, role in enumerate(ROLES):
             node_name = ("gtm-worker","gtm-worker2")[i]
             node = obj("get","node",node_name)["metadata"]
@@ -309,6 +317,7 @@ def main(endpoints):
             k("wait","--for=jsonpath={.status.phase}=Available","pv/"+pv_name,"--timeout=60s")
             pv_uid = obj("get","pv",pv_name)["metadata"]["uid"]
             address = ("127.0.0.1","127.0.0.2")[i]
+            # Keep the literal tenant placeholder until registration assigns a UUID.
             url = f"https://{address}:{port(address)}"+"/{tenant}/repo.git"
             authority_key, authority_pub = edkey(host,"authority")
             authority_cfg[role] = {"cloud":clouds[role],"publicKey":authority_pub,"sourceUrlTemplate":url}
@@ -321,7 +330,11 @@ def main(endpoints):
                 run("ssh-keygen","-q","-t","ed25519","-N","","-f",host/name)
             host_info[role] = (host,mount,address,port(address),node_name,node["uid"])
         store = EtcdStore(endpoints,insecure_test=True)
-        eventually(lambda: store.read("registration-admission") is not None)
+        def quorum_ready():
+            # read() returns (None, 0) for an absent key on a healthy quorum.
+            store.read("registration-admission")
+            return True
+        eventually(quorum_ready)
         watermark = root/"watermark"
         watermark.mkdir(mode=0o700)
         auth_path = write(root/"authorities.json",authority_cfg)
@@ -374,6 +387,9 @@ def main(endpoints):
             write(host/"bootstrap.json",transport)
             node_pid = run("docker","inspect","-f","{{.State.Pid}}",node_name).decode().strip()
             cri = f"/proc/{int(node_pid)}/root/run/containerd/containerd.sock"
+            # Verify the exact real socket before installing the privileged
+            # forced command; no fallback to another host's CRI.
+            run(cri_tool, "--runtime-endpoint", "unix://"+cri, "pods", "-o", "json")
             install(host,code,host/"ssh-client.pub",kc["server"],witness_url,cri)
             known = "["+address+"]:"+str(ssh_port)+" "+" ".join((host/"ssh-host.pub").read_text().split()[:2])+"\n"
             write(api_dir/(role+".known"),known.encode())
