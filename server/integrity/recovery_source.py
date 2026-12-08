@@ -130,7 +130,19 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, re
                        "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,
                        "GIT_NO_REPLACE_OBJECTS":"1","GIT_NO_LAZY_FETCH":"1",
                        "GIT_TERMINAL_PROMPT":"0"}
-                args = ["git","-c","uploadpack.allowTipSHA1InWant=false",
+                # A role-owned repository (UID 1000) is served by the root
+                # host process. Git upload-pack performs its own ownership
+                # check even though explicit --git-dir inspection succeeded.
+                # Trust only the exact path revalidated by the host guard;
+                # never change system/global safe.directory or allow "*".
+                trusted = []
+                if guard:
+                    path = Path(repo)
+                    require(path.is_absolute() and path.resolve(strict=True) == path
+                            and path.is_dir() and "*" not in str(path),
+                            "source_guarded_path_not_canonical")
+                    trusted = ["-c", "safe.directory=" + str(path)]
+                args = ["git",*trusted,"-c","uploadpack.allowTipSHA1InWant=false",
                         "-c","uploadpack.allowReachableSHA1InWant=false",
                         "-c","uploadpack.allowAnySHA1InWant=false",
                         "-c","uploadpack.allowFilter=false",

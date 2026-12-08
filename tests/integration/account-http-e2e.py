@@ -487,7 +487,8 @@ def main(endpoints):
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery; no SQLite or writer",flush=True)
         except Exception:
             for name in containers:
-                logs = run("docker","logs",name,check=False).decode(errors="replace")
+                log = subprocess.run(["docker","logs",name],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
+                logs = log.stdout.decode(errors="replace")
                 for reason in re.findall(r"Account coordinator blocked: ([a-z][a-z0-9_]{0,100})",logs):
                     print("account coordinator:",reason,flush=True)
             raise

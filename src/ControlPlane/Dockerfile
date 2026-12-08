@@ -13,6 +13,8 @@ RUN sed -i 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu
     && apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o APT::Update::Error-Mode=any update \
     && apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3 openssh-client openssl \
     && rm -rf /var/lib/apt/lists/* \
+    && (getent group 1000 >/dev/null || groupadd --gid 1000 gtmd) \
+    && (getent passwd 1000 >/dev/null || useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin gtmd) \
     && mkdir -p /app/data && chown -R 1000:1000 /app
 # Root-owned code, one-shot invocation in the existing ControlPlane only.
 COPY server/integrity/*.py /opt/gtmd-account/
