@@ -133,9 +133,11 @@ public sealed class GitAccountAuthModeTests
         }
     }
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ResendAfterLostSmtpAckReusesCommittedToken(bool loseBothAcks)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ResendAfterLostSmtpAckReusesCommittedToken(bool loseBothAcks, bool nativeSmtp)
     {
         var db = Path.Combine(Path.GetTempPath(), "gtm-git-ack-" + Guid.NewGuid() + ".db");
         var settings = new Dictionary<string, string>
@@ -159,6 +161,19 @@ public sealed class GitAccountAuthModeTests
                 false, false, new PasswordHasher<Account>());
             var store = new Store(seed);
             var delivered = new List<string>();
+            void Accept(string body)
+            {
+                var match = Regex.Match(body, @"&token=([A-F0-9]{64})");
+                Assert.True(match.Success);
+                var token = match.Groups[1].Value;
+                Assert.Equal(1, store.Attempts);
+                Assert.True(EmailVerificationService.Matches(token,
+                    store.Snapshot.VerificationTokenHash!));
+                delivered.Add(token);
+            }
+            using var smtp = nativeSmtp ? new NativeVerificationSmtp(loseBothAcks, Accept) : null;
+            if (smtp is not null)
+                Environment.SetEnvironmentVariable("GTM_SMTP_PORT", smtp.Port.ToString());
             using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
             {
                 host.UseEnvironment("Development");
@@ -166,28 +181,27 @@ public sealed class GitAccountAuthModeTests
                 {
                     services.RemoveAll<IAccountAuthStore>();
                     services.AddSingleton<IAccountAuthStore>(store);
-                    services.RemoveAll<EmailVerificationService>();
-                    services.AddSingleton(sp => new EmailVerificationService(
-                        sp.GetRequiredService<IConfiguration>(), (message, ct) =>
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            var match = Regex.Match(message.Body, @"&token=([A-F0-9]{64})");
-                            Assert.True(match.Success);
-                            var token = match.Groups[1].Value;
-                            Assert.Equal(1, store.Attempts);
-                            Assert.True(EmailVerificationService.Matches(token,
-                                store.Snapshot.VerificationTokenHash!));
-                            delivered.Add(token); // fixture accepts DATA before losing ACK
-                            if (delivered.Count == 1 || loseBothAcks)
-                                throw new SmtpException(SmtpStatusCode.GeneralFailure, "fixture_lost_smtp_ack");
-                            return Task.CompletedTask;
-                        }));
+                    if (!nativeSmtp)
+                    {
+                        services.RemoveAll<EmailVerificationService>();
+                        services.AddSingleton(sp => new EmailVerificationService(
+                            sp.GetRequiredService<IConfiguration>(), (message, ct) =>
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                Accept(message.Body);
+                                if (delivered.Count == 1 || loseBothAcks)
+                                    throw new SmtpException(SmtpStatusCode.GeneralFailure, "fixture_lost_smtp_ack");
+                                return Task.CompletedTask;
+                            }));
+                    }
+                    // Native cases use the normal DI registration and SmtpClient.
                 });
             });
             using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
                 { AllowAutoRedirect = false });
             using var resend = await client.PostAsJsonAsync("/api/auth/resend-verification",
                 new { email = seed.Email });
+            if (smtp is not null) await smtp.Completion;
             Assert.Equal(loseBothAcks ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK, resend.StatusCode);
             Assert.Equal(2, delivered.Count);
             Assert.Equal(delivered[0], delivered[1]);

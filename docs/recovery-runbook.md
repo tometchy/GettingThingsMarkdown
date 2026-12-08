@@ -861,5 +861,10 @@ Nie resetuj konta, aliasu, refów, hash tokena ani czasu weryfikacji. Nie loguj
 linku/tokena lub SMTP credentials. Po utracie procesu tokenu nie da się
 odtworzyć z SHA-256; recovery po cooldown pozostaje ograniczeniem.
 Test: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~EmailVerificationTests"`.
-Fixture symuluje przyjęcie DATA i utratę ACK, nie rzeczywisty serwer SMTP.
-Pełne E2E HTTP → dwa niezależne hosty Git/age → STARTTLS pozostaje otwarte.
+Test ma również wariant z rzeczywistym TCP/STARTTLS, AUTH LOGIN i MIME DATA
+na loopback: serwer zamyka połączenie po przyjęciu DATA bez finalnego 250.
+Warianty obejmują utratę jednego i obu ACK; normalny SmtpClient, konto fixture.
+Certyfikat jednorazowy przypięty wyłącznie w teście, kontrola hosta pozostaje.
+Przy błędzie sprawdź etap EHLO/STARTTLS/AUTH/DATA i kod HTTP, bez wypisywania
+MIME, tokena, hasła lub klucza. CI nowego head oczekuje. Poprzedni 6d4db59
+CI 48049490700 10/10 PASS. Pełne E2E HTTP → dwa niezależne hosty Git/age → STARTTLS pozostaje otwarte.
