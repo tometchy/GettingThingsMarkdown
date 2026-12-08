@@ -848,3 +848,18 @@ real Git/age/mTLS with fixture SSH/allocation, not a complete two-host HTTP
 and SMTP test. Production registration abuse/anti-enumeration, durable
 interrupted-operation reconciliation, routing, live writer admission, full
 business operations and removal of preview AppDb are still required.
+
+### Verification SMTP ACK (Development Git auth)
+
+Po zatwierdzonym register/resend wysyłka STARTTLS ponawia maksymalnie raz
+na nowym połączeniu ten sam link przy niepewnym ACK, błędzie 4xx lub
+12-sekundowym deadline próby. Nie ponawia trwałego odrzucenia ani anulowanego
+żądania. Dwie wiadomości mogą mieć identyczny token; nie jest to exactly-once.
+HTTP 503 po dwóch błędach nie oznacza, że SMTP nie przyjęło wiadomości.
+Sprawdź skrzynkę; link zachowuje ważność, a resend po 10 min tworzy nowy.
+Nie resetuj konta, aliasu, refów, hash tokena ani czasu weryfikacji. Nie loguj
+linku/tokena lub SMTP credentials. Po utracie procesu tokenu nie da się
+odtworzyć z SHA-256; recovery po cooldown pozostaje ograniczeniem.
+Test: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~EmailVerificationTests"`.
+Fixture symuluje przyjęcie DATA i utratę ACK, nie rzeczywisty serwer SMTP.
+Pełne E2E HTTP → dwa niezależne hosty Git/age → STARTTLS pozostaje otwarte.
