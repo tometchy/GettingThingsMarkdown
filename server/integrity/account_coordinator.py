@@ -108,7 +108,12 @@ def source_session(host, request):
                             require(len(received)<=MAX,"account_source_proof_too_large")
                 require(sent==len(raw) and received.endswith(b"\n") and received.count(b"\n")==1,
                         "invalid_account_source_response")
-            yield decode(bytes(received))
+            response=decode(bytes(received))
+            if isinstance(response,dict) and response.get("state")=="blocked":
+                reason=response.get("reason")
+                require(False,reason if reason=="account_resume_candidate_missing"
+                        else "account_source_command_failed")
+            yield response
             proc.stdin.close()
             require(proc.wait(timeout=180)==0,"account_source_command_failed")
         finally:
@@ -240,12 +245,17 @@ def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,rece
 
 def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_public,
               technical,account,*,clock=time.time,remote=call_host,
-              open_source=source_session,receive=call_host_request):
-    """Allocate, enroll, stage A, independently receive B, then commit one anchor."""
+              open_source=source_session,receive=call_host_request,resume=False):
+    """Allocate/enroll for a new account, or resume its existing signed Git candidate."""
     from tenant_config import validate_initial_account, validate_technical
-    validate_initial_account(account)
-    validate_technical(technical)
-    enrolled=enroll(kube,alias_client,coordinator,storage,cfg,tenant,alias,clock=clock,remote=remote)
+    if resume:
+        require(technical is None and account is None,"account_resume_payload_forbidden")
+        enrolled=existing_enrollment(coordinator.call({"action":"status","tenant":tenant}),tenant,alias)
+        require(enrolled["generation"]==0,"account_resume_state_changed")
+    else:
+        validate_initial_account(account)
+        validate_technical(technical)
+        enrolled=enroll(kube,alias_client,coordinator,storage,cfg,tenant,alias,clock=clock,remote=remote)
     if enrolled["state"]!="account_trust_enrolled":
         return enrolled
     if enrolled["generation"]>0:
@@ -263,8 +273,8 @@ def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_pub
     require(signed.get("tenant")==tenant and signed.get("alias")==alias
             and signed.get("purpose")=="account_bootstrap","bootstrap_challenge_mismatch")
     base={"tenant":tenant,"alias":alias,"challenge":ch}
-    with open_source(hosts["sync"],{**base,"action":"bootstrap-source",
-                                    "technical":technical,"account":account}) as first:
+    payload={"resume":True} if resume else {"technical":technical,"account":account}
+    with open_source(hosts["sync"],{**base,"action":"bootstrap-source",**payload}) as first:
         second=receive(hosts["history"],{**base,"action":"bootstrap-target","sourceProof":first})
     # The existing witness independently verifies both signatures, exact refs,
     # account record digest and reservation in its watermarked CAS.
@@ -287,11 +297,14 @@ def bootstrap(kube,alias_client,coordinator,storage,cfg,tenant,alias,witness_pub
 
 
 def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_version,previous_digest,
-           technical,account,*,clock=time.time,open_source=source_session,receive=call_host_request):
-    """Update an already committed pre-writer account; exact retry, no early ACK."""
+           technical,account,*,clock=time.time,open_source=source_session,receive=call_host_request,resume=False):
+    """Update or finish the existing signed pre-writer candidate; no early ACK."""
     from tenant_config import validate_account,validate_technical,HASH
-    validate_account(account)
-    validate_technical(technical)
+    if resume:
+        require(technical is None and account is None,"account_resume_payload_forbidden")
+    else:
+        validate_account(account)
+        validate_technical(technical)
     require(type(expected_version) is int and expected_version>=1
             and isinstance(previous_digest,str) and HASH.fullmatch(previous_digest),"config_invalid_expected_version")
     status=coordinator.call({"action":"status","tenant":tenant})
@@ -303,8 +316,9 @@ def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_ver
                 "recordDigest":record_digest,"activationAllowed":False}
     if watermark["version"]==expected_version+1:
         record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,receive=receive)
-        require(record["previousConfig"]==previous_digest and record["technical"]==technical
-                and record["account"]==account,"config_update_retry_conflict")
+        require(record["previousConfig"]==previous_digest
+                and (resume or (record["technical"]==technical and record["account"]==account)),
+                "config_update_retry_conflict")
         return result(digest(record),record["generation"])
     require(watermark["version"]==expected_version and watermark["recordDigest"]==previous_digest,
             "config_version_conflict")
@@ -318,8 +332,9 @@ def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_ver
             and ch.get("previousRefs")==status["refs"] and ch["issuedUnix"]<=clock()<ch["expiresUnix"],
             "account_update_challenge_mismatch")
     base={"tenant":tenant,"alias":alias,"challenge":challenge}
+    payload={"resume":True} if resume else {"technical":technical,"account":account}
     with open_source(hosts["sync"],{**base,"action":"update-source","expectedVersion":expected_version,
-                                   "previousDigest":previous_digest,"technical":technical,"account":account}) as first:
+                                   "previousDigest":previous_digest,**payload}) as first:
         second=receive(hosts["history"],{**base,"action":"update-target","sourceProof":first})
     proof=first["payload"]["accountConfig"]
     require(proof["version"]==expected_version+1 and proof["previousConfig"]==previous_digest
@@ -335,6 +350,23 @@ def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_ver
             "account_update_outcome_uncertain")
     return result(proof["recordDigest"],committed[1]["generation"])
 
+
+
+def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
+    """Finish only a signed candidate already on Sync; never allocate or mint credentials."""
+    enrollment=existing_enrollment(state,tenant,alias)
+    initial=enrollment["generation"]==0
+    ch=state.get("challenge")
+    require(isinstance(ch,dict) and ch.get("alias")==alias
+            and ch.get("purpose")==("account_bootstrap" if initial else "account_pre_enrollment"),
+            "account_api_pending_reconciliation")
+    if initial:
+        return bootstrap(None,alias_client,coordinator,None,cfg,tenant,alias,witness_public,
+                         None,None,clock=clock,resume=True)
+    watermark=account_watermark(state["accountWatermark"],witness_public,tenant)
+    require(watermark is not None,"account_watermark_missing")
+    return update(alias_client,coordinator,cfg,tenant,alias,witness_public,
+                  watermark["version"],watermark["recordDigest"],None,None,clock=clock,resume=True)
 
 
 def api_projection(record):
@@ -377,16 +409,23 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
                     "account_api_invalid_tenant")
         return state
     def load(tenant,alias):
+        state=coordinator.call({"action":"status","tenant":tenant},missing_ok=True)
+        require(state is not None,"account_api_pending_reconciliation")
+        resumed=None
+        if state.get("challenge") is not None:
+            resumed=resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,clock=clock)
         record=read_account(alias_client,coordinator,cfg,tenant,alias,witness_public)
         require(record["tenant"]==tenant and alias_for(record["account"]["email"])==alias,
                 "account_api_identity_mismatch")
+        require(resumed is None or digest(record)==resumed["recordDigest"],
+                "account_resume_state_changed")
         return record
     if action=="lookup-email":
         alias=alias_for(request["email"])
         state=alias_state(alias)
         if state["state"]=="unreserved":
             return {"state":"missing"}
-        require(state["state"]=="bound","account_api_pending_reconciliation")
+        require(state["state"] in ("bound","pending"),"account_api_pending_reconciliation")
         record=load(state["tenant"],alias)
         require(record["account"]["email"]==request["email"],"account_api_identity_mismatch")
         return api_projection(record)
@@ -401,6 +440,11 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         alias=alias_for(account["email"])
         state=alias_state(alias)
         if state["state"]=="bound":
+            return {"state":"conflict"}
+        if state["state"]=="pending":
+            # Never grant a token to the new registration request or replace
+            # the original UUID/credentials. Finish the signed candidate only.
+            load(state["tenant"],alias)
             return {"state":"conflict"}
         require(state["state"]=="unreserved","account_api_pending_reconciliation")
         reserved=alias_client.call({"action":"alias-reserve","alias":alias,"tenant":tenant})

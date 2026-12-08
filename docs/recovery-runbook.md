@@ -798,8 +798,23 @@ accountWatermark, PV/PVC/LV and both role host guards using prior sections.
 Never log the private stdin/stdout payload. Do not reset keys or refs, release
 expired alias, delete volumes or re-run registration under a new UUID on
 ambiguity. After committed registration but failed SMTP, use resend after
-the existing ten-minute cooldown. Interrupted uncommitted bootstrap/update
-still requires explicit reconciliation; public retry must fail closed.
+the existing ten-minute cooldown. For a pending alias with enrolled trust
+and a signed bootstrap candidate, retry login or resend in the isolated
+test API; a repeated registration can finish the original signed candidate
+but returns conflict, never a new token. For a bound account with an
+interrupted update, retry lookup/login/account; the coordinator requests
+only the existing signed candidate from Sync, sends its proof to History
+and commits the same two-proof anchor before dual read. A new request's
+credentials are never used to recreate the lost candidate. A bound
+challenge may be renewed; an expired unbound alias remains blocked.
+If logs report account_resume_candidate_missing or account_api_pending_reconciliation,
+inspect existing witness challenge/enrollment and exact refs on both hosts.
+Do not reset, create an alternate UUID, extend/release the alias or manually
+publish a candidate. Missing, dirty or partially initialized candidates
+before signing still need a separately verified recovery procedure. No
+automatic SMTP delivery of a lost plaintext token; resend after cooldown.
+This is development-only; repeated recovery has a cost and distributed
+abuse/cost admission and real two-host HTTP/SMTP tests remain required.
 
 Reproduce contract and native bridge tests:
 ```sh

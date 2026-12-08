@@ -443,8 +443,8 @@ def update_context(api, witness_public, challenge, tenant, clock):
 
 
 def update_source(repo,api,witness_public,challenge,tenant,config_public,config_signing,
-                  age_key,replica_key,expected_version,previous_digest,technical,account,*,clock=time.time):
-    """Stage or reuse the identical next commit on role A, then attest it."""
+                  age_key,replica_key,expected_version,previous_digest,technical,account,*,clock=time.time,resume=False):
+    """Stage or reuse the identical next commit; resume only an existing signed candidate."""
     from replica_evidence import attest
     ch,anchor,snap,roles,check=update_context(api,witness_public,challenge,tenant,clock)
     entry=roles["sync"]
@@ -453,16 +453,20 @@ def update_source(repo,api,witness_public,challenge,tenant,config_public,config_
     watermark=snap["accountWatermark"]
     require(type(expected_version) is int and watermark["version"]==expected_version
             and watermark["recordDigest"]==previous_digest,"config_version_conflict")
-    validate_technical(technical)
-    validate_account(account)
     recipients=sorted(v["ageRecipient"] for v in roles.values())
-    if refs(repo)==snap["refs"]:
-        stage(repo,api,witness_public,tenant,config_public,config_signing,age_key,recipients,
-              expected_version,technical,account=account,account_challenge=challenge,clock=clock)
+    if resume:
+        require(technical is None and account is None and refs(repo)!=snap["refs"],
+                "account_resume_candidate_missing")
+    else:
+        validate_technical(technical)
+        validate_account(account)
+        if refs(repo)==snap["refs"]:
+            stage(repo,api,witness_public,tenant,config_public,config_signing,age_key,recipients,
+                  expected_version,technical,account=account,account_challenge=challenge,clock=clock)
     candidate=refs(repo)
     record=candidate_record(repo,anchor,snap,candidate,tenant,config_public,age_key)
     require(record["version"]==expected_version+1 and record["previousConfig"]==previous_digest
-            and record["technical"]==technical and record["account"]==account
+            and (resume or (record["technical"]==technical and record["account"]==account))
             and record["recipients"]==recipients,"config_update_retry_conflict")
     proof=attest(repo,challenge,witness_public,replica_key,tenant,"sync",entry["cloud"],
                  clock,120,config_public=config_public,age_key=age_key)
@@ -651,8 +655,8 @@ def bootstrap_trust(state, ch):
 
 def bootstrap_source(repo, api, witness_public, challenge, tenant, config_public,
                      config_signing, age_key, replica_key, recipients, routing_key,
-                     technical, account, *, clock=time.time):
-    """Role A only: stage, independently decrypt and sign the existing scan proof."""
+                     technical, account, *, clock=time.time, resume=False):
+    """Role A only: stage or resume an existing signed candidate, then attest."""
     from replica_evidence import attest
     ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
     roles = bootstrap_trust(check(), ch)
@@ -661,8 +665,22 @@ def bootstrap_source(repo, api, witness_public, challenge, tenant, config_public
     require(age_recipient(age_key) == entry["ageRecipient"], "bootstrap_role_age_mismatch")
     require(sorted(recipients) == sorted(v["ageRecipient"] for v in roles.values()),
             "bootstrap_enrolled_recipients_mismatch")
-    review = prepare_bootstrap(repo, ch, check, config_public, config_signing, age_key,
-                              recipients, routing_key, technical, account)
+    if resume:
+        require(technical is None and account is None, "account_resume_payload_forbidden")
+        repo = bare_replica(repo)
+        manifest = refs(repo)
+        require(set(manifest) == REQUIRED and manifest[TENANT] != manifest[MAIN],
+                "account_resume_candidate_missing")
+        record = bootstrap_record(repo, manifest, tenant, ch["alias"], config_public, age_key)
+        require(record["recipients"] == sorted(recipients)
+                and derive_alias(record["account"]["email"], routing_key) == ch["alias"],
+                "bootstrap_config_binding_mismatch")
+        scan(repo, manifest, 120)
+        check()
+        review = {"refs": manifest, "recordDigest": digest(record)}
+    else:
+        review = prepare_bootstrap(repo, ch, check, config_public, config_signing, age_key,
+                                  recipients, routing_key, technical, account)
     proof = attest(repo, challenge, witness_public, replica_key, tenant, "sync", entry["cloud"],
                    clock, 120, config_public=config_public, age_key=age_key)
     require(proof["payload"]["refs"] == review["refs"]

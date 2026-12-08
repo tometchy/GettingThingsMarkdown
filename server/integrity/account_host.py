@@ -439,8 +439,10 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
     fields={"tenant","alias","action","challenge"}
     updating=request.get("action") in ("update-source","update-target")
     prefix="update" if updating else "bootstrap"
-    source_fields={"technical","account"}|({"expectedVersion","previousDigest"} if updating else set())
-    require(request.get("tenant")==tenant and request.get("alias")==alias
+    resume=request.get("resume") is True
+    source_fields=({"resume"} if resume else {"technical","account"}) | (
+        {"expectedVersion","previousDigest"} if updating else set())
+    require((not resume or role=="sync") and request.get("tenant")==tenant and request.get("alias")==alias
             and request.get("action")==prefix+("-source" if role=="sync" else "-target")
             and set(request)==fields|(source_fields if role=="sync" else {"sourceProof"}),
             "invalid_account_bootstrap_request")
@@ -466,14 +468,14 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         if updating and role=="sync":
             proof=update_source(repo,witness,witness_public,request["challenge"],tenant,config_public,
                 config_signing,age,replica,request["expectedVersion"],request["previousDigest"],
-                request["technical"],request["account"],clock=clock)
+                request.get("technical"),request.get("account"),clock=clock,resume=resume)
         elif updating:
             proof=update_target(repo,witness,witness_public,request["challenge"],tenant,config_public,
                 age,replica,request["sourceProof"],clock=clock)
         elif role=="sync":
             proof=bootstrap_source(repo,witness,witness_public,request["challenge"],tenant,
                 config_public,config_signing,age,replica,[v["ageRecipient"] for v in roles.values()],
-                routing_key,request["technical"],request["account"],clock=clock)
+                routing_key,request.get("technical"),request.get("account"),clock=clock,resume=resume)
         else:
             proof=bootstrap_target(repo,witness,witness_public,request["challenge"],tenant,
                 config_public,age,replica,request["sourceProof"],clock=clock)

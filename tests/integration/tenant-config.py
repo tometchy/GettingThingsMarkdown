@@ -280,14 +280,17 @@ class Tests(unittest.TestCase):
         state={"state":"unreserved","routingAllowed":False}
         calls=[]
         class Alias:
-            def call(self,request):
+            def call(self,request,*,missing_ok=False):
                 calls.append(request["action"])
+                if request["action"]=="status":
+                    assert missing_ok
+                    return None
                 if request["action"]=="alias-reserve":
                     state.update(state="pending",tenant=tenant)
                 return dict(state)
         api=Alias()
         def run(allowed):
-            return bridge.api_request(request,None,api,None,None,None,None,b"r"*32,allowed)
+            return bridge.api_request(request,None,api,api,None,None,None,b"r"*32,allowed)
         with patch.object(bridge,"bootstrap",return_value={"state":"waiting_for_capacity"}) as create:
             with self.assertRaisesRegex(RecoveryError,"account_api_registration_disabled"):
                 run([])
@@ -462,10 +465,13 @@ class Tests(unittest.TestCase):
                        self.f.config_pub, self.f.config_key, self.f.age[0], key,
                        self.f.recipients, routing_key, technical, state, clock=lambda: now)
         if dynamic:
-            def source_proof(key=keys["sync"], age_key=self.f.age[0], recipients=self.f.recipients):
+            def source_proof(key=keys["sync"], age_key=self.f.age[0], recipients=self.f.recipients, resume=False):
                 return cfg.bootstrap_source(a, api, self.f.witness_pub, ch, tenant,
                     self.f.config_pub, self.f.config_key, age_key, key,
-                    recipients, routing_key, technical, account, clock=lambda: now)
+                    recipients, routing_key, None if resume else technical,
+                    None if resume else account, clock=lambda: now, resume=resume)
+            with self.assertRaisesRegex(RecoveryError,"account_resume_candidate_missing"):
+                source_proof(resume=True)
             with self.assertRaisesRegex(RecoveryError, "bootstrap_role_key_mismatch"):
                 source_proof(keys["history"])
             with self.assertRaisesRegex(RecoveryError, "bootstrap_role_age_mismatch"):
@@ -535,10 +541,15 @@ class Tests(unittest.TestCase):
             @contextmanager
             def open_source(host,request):
                 self.assertEqual(host["destination"],"root@sync.invalid")
-                self.assertEqual(request["account"],account)
-                self.assertEqual(request["technical"],technical)
+                if api_flow:
+                    self.assertIs(request["resume"],True)
+                    self.assertNotIn("account",request)
+                    self.assertNotIn("technical",request)
+                else:
+                    self.assertEqual(request["account"],account)
+                    self.assertEqual(request["technical"],technical)
                 self.assertEqual(request["challenge"],ch)
-                yield source_proof()
+                yield source_proof(resume=api_flow)
             def receive(host,request):
                 self.assertEqual(host["destination"],"root@history.invalid")
                 self.assertEqual(request["sourceProof"],proof)
@@ -550,11 +561,32 @@ class Tests(unittest.TestCase):
             with patch.object(account_coordinator,"enroll",return_value=first), \
                  patch.object(account_coordinator,"host_command",return_value=["ssh"]):
                 # "first" is the original enrollment result in this fixture.
-                outcome=account_coordinator.bootstrap(None,api,api,None,host_config,tenant,alias,
-                    self.f.witness_pub,technical,account,clock=lambda:now,open_source=open_source,receive=receive)
-                self.assertEqual(outcome["state"],"account_bootstrap_anchored")
-                self.assertEqual(outcome["generation"],1)
-                self.assertFalse(outcome["activationAllowed"])
+                if api_flow:
+                    real_bootstrap=account_coordinator.bootstrap
+                    real_read=account_coordinator.read_account
+                    def read_pending(host,request):
+                        role=0 if host["destination"]=="root@sync.invalid" else 1
+                        return cfg.load((a,b)[role],api,self.f.witness_pub,tenant,
+                                        self.f.config_pub,self.f.age[role])
+                    with (patch.object(account_coordinator,"bootstrap",side_effect=lambda *args,**kwargs:
+                             real_bootstrap(*args,**kwargs,open_source=open_source,receive=receive)),
+                          patch.object(account_coordinator,"read_account",side_effect=lambda *args:
+                             real_read(*args,receive=read_pending))):
+                        # A restarted HTTP process has no original account or
+                        # technical password payload in RAM.
+                        found=account_coordinator.api_request({"action":"lookup-email","email":account["email"]},
+                            None,api,api,None,host_config,self.f.witness_pub,routing_key,[account["email"]],
+                            clock=lambda:now)
+                        self.assertEqual(found["tenant"],tenant)
+                        self.assertEqual(found["version"],1)
+                        self.assertEqual(found["account"],account)
+                    self.assertEqual(refs(a),refs(b))
+                else:
+                    outcome=account_coordinator.bootstrap(None,api,api,None,host_config,tenant,alias,
+                        self.f.witness_pub,technical,account,clock=lambda:now,open_source=open_source,receive=receive)
+                    self.assertEqual(outcome["state"],"account_bootstrap_anchored")
+                    self.assertEqual(outcome["generation"],1)
+                    self.assertFalse(outcome["activationAllowed"])
         else:
             commit(ch)
         self.assertEqual(status(w, alias)["state"], "bound")
@@ -579,15 +611,24 @@ class Tests(unittest.TestCase):
                     self.assertEqual(request["action"],"update-source")
                     proof=cfg.update_source(a,api,self.f.witness_pub,request["challenge"],tenant,
                         self.f.config_pub,self.f.config_key,self.f.age[0],keys["sync"],request["expectedVersion"],
-                        request["previousDigest"],request["technical"],request["account"],clock=lambda:now)
+                        request["previousDigest"],request.get("technical"),request.get("account"),
+                        clock=lambda:now,resume=request.get("resume",False))
                     export.clear()
                     export.update(proof["payload"]["refs"])
                     yield proof
+                loss=[None]
                 def api_receive(host,request):
                     self.assertEqual(request["action"],"update-target")
+                    if loss[0]=="before":
+                        loss[0]=None
+                        raise RecoveryError("fixture_lost_target_request")
                     with patch.dict(os.environ,env):
-                        return cfg.update_target(b,api,self.f.witness_pub,request["challenge"],tenant,
+                        result=cfg.update_target(b,api,self.f.witness_pub,request["challenge"],tenant,
                             self.f.config_pub,self.f.age[1],keys["history"],request["sourceProof"],clock=lambda:now)
+                    if loss[0]=="after":
+                        loss[0]=None
+                        raise RecoveryError("fixture_lost_target_ack")
+                    return result
                 def bridge(request):
                     return account_coordinator.api_request(request,None,api,api,None,host_config,
                         self.f.witness_pub,routing_key,[account["email"]],clock=lambda:now)
@@ -607,7 +648,12 @@ class Tests(unittest.TestCase):
                              "previousDigest":found["recordDigest"],"account":resent}
                     with self.assertRaisesRegex(RecoveryError,"account_api_non_auth_change"):
                         bridge(dict(request,account=dict(resent,plan="pro")))
-                    second=bridge(request)
+                    loss[0]="after"
+                    with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_ack"):
+                        bridge(request)
+                    self.assertEqual(w.status(tenant)["generation"],1)
+                    self.assertEqual(refs(a),refs(b))
+                    second=bridge({"action":"lookup-email","email":account["email"]})
                     self.assertEqual(second["version"],2)
                     self.assertEqual(second,bridge(request)) # lost final ACK
                     self.assertEqual(load(b,self.f.age[1])["account"],resent)
@@ -616,8 +662,13 @@ class Tests(unittest.TestCase):
                     now+=1
                     verified=dict(resent,emailVerifiedUnix=now,trialUntilUnix=now+2628000,
                                   verificationTokenHash=None,verificationExpiresUnix=None)
-                    third=bridge(dict(request,expectedVersion=second["version"],
-                                      previousDigest=second["recordDigest"],account=verified))
+                    loss[0]="before"
+                    with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_request"):
+                        bridge(dict(request,expectedVersion=second["version"],
+                                    previousDigest=second["recordDigest"],account=verified))
+                    self.assertNotEqual(refs(a),refs(b))
+                    self.assertEqual(w.status(tenant)["generation"],2)
+                    third=bridge({"action":"lookup-id","tenant":tenant})
                     self.assertEqual(third["version"],3)
                     self.assertEqual(third["account"],verified)
                     self.assertEqual(third,bridge({"action":"lookup-id","tenant":tenant}))
