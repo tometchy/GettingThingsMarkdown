@@ -116,11 +116,20 @@ def certificate(root, name, ca, ca_key, usage):
     key, cert, csr, ext = (root/(name+s) for s in (".key", ".crt", ".csr", ".ext"))
     run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj",
         "/CN="+name, "-keyout", key, "-out", csr)
-    ext.write_text("extendedKeyUsage="+usage+"\nsubjectAltName=IP:127.0.0.1,IP:127.0.0.2\n")
+    ext.write_text("basicConstraints=critical,CA:FALSE\n"
+                   "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                   "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
+                   "extendedKeyUsage="+usage+"\nsubjectAltName=IP:127.0.0.1,IP:127.0.0.2\n")
     run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
         "-set_serial", str(secrets.randbits(120)+1), "-days", "1", "-sha256",
         "-extfile", ext, "-out", cert)
     key.chmod(0o600)
+    # Check every disposable certificate using strict X.509 validation before
+    # any host/HTTP operation; do not weaken actual pinned-CA mTLS clients.
+    purpose = "sslserver" if usage == "serverAuth" else "sslclient"
+    for identity in (("127.0.0.1", "127.0.0.2") if usage == "serverAuth" else (None,)):
+        run("openssl", "verify", "-x509_strict", "-purpose", purpose, "-CAfile", ca,
+            *(("-verify_ip", identity) if identity else ()), cert)
     fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     return str(cert), str(key), fp
 
@@ -238,7 +247,10 @@ def main(endpoints):
         root = Path(tmp)
         ca, ca_key = root/"ca.crt", root/"ca.key"
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-            "-subj", "/CN=GTMD disposable CI", "-keyout", ca_key, "-out", ca)
+            "-subj", "/CN=GTMD disposable CI", "-keyout", ca_key, "-out", ca,
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash")
         witness_key, witness_pub = edkey(root, "witness-sign")
         config_key, config_pub = edkey(root, "config-sign")
         routing = os.urandom(32)
