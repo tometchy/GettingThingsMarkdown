@@ -557,6 +557,36 @@ def main(endpoints):
             new_login = http(a,"/api/auth/login",200,{**login,"password":new_password})
             assert new_login["account"]==view
             assert http(a,"/api/account",200,token=changed["accessToken"])==view
+            print("HTTP E2E: prepare native Gitea on final History volume",flush=True)
+            health()
+            pinned=witness.status(tenant)
+            host,mount,_,_,node_name,_=host_info["history"]
+            node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",node_name))
+            image=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
+            image="sha256:"+image.removeprefix("sha256:")
+            args=["nsenter","--mount=/proc/"+str(daemons["history"].pid)+"/ns/mnt",
+                  "/usr/bin/env","PYTHONPATH="+str(code/"server/integrity")+":"+str(code/"server/storage-controller"),
+                  "/usr/bin/python3","-B",str(code/"server/integrity/account_host.py"),
+                  "--kube-endpoint",kc["server"],"--witness-endpoint",witness_url,
+                  "--cri-socket",f"/proc/{node_pid}/root/run/containerd/containerd.sock",
+                  "--replica-key-root",str(host/"keys"),"--apply-development-enrollment",
+                  "--prepare-development-volumes","--prepare-history-image",image]
+            for flag,name in {"inventory":"storage.json","pool-inventory":"pool.json",
+                 "bootstrap-inventory":"bootstrap.json","authority-key":"authority.pem",
+                 "kube-ca":"kube.ca","kube-token":"kube.token","witness-ca":"witness.ca",
+                 "witness-cert":"witness.crt","witness-key":"witness.key"}.items():
+                args.extend(["--"+flag,str(host/name)])
+            request=json.dumps({"tenant":tenant,"alias":pinned["accountBootstrapAlias"]}).encode()+b"\n"
+            def prepare_history():
+                return json.loads(run(*args,data=request,timeout=300,check=False))
+            prepared=prepare_history()
+            assert prepared.get("state")=="account_history_candidate_prepared",prepared.get("reason")
+            assert prepared["version"]==4 and not prepared["activationAllowed"]
+            assert prepared["recordDigest"]==account_watermark(pinned["accountWatermark"],witness_pub,tenant)["recordDigest"]
+            assert prepare_history().get("reason")=="account_history_stage_exists"
+            assert witness.status(tenant)==pinned
+            committed(tenant,4)
+            assert http(a,"/api/account",200,token=changed["accessToken"])==view
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")

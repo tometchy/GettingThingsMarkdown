@@ -16,6 +16,7 @@ import json
 import select
 import threading
 import os
+import re
 from pathlib import Path
 import ssl
 import stat
@@ -35,12 +36,13 @@ from controller import inventory
 from host_runtime_fence import Cri, CID
 from kube_client import ApiError, Kube
 from local_lvm_fence import Lvm, host_lock
-from recovery_crypto import RecoveryError, MAX, canonical, age_recipient, valid_age_recipient, decode, fingerprint, public_der, read, sign, verify
+from recovery_crypto import RecoveryError, MAX, canonical, age_recipient, valid_age_recipient, decode, digest, fingerprint, public_der, read, sign, verify
 from recovery_witness import require, TENANT
 from stage_mount_guard import verify_pv, verify_target, volume_configuration
 from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
 from witness_client import Client
-from git_integrity import IntegrityError, complete_repo
+from git_integrity import IntegrityError, complete_repo, refs, scan
+from history_startup import verify_database
 from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target, load, update_context, update_source, update_target
 from recovery_source import make_source, tls_context, verify_bootstrap_source
 
@@ -541,6 +543,65 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         return read_current(age)
 
 
+def prepare_history_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
+                         config_public,witness_public,image):
+    """Prepare native Gitea on the allocated History PVC, without promotion."""
+    tenant,role=cfg["tenant"],cfg["role"]
+    require(role=="history" and re.fullmatch(r"sha256:[0-9a-f]{64}",image),
+            "account_history_image_or_role_invalid")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public) as (roles,read_current,check):
+        replica=existing_identity(key_root,tenant,".pem")
+        age=existing_identity(key_root,tenant,".age")
+        require(fingerprint(replica,True)==roles[role]["fingerprint"]
+                and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+        record=read_current(age)
+        require(record["account"]["emailVerifiedUnix"] is not None,"account_history_email_unverified")
+        root=Path(cfg["volumes"]["history-data"]["mount"])
+        source=root/REPOSITORY[role]
+        manifest=refs(source)
+        require(not git(source,"ls-tree","-r",manifest["refs/heads/main"]),
+                "account_history_requires_empty_main")
+        # A temporary small bootstrap copy, never a third live data replica.
+        require(sum(p.stat().st_size for p in source.rglob("*") if p.is_file())<=4*1024*1024,
+                "account_history_bootstrap_too_large")
+        free=os.statvfs(root)
+        require(free.f_bavail*free.f_frsize>=32*1024*1024,"account_history_insufficient_space")
+        stage=root/".gtmd-history-bootstrap"
+        require(not stage.exists() and not stage.is_symlink(),"account_history_stage_exists")
+        check()
+        stage.mkdir(mode=0o700)
+        os.chown(stage,UID,UID)
+        def identity(p):
+            s=p.stat()
+            return [s.st_dev,s.st_ino]
+        payload={"manifest":manifest,"passwords":record["technical"]["historyPasswords"],
+                 "sourceIdentity":identity(source),"stageIdentity":identity(stage)}
+        result=subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
+            "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
+            "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
+            "--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
+            "--timeout=240","--interactive",
+            "--mount","type=bind,src="+str(source)+",dst=/source.git,ro",
+            "--mount","type=bind,src="+str(stage)+",dst=/stage,rw",
+            "--entrypoint","python3",image,"-B","/usr/local/bin/history_metadata_rebuild.py",
+            "--prepare-account-candidate"],input=canonical(payload),stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,timeout=270,check=False,
+            env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
+        require(result.returncode==0 and decode(result.stdout)=={
+            "state":"history_metadata_rebuilt_isolated","refs":len(manifest),"activationAllowed":False},
+            "account_history_native_preparation_failed")
+        check()
+        require(identity(source)==payload["sourceIdentity"] and identity(stage)==payload["stageIdentity"],
+                "account_history_mount_changed")
+        local_tree(root,stage)
+        candidate=stage/"history"
+        scan(candidate/REPOSITORY[role],manifest,120)
+        verify_database(candidate)
+        require(read_current(age)==record and refs(source)==manifest,"account_history_snapshot_changed")
+        return {"state":"account_history_candidate_prepared","version":record["version"],
+                "recordDigest":digest(record),"refsDigest":digest(manifest),"activationAllowed":False}
+
+
 def role_identity_operation(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
                             config_public,witness_public,bundle,*,recipients=(),recovery_identity=None,
                             clock=time.time,prepare_volumes=True):
@@ -834,6 +895,7 @@ def main():
     identity_operation.add_argument("--backup-role-identities")
     identity_operation.add_argument("--restore-role-identities")
     identity_operation.add_argument("--restore-committed-mounts",action="store_true")
+    identity_operation.add_argument("--prepare-history-image",help="Local root-only preparation using an already installed immutable Podman image ID")
     p.add_argument("--backup-recipient",action="append",default=[])
     p.add_argument("--recovery-identity")
     p.add_argument("--prepare-development-volumes", action="store_true")
@@ -848,7 +910,7 @@ def main():
                       or (a.restore_role_identities and a.recovery_identity and not a.backup_recipient)))
                 or (identity_operation is None and not a.backup_recipient and not a.recovery_identity),
                 "account_identity_backup_mode_invalid")
-        require(not a.restore_committed_mounts or (a.pool_inventory and a.bootstrap_inventory),
+        require(not (a.restore_committed_mounts or a.prepare_history_image) or (a.pool_inventory and a.bootstrap_inventory),
                 "account_boot_requires_pool")
         if a.pool_inventory:
             require(not os.environ.get("SSH_ORIGINAL_COMMAND"),"account_ssh_command_not_allowed")
@@ -864,7 +926,7 @@ def main():
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
-                if identity_operation:
+                if identity_operation or a.prepare_history_image:
                     require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
                     # Only a local operator can select these CLI flags. The SSH
                     # installer fixes argv and cannot invoke identity export/restore.
@@ -906,6 +968,11 @@ def main():
                                   bound_only=request.get("action") in ("read","update-source","update-target"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
+                    if a.prepare_history_image:
+                        result=prepare_history_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,
+                            transport["configPublic"],transport["witnessPublic"],a.prepare_history_image)
+                        print(json.dumps(result,separators=(",",":")))
+                        return 0
                     if identity_operation:
                         result=role_identity_operation(kube,witness,storage,cfg,Lvm(),cri,machine,
                             key_root,transport["configPublic"],transport["witnessPublic"],

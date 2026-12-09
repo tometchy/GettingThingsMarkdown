@@ -14,12 +14,14 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 
 from git_integrity import git, refs, scan
-from recovery_witness import require
+from recovery_witness import require, refmap
+from recovery_crypto import MAX, decode
 
 MAIN="refs/heads/main"
 BRANCHES={MAIN,"refs/heads/gtm-tenant","refs/heads/gtm-vault","refs/heads/gtm-mail"}
@@ -268,3 +270,33 @@ def prepare_from_config(source, dest, api, witness_public, tenant, config_public
     require(tenant_config.current(api, witness_public, tenant) == (anchor, snap)
             and refs(source) == snap["refs"], "history_rebuild_config_state_changed")
     return {**result, "configVersion": record["version"], "generation": anchor["generation"]}
+
+def account_candidate():
+    """Fixed two-mount interface; no host keys, witness or network in this container."""
+    try:
+        request=decode(sys.stdin.buffer.read(MAX+1))
+        require(isinstance(request,dict) and set(request)=={
+            "manifest","passwords","sourceIdentity","stageIdentity"},
+            "account_history_invalid_request")
+        source,stage=Path("/source.git"),Path("/stage")
+        for path,key in ((source,"sourceIdentity"),(stage,"stageIdentity")):
+            s=path.stat()
+            require([s.st_dev,s.st_ino]==request[key],"account_history_mount_changed")
+        require(source.stat().st_dev==stage.stat().st_dev
+                and os.statvfs(source).f_flag&os.ST_RDONLY
+                and not os.statvfs(stage).f_flag&os.ST_RDONLY,
+                "account_history_mount_mode_invalid")
+        result=prepare(source,stage/"history",refmap(request["manifest"]),request["passwords"])
+        print(json.dumps(result,separators=(",",":")))
+        return 0
+    except Exception:
+        # Gitea/HTTP errors can contain credentials. Never expose them here.
+        print(json.dumps({"state":"blocked","reason":"account_history_native_preparation_failed",
+                          "activationAllowed":False}))
+        return 1
+
+
+if __name__=="__main__":
+    if sys.argv[1:]!=["--prepare-account-candidate"]:
+        sys.exit(2)
+    sys.exit(account_candidate())
