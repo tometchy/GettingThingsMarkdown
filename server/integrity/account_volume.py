@@ -104,14 +104,32 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
     require(state["active"] and not state["readOnly"] and not state["activationSkip"],
             "account_lv_not_available")
     dev = Path("/dev") / vg / name
-    deadline = time.monotonic() + 10
+    # A verified active kernel mapping does not guarantee that udev has
+    # published the named /dev/VG/LV link (e.g. isolated mount namespaces).
+    # Repair only this exact LV's device node using native LVM, not a
+    # guessed /dev/dm-N, another VG or hand-made mknod.
+    deadline = time.monotonic() + 1
     while not dev.exists() and time.monotonic() < deadline:
         time.sleep(.2)
-    s = dev.stat()
-    require(stat.S_ISBLK(s.st_mode) and
-            str(os.major(s.st_rdev))+":"+str(os.minor(s.st_rdev)) == state["device"],
-            "account_lv_device_mismatch")
+    if not dev.exists():
+        guard()
+        require(lvm.inspect(cfg,pvc) == state, "account_lv_changed_before_device_node")
+        lvm.run("vgmknodes", vg+"/"+name)
+        require(lvm.inspect(cfg,pvc) == state, "account_lv_changed_before_device_node")
+        deadline = time.monotonic() + 10
+        while not dev.exists() and time.monotonic() < deadline:
+            time.sleep(.2)
+    def check_device():
+        try:
+            s = dev.stat()
+        except FileNotFoundError:
+            require(False, "account_lv_device_path_missing")
+        require(stat.S_ISBLK(s.st_mode) and
+                str(os.major(s.st_rdev))+":"+str(os.minor(s.st_rdev)) == state["device"],
+                "account_lv_device_mismatch")
+    check_device()
     def fs():
+        check_device()
         result = native("blkid", "-p", "-o", "export", str(dev))
         if result.returncode == 2:
             return {}
@@ -124,6 +142,7 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
                 "account_new_lv_not_blank")
         guard()
         require(lvm.inspect(cfg,pvc) == state, "account_lv_changed_before_format")
+        check_device()
         require(native("mkfs.ext4", "-q", "-U", pvc, str(dev)).returncode == 0,
                 "account_lv_format_failed")
     filesystem = fs()
@@ -136,6 +155,7 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
         require(not any(m["device"] == state["device"] for m in mounts)
                 and not lvm.inspect(cfg,pvc)["open"] and not any(path.iterdir()),
                 "account_mountpoint_or_lv_busy")
+        check_device()
         require(native("mount", "-t", "ext4", "-o", "nosuid,nodev",
                        str(dev), str(path)).returncode == 0, "account_lv_mount_failed")
     mounts = mount_view()

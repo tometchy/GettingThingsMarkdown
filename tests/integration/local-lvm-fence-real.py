@@ -327,8 +327,15 @@ def main():
                     assert prepare_sign()==created
                     created_lv=lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]
                     run("umount",str(final_mount))
+                    # The exact fixture LV is still active; remove only its
+                    # disposable userspace alias, never a kernel mapping or PV.
+                    device=Path("/dev")/vg/("pvc-"+new_pvc)
+                    assert device.is_symlink() and device.exists()
+                    device.unlink()
+                    assert not device.exists()
                     assert prepare_sign()==created
-                    assert lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]==created_lv
+                    assert device.exists() and lvm_report(vg,"pvc-"+new_pvc)["lv_uuid"]==created_lv
+                    print("PASS: missing native LV device link restored on exact existing volume without format.",flush=True)
                     (final_mount/"unexpected").write_text("do not format")
                     reject(prepare_sign,"account_volume_not_empty")
                     assert (final_mount/"unexpected").read_text()=="do not format"

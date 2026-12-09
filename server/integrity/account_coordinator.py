@@ -75,7 +75,8 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_allocation_reservation_not_pending account_allocation_alias_not_bound
     account_reservation_changed_during_allocation account_namespace_binding_mismatch
     account_writers_present account_pool_vg_mismatch account_lv_size_or_segments_mismatch
-    account_lv_device_mismatch account_lv_filesystem_probe_failed account_lv_filesystem_mismatch
+    account_lv_device_mismatch account_lv_device_path_missing account_lv_changed_before_device_node
+    account_lv_filesystem_probe_failed account_lv_filesystem_mismatch
     account_lv_format_failed account_lv_mount_failed account_lv_not_available
     account_new_lv_not_blank account_mountpoint_or_lv_busy account_mountpoint_not_empty
     account_mount_path_untrusted account_host_mount_alias invalid_startup_mountinfo

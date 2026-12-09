@@ -539,6 +539,13 @@ Po istniejącym enrollment koordynator porównuje przypięte bindingi i nie
 wywołuje ponownie signerów. `host_<kod>`: prywatny coordinator rozpoznał
 zamkniętą odpowiedź odmowy hosta z listy stałych kodów. `host_account_host_native_cri_failed`
 i `host_account_host_native_lvm_failed` rozróżniają błąd natywnego programu,
+Jeśli pojawi się `host_account_lv_device_path_missing`, sprawdź bez zapisu
+`lvs -o vg_name,vg_uuid,lv_name,lv_uuid,lv_attr,lv_kernel_major,lv_kernel_minor`,
+`ls -l /dev/<VG>/<LV>` oraz `/sys/block/dm-*/dm/uuid`. Sam brak linku nie jest
+utratą LV. Kod używa natywnego `vgmknodes <VG>/<LV>` tylko dla już zweryfikowanego
+aktywnego LV pod guardem, po czym ponownie sprawdza jego tożsamość. Nie wybieraj
+ręcznie `/dev/dm-N`, nie formatuj istniejącego LV i nie uruchamiaj `vgmknodes`
+dla całej puli. Jeśli nazwa nadal nie istnieje, zatrzymaj procedurę.
 nie są zgodą na ponowienie zapisu. Sprawdź rzeczywisty CRI socket, UID PV/PVC,
 VG/LV, mount i bieżący witness wyłącznie odczytem; nie loguj stdout poprawnego
 odczytu konta ani argumentów natywnych poleceń. Nieznana odpowiedź, błąd
