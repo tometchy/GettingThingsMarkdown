@@ -10,17 +10,20 @@ never be allowed to select these files or execute this command directly.
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import json
 import select
 import threading
 import os
 from pathlib import Path
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import URLError
 from urllib.parse import urlsplit
 
 from account_allocator import ROLES, reconcile, reservation_guard
@@ -773,6 +776,46 @@ def serve_bootstrap(repo, proof, check, cfg, witness, request, transport):
     check()
 
 
+# Only static source module names, a bounded source line and a fixed errno
+# category may leave the role host. Never expose the exception's text,
+# filenames, command, URL, credentials or account payload.
+IO_MODULES = frozenset((
+    "account_host", "account_volume", "account_allocator", "local_lvm_fence", "startup_mounts", "stage_mount_guard",
+    "lvm_mount_binding", "host_runtime_fence", "kube_client", "witness_client", "recovery_crypto", "recovery_source",
+    "anchored_git", "tenant_config", "git_integrity", "controller", "recovery_binding", "recovery_witness",
+))
+IO_KINDS = frozenset((
+    "eacces", "enoent", "eperm", "eio", "ebusy", "eagain", "etimedout",
+    "econnrefused", "econnreset", "enospc", "erofs", "einval", "epipe", "enodev",
+    "estale", "emfile", "enomem", "tls", "timeout", "unknown",
+))
+
+
+def host_io_reason(exc):
+    location = None
+    tb = exc.__traceback__
+    while tb is not None:
+        module = Path(tb.tb_frame.f_code.co_filename).stem
+        if module in IO_MODULES and 0 < tb.tb_lineno <= 99999:
+            location = (module, tb.tb_lineno)
+        tb = tb.tb_next
+    if location is None:
+        return "account_host_io_failed"
+    cause = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(cause, ssl.SSLError):
+        kind = "tls"
+    elif isinstance(cause, TimeoutError):
+        kind = "timeout"
+    elif isinstance(cause, OSError):
+        kind = errno.errorcode.get(cause.errno, "unknown").lower()
+        if kind not in IO_KINDS:
+            kind = "unknown"
+    else:
+        kind = "unknown"
+    module, line = location
+    return f"account_host_io_failed_{module}_l{line}_{kind}"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("inventory","authority-key","cri-socket",
@@ -913,7 +956,7 @@ def main():
                      "/usr/sbin/lvm":"account_host_native_lvm_failed"}
                     .get(binary,"account_host_native_failed"))
         elif isinstance(exc,OSError):
-            reason="account_host_io_failed"
+            reason=host_io_reason(exc)
         else:
             reason="account_host_invalid_value"
         print(json.dumps({"state":"blocked","reason":reason,"activationAllowed":False}))

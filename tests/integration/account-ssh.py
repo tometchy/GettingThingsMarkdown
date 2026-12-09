@@ -18,6 +18,7 @@ sys.path[:0]=[str(ROOT/"server/integrity"),str(ROOT/"server/storage-controller")
 from account_coordinator import call_host_request, host_command, source_session
 from recovery_crypto import RecoveryError
 from account_ssh_install import install
+from account_host import existing_identity, host_io_reason
 
 
 def run(*args,check=True,input=None):
@@ -29,6 +30,16 @@ def main():
     assert os.geteuid()==0 and os.environ.get("GITHUB_ACTIONS")=="true"
     with tempfile.TemporaryDirectory(prefix="gtmd-ssh-ci-",dir="/run") as tmp:
         root=Path(tmp)
+        # Native missing-file failure: the reason exposes only the static
+        # source location and errno, never the missing private path.
+        try:
+            existing_identity(root,"gtm-"+"a"*32,".pem")
+        except OSError as exc:
+            reason=host_io_reason(exc)
+            assert reason.startswith("account_host_io_failed_startup_mounts_l")
+            assert reason.endswith("_enoent") and str(root) not in reason
+        else:
+            raise AssertionError("missing role identity accepted")
         for name in ("host","client","wrong"):
             run("ssh-keygen","-q","-t","ed25519","-N","","-f",str(root/name))
         # Exercise the actual root-only installer, with a tiny account_host
@@ -45,9 +56,11 @@ assert "SSH_ORIGINAL_COMMAND" not in os.environ
 assert "--pool-inventory" in sys.argv and "--bootstrap-inventory" in sys.argv
 assert "--replica-key-root" in sys.argv
 request=json.loads(sys.stdin.buffer.readline())
-if request["action"] in ("reject","unsafe-reject","malformed-reject"):
-    reason=("account_pool_vg_mismatch" if request["action"]=="reject"
-            else "secret_should_not_be_logged")
+if request["action"] in ("reject","io-reject","unsafe-io-reject","unsafe-reject","malformed-reject"):
+    reason={"reject":"account_pool_vg_mismatch",
+            "io-reject":"account_host_io_failed_account_volume_l42_enoent",
+            "unsafe-io-reject":"account_host_io_failed_account_volume_l42_secret_should_not_be_logged"
+           }.get(request["action"],"secret_should_not_be_logged")
     result={"state":"blocked","reason":reason,"activationAllowed":False}
     if request["action"]=="malformed-reject":
         result["extra"]="secret_should_not_be_logged"
@@ -126,6 +139,8 @@ if request["action"]=="bootstrap-source":
                 # Native SSH exit 1 with a closed known reason is diagnosable;
                 # unrecognized or non-closed stdout cannot become a log code.
                 for action,expected in (("reject","host_account_pool_vg_mismatch"),
+                        ("io-reject","host_account_host_io_failed_account_volume_l42_enoent"),
+                        ("unsafe-io-reject","account_host_command_failed"),
                         ("unsafe-reject","account_host_command_failed"),
                         ("malformed-reject","account_host_command_failed")):
                     try:
@@ -138,7 +153,7 @@ if request["action"]=="bootstrap-source":
                         with source_session(host,{"action":action}):
                             raise AssertionError("blocked source accepted")
                     except RecoveryError as exc:
-                        assert str(exc)==(expected if action=="reject" else "account_source_command_failed")
+                        assert str(exc)==(expected if action in ("reject","io-reject") else "account_source_command_failed")
                 # A client-supplied command is refused by the fixed program;
                 # a shell or alternate command is never invoked.
                 assert run(*host_command(host),"echo GTMD-UNRESTRICTED",check=False,

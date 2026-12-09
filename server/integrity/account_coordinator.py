@@ -99,6 +99,14 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
 """.split())
 
 
+# The stable IO failure prefix can carry only a known source location and
+# fixed errno category, not arbitrary remote exception text or paths.
+HOST_IO_DIAGNOSTIC = re.compile(
+    r"account_host_io_failed_(?:account_host|account_volume|account_allocator|local_lvm_fence|startup_mounts|stage_mount_guard|lvm_mount_binding|host_runtime_fence|kube_client|witness_client|recovery_crypto|recovery_source|anchored_git|tenant_config|git_integrity|controller|recovery_binding|recovery_witness)"
+    r"_l[1-9][0-9]{0,4}_(?:eacces|enoent|eperm|eio|ebusy|eagain|etimedout|econnrefused|econnreset|enospc|erofs|einval|epipe|enodev|estale|emfile|enomem|tls|timeout|unknown)"
+)
+
+
 def host_rejection(response, fallback, *, resume=False):
     if (not isinstance(response,dict)
             or set(response)!={"state","reason","activationAllowed"}
@@ -108,7 +116,7 @@ def host_rejection(response, fallback, *, resume=False):
     reason=response["reason"]
     if resume and reason=="account_resume_candidate_missing":
         return reason
-    if reason in HOST_DIAGNOSTIC_CODES:
+    if reason in HOST_DIAGNOSTIC_CODES or HOST_IO_DIAGNOSTIC.fullmatch(reason):
         return "host_"+reason.replace("-","_")
     return fallback
 

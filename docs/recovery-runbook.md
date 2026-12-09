@@ -580,6 +580,22 @@ W istniejącym prywatnym poleceniu account_host dodaj --bootstrap-inventory z ro
 Koordynator: dotychczasowe argumenty --apply-development-enrollment plus --bootstrap-request-stdin --witness-public /etc/gtmd/witness.pub; stdin to zamknięty JSON technical/account z zaufanego producenta, tylko dane syntetyczne. Nie przekazuj sekretów w argv, logach lub zmiennych środowiskowych. Sync przekazuje proof i czeka na EOF; History odbiera wyłącznie proof, używa własnego age/Ed25519 i mTLS, koordynator zatwierdza anchor po zamknięciu źródła. Nie uruchamiaj writerów. account_enrolled_lv_missing / account_enrolled_binding_mismatch: porównaj podpisane accountEnrollment z native PV/PVC, VG/LV UUID i mountinfo; nie twórz zastępczego LV. account_source_command_failed: sprawdź przypięty host key, restricted command, certyfikaty, mount/CRI i timeout, nie omijaj guardów. account_already_anchored_read_required / account_bootstrap_outcome_uncertain: read-only witness status, porównaj anchor i watermark oraz oba refy; nie resetuj, nie zwalniaj aliasu. Brak gotowej obsługi ACK po już zatwierdzonej operacji. Nie myl ponownego mount na żądanie z trwałą konfiguracją po restarcie.
 
 
+**Błąd IO hosta:** `host_account_host_io_failed_<moduł>_l<linia>_<kategoria>`
+w logu prywatnego koordynatora oznacza nieudane wywołanie IO. Numer linii
+dotyczy dokładnego commitu używanego przez host; sprawdź wskazany plik w
+`server/integrity` albo `server/storage-controller` na tym commicie.
+Kategoria `enoent` wskazuje brak pliku/urządzenia, `eacces`/`eperm`
+odmowę uprawnień, `timeout`/`etimedout` przekroczony czas, `tls`
+problem TLS; nie traktuj ich jako dowodu, że wolumen jest pusty albo
+adres wolny. `unknown` wymaga kontroli wskazanego wywołania. Kod nie
+zawiera ścieżek, sekretów, treści wyjątku ani rekordu konta. Dla błędu
+w klientach Kube/witness sprawdź niezależnie dostępność, zaufany CA,
+scope i odczyt tylko z bieżącego endpointu; dla LVM/mount porównaj
+pinned PV/PVC/VG/LV oraz mountinfo zgodnie z powyższymi krokami.
+Nie naprawiaj przez zmianę zaufania, reset, formatowanie czy zwolnienie
+aliasu. CI 48253146779 nadal FAIL przed SMTP mimo targeted vgmknodes,
+więc brak linku nie jest potwierdzoną przyczyną.
+
 ### Committed pre-writer account read / uncertain bootstrap ACK
 
 The existing pinned private host SSH command accepts `{"tenant":"<UUID>","alias":"<opaque alias>","action":"read"}` via the coordinator. Do not run interactively or log stdout: it contains the decrypted account and technical snapshot (not replica private keys). The coordinator compares both records and the signed watermark before returning success. `account_bound_claims_missing`, `account_read_state_changed`, `config_account_watermark_mismatch` or `account_bootstrap_retry_conflict` mean stop and inspect status, exact Git refs, native PVC/LV identity and enrolled public recipients; never recreate a missing volume, reset keys, or release an alias to retry. Reproduce in CI using `tests/integration/tenant-config.py`, `tests/integration/local-lvm-fence-real.py` and `tests/integration/account-allocator-kind.py`.
