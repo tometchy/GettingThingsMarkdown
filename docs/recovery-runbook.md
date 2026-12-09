@@ -536,7 +536,18 @@ nie oznacza to ACK publicznej rejestracji, routingAllowed ani writer permit.
 Po niepewnym wyniku ponów tę samą parę tenant/alias; tylko uwierzytelniony
 witness_state_missing uprawnia do pierwszej alokacji, inny konflikt blokuje.
 Po istniejącym enrollment koordynator porównuje przypięte bindingi i nie
-wywołuje ponownie signerów. `account_host_command_failed`: sprawdź na
+wywołuje ponownie signerów. `host_<kod>`: prywatny coordinator rozpoznał
+zamkniętą odpowiedź odmowy hosta z listy stałych kodów. `host_account_host_native_cri_failed`
+i `host_account_host_native_lvm_failed` rozróżniają błąd natywnego programu,
+nie są zgodą na ponowienie zapisu. Sprawdź rzeczywisty CRI socket, UID PV/PVC,
+VG/LV, mount i bieżący witness wyłącznie odczytem; nie loguj stdout poprawnego
+odczytu konta ani argumentów natywnych poleceń. Nieznana odpowiedź, błąd
+transportu lub niewłaściwy klucz pozostają `account_host_command_failed`
+(lub `account_source_command_failed` dla źródła). W CI odtwórz
+`bash tests/integration/witness-etcd.sh --account-http-e2e` tylko na
+jednorazowym runnerze z kind i zależnościami z ci.yml. HTTP 503 przed
+dwiema próbami DATA to awaria bootstrapu, nie zaliczenie utraty ACK.
+`account_host_command_failed`: sprawdź na
 zaufanym hoście konfigurację forced command, known_hosts, scope i lokalny
 kod odmowy (stderr nie jest przekazywany publicznie). `account_pool_vg_mismatch`,
 `account_lv_filesystem_mismatch`, `account_mountpoint_or_lv_busy`: stop,

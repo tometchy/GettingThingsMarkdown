@@ -63,10 +63,65 @@ def host_command(host):
             "-p",str(host.get("port",22)),"-i",key,"--",host["destination"]]
 
 
+# A pinned role host may return a closed rejection envelope. Relay only
+# fixed diagnostic codes, never arbitrary remote text, paths or stdout.
+# These are private operational errors; the public HTTP outcome stays 503.
+HOST_DIAGNOSTIC_CODES = frozenset("""
+    invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
+    invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
+    insecure_host_lock account_host_identity_mismatch account_host_node_mismatch
+    account_pool_slot_not_pinned account_final_allocation_not_verified
+    account_host_binding_mismatch account_host_binding_changed account_volume_no_longer_eligible
+    account_allocation_reservation_not_pending account_allocation_alias_not_bound
+    account_reservation_changed_during_allocation account_namespace_binding_mismatch
+    account_writers_present account_pool_vg_mismatch account_lv_size_or_segments_mismatch
+    account_lv_device_mismatch account_lv_filesystem_probe_failed account_lv_filesystem_mismatch
+    account_lv_format_failed account_lv_mount_failed account_lv_not_available
+    account_new_lv_not_blank account_mountpoint_or_lv_busy account_mountpoint_not_empty
+    account_mount_path_untrusted account_host_mount_alias invalid_startup_mountinfo
+    pvc_not_exactly_one_mount pvc_mount_device_or_mode_mismatch unexpected_nested_startup_mount
+    invalid_stage_binding_inventory staging_pv_or_host_mapping_mismatch
+    lvm_kernel_mapping_mismatch unsupported_lvm_state lvm_volume_not_unique
+    account_repo_owner_mismatch account_repo_not_empty account_volume_not_empty
+    account_repo_config_invalid account_repo_head_mismatch account_repo_file_invalid
+    startup_external_state untrusted_startup_file untrusted_account_host_directory
+    untrusted_account_replica_key_root insecure_host_credential insecure_account_replica_key
+    insecure_account_age_identity account_age_identity_invalid account_trust_file_on_tenant_volume
+    account_repo_init_exit_128 git_rev_parse_exit_128 git_fsck_exit_128
+    git_fetch_failed git_for-each-ref_failed manifest_mismatch recovery_refs_not_current_anchor
+    account_source_session_not_closed account_enrollment_changed account_enrolled_binding_mismatch
+    account_read_watermark_mismatch account_pre_enrollment_not_current
+    account_host_native_cri_failed account_host_native_lvm_failed account_host_native_failed
+    account_host_io_failed account_host_timeout account_host_invalid_value
+    kubernetes_http_401 kubernetes_http_403 kubernetes_http_404 kubernetes_http_409
+    witness_http_401 witness_http_403 witness_http_409 witness_http_503
+""".split())
+
+
+def host_rejection(response, fallback, *, resume=False):
+    if (not isinstance(response,dict)
+            or set(response)!={"state","reason","activationAllowed"}
+            or response["state"]!="blocked" or response["activationAllowed"] is not False
+            or not isinstance(response["reason"],str)):
+        return fallback
+    reason=response["reason"]
+    if resume and reason=="account_resume_candidate_missing":
+        return reason
+    if reason in HOST_DIAGNOSTIC_CODES:
+        return "host_"+reason.replace("-","_")
+    return fallback
+
+
 def call_host_request(host, request):
     p = subprocess.run(host_command(host), input=canonical(request)+b"\n",
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                        env={"PATH":"/usr/bin:/bin","LC_ALL":"C"}, timeout=180)
+    if p.returncode==1 and len(p.stdout)<=MAX:
+        try:
+            response=decode(p.stdout)
+        except RecoveryError:
+            response=None
+        raise RecoveryError(host_rejection(response,"account_host_command_failed"))
     require(p.returncode == 0 and len(p.stdout) <= MAX, "account_host_command_failed")
     return decode(p.stdout)
 
@@ -110,9 +165,7 @@ def source_session(host, request):
                         "invalid_account_source_response")
             response=decode(bytes(received))
             if isinstance(response,dict) and response.get("state")=="blocked":
-                reason=response.get("reason")
-                require(False,reason if reason=="account_resume_candidate_missing"
-                        else "account_source_command_failed")
+                require(False,host_rejection(response,"account_source_command_failed",resume=True))
             yield response
             proc.stdin.close()
             require(proc.wait(timeout=180)==0,"account_source_command_failed")

@@ -45,6 +45,14 @@ assert "SSH_ORIGINAL_COMMAND" not in os.environ
 assert "--pool-inventory" in sys.argv and "--bootstrap-inventory" in sys.argv
 assert "--replica-key-root" in sys.argv
 request=json.loads(sys.stdin.buffer.readline())
+if request["action"] in ("reject","unsafe-reject","malformed-reject"):
+    reason=("account_pool_vg_mismatch" if request["action"]=="reject"
+            else "secret_should_not_be_logged")
+    result={"state":"blocked","reason":reason,"activationAllowed":False}
+    if request["action"]=="malformed-reject":
+        result["extra"]="secret_should_not_be_logged"
+    print(json.dumps(result),flush=True)
+    sys.exit(1)
 print(json.dumps({"action":request["action"],"proof":"fixture"}),flush=True)
 if request["action"]=="bootstrap-source":
     if sys.stdin.buffer.read(1):
@@ -115,6 +123,22 @@ if request["action"]=="bootstrap-source":
                     assert proof=={"action":"bootstrap-source","proof":"fixture"}
                     assert call_host_request(host,{"action":"bootstrap-target"})=={
                         "action":"bootstrap-target","proof":"fixture"}
+                # Native SSH exit 1 with a closed known reason is diagnosable;
+                # unrecognized or non-closed stdout cannot become a log code.
+                for action,expected in (("reject","host_account_pool_vg_mismatch"),
+                        ("unsafe-reject","account_host_command_failed"),
+                        ("malformed-reject","account_host_command_failed")):
+                    try:
+                        call_host_request(host,{"action":action})
+                    except RecoveryError as exc:
+                        assert str(exc)==expected
+                    else:
+                        raise AssertionError("blocked host accepted")
+                    try:
+                        with source_session(host,{"action":action}):
+                            raise AssertionError("blocked source accepted")
+                    except RecoveryError as exc:
+                        assert str(exc)==(expected if action=="reject" else "account_source_command_failed")
                 # A client-supplied command is refused by the fixed program;
                 # a shell or alternate command is never invoked.
                 assert run(*host_command(host),"echo GTMD-UNRESTRICTED",check=False,

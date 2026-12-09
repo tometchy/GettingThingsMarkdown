@@ -901,8 +901,22 @@ def main():
         print(json.dumps(proof, separators=(",",":")))
     except (RecoveryError,IntegrityError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
             RuntimeError,subprocess.SubprocessError) as exc:
-        print(json.dumps({"state":"blocked","reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError))
-                          else type(exc).__name__,"activationAllowed":False}))
+        # Only fixed codes leave this private interface; do not include
+        # CalledProcessError.cmd/stderr, URLs, paths or account fields.
+        if isinstance(exc,(RecoveryError,IntegrityError,ApiError)):
+            reason=str(exc)
+        elif isinstance(exc,subprocess.TimeoutExpired):
+            reason="account_host_timeout"
+        elif isinstance(exc,subprocess.CalledProcessError):
+            binary=exc.cmd[0] if isinstance(exc.cmd,(list,tuple)) and exc.cmd else None
+            reason=({"/usr/bin/crictl":"account_host_native_cri_failed",
+                     "/usr/sbin/lvm":"account_host_native_lvm_failed"}
+                    .get(binary,"account_host_native_failed"))
+        elif isinstance(exc,OSError):
+            reason="account_host_io_failed"
+        else:
+            reason="account_host_invalid_value"
+        print(json.dumps({"state":"blocked","reason":reason,"activationAllowed":False}))
         return 1
     return 0
 

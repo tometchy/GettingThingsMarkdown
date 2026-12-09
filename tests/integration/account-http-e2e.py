@@ -252,6 +252,17 @@ def main(endpoints):
         requests = {role+"-data":64*1024**2 for role in ROLES}
         cfg = {"storageClass":CLASS,"clouds":clouds,"requests":requests,"hosts":{}}
         host_info, authority_cfg = {}, {}
+        # The two disposable roles share one kernel/device mapper. Isolate
+        # only GTMD's role lock, not native LVM's global lock directory.
+        role_lock=Path("/run/lock/gtmd-lvm-fence.lock")
+        try:
+            fd=os.open(role_lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        except FileExistsError:
+            st=role_lock.lstat()
+            assert role_lock.is_file() and not role_lock.is_symlink() and st.st_uid==0 and not st.st_mode&0o077
+        else:
+            os.close(fd)
+            stack.callback(role_lock.unlink,missing_ok=True)
         code = root/"code"
         for folder in ("server/integrity","server/storage-controller"):
             dest = code/folder
@@ -286,7 +297,7 @@ def main(endpoints):
             host = root/role
             host.mkdir(mode=0o700)
             (host/"keys").mkdir(mode=0o700)
-            (host/"lock").mkdir(mode=0o700)
+            write(host/"lock",b"")
             pool = host/"pool"
             pool.mkdir(mode=0o700)
             pv_name = "ci-http-"+role+"-"+suffix
@@ -364,7 +375,7 @@ def main(endpoints):
         def start_host(role):
             host,mount,address,ssh_port,_,_ = host_info[role]
             daemon = subprocess.Popen(["unshare","--mount","--propagation","private","sh","-ec",
-                'mount --bind "$1" /run/lock; mount --bind "$2" /etc/machine-id; exec /usr/sbin/sshd -D -e -f "$3"',
+                'mount --bind "$1" /run/lock/gtmd-lvm-fence.lock; mount --bind "$2" /etc/machine-id; exec /usr/sbin/sshd -D -e -f "$3"',
                 "sh",str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             daemons[role] = daemon
@@ -472,7 +483,8 @@ def main(endpoints):
                 http(p,"/readyz",503)
             print("HTTP E2E: register through real coordinator; lose both SMTP DATA ACKs",flush=True)
             http(a,"/api/auth/register",503,{**login,"plan":"basic"})
-            assert len(smtp.links)==2 and smtp.links[0]==smtp.links[1]
+            assert len(smtp.links)==2, f"registration did not reach both SMTP DATA attempts (count={len(smtp.links)})"
+            assert smtp.links[0]==smtp.links[1]
             first = http(b,"/api/auth/login",200,login)
             account = first["account"]
             assert not account["emailVerified"] and not account["canWrite"]
