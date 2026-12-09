@@ -36,6 +36,9 @@ public sealed class GitAccountAuthModeTests
         public Task<AuthAccountRecord?> FindByIdAsync(Guid id, CancellationToken ct) =>
             Task.FromResult<AuthAccountRecord?>(id == account.Id
                 ? new(Snapshot, version, new string('a', 64)) : null);
+        public Task<AuthAccountRecord?> FindForReauthenticationAsync(Guid id, CancellationToken ct) =>
+            RateLimited ? throw new AccountRateLimitedException() : FindByIdAsync(id, ct);
+        public Task ChangePasswordAsync(AuthAccountRecord record, CancellationToken ct) => SaveAsync(record, ct);
         public Task<bool> CreateAsync(Account candidate, CancellationToken ct)
         {
             Attempts++;
@@ -123,7 +126,9 @@ public sealed class GitAccountAuthModeTests
             var view = await client.GetFromJsonAsync<AccountView>("/api/account");
             Assert.Equal(seed.Id, view!.Id);
             Assert.False(view.CanWrite);
-            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/tenant")).StatusCode);
+            var tenant = await client.GetFromJsonAsync<TenantStatusView>("/api/tenant");
+            Assert.Equal("Pending", tenant!.Status);
+            Assert.Null(tenant.ServerDeviceId);
             Assert.False(File.Exists(db));
             using var scope = factory.Services.CreateScope();
             Assert.Null(scope.ServiceProvider.GetService<AppDb>());
@@ -132,6 +137,25 @@ public sealed class GitAccountAuthModeTests
                 new { email = seed.Email, password = "a long fixture password" });
             Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
             Assert.Equal(4, store.Attempts);
+            store.RateLimited = false;
+            var change = new { currentPassword = "a long fixture password", newPassword = "a different fixture password" };
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/account/password",
+                new { currentPassword = "incorrect", newPassword = change.newPassword })).StatusCode);
+            var oldHash = store.Snapshot.PasswordHash;
+            store.BlockWrites = true;
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.PostAsJsonAsync("/api/account/password", change)).StatusCode);
+            Assert.Equal(oldHash, store.Snapshot.PasswordHash);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/account")).StatusCode);
+            store.BlockWrites = false;
+            using var changed = await client.PostAsJsonAsync("/api/account/password", change);
+            Assert.Equal(HttpStatusCode.OK, changed.StatusCode);
+            Assert.Equal(6, store.Attempts);
+            Assert.NotEqual(oldHash, store.Snapshot.PasswordHash);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/account")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/tenant")).StatusCode);
+            var newSession = (await changed.Content.ReadFromJsonAsync<AuthResponse>())!;
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", newSession.AccessToken);
+            Assert.Equal(seed.Id, (await client.GetFromJsonAsync<AccountView>("/api/account"))!.Id);
         }
         finally
         {

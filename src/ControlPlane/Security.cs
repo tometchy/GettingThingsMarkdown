@@ -30,12 +30,25 @@ public sealed class TokenService
         ClockSkew = TimeSpan.FromMinutes(1)
     };
 
+    private const string CredentialClaim = "gtmd-credential";
+
+    private string CredentialStamp(Account account) => Convert.ToHexString(HMACSHA256.HashData(
+        _key.Key, Encoding.UTF8.GetBytes("gtmd:jwt-credential:v1:" + account.Id.ToString("N") + ":" + account.PasswordHash)));
+
+    public bool IsCurrent(ClaimsPrincipal user, Account account)
+    {
+        var stamp = user.FindFirstValue(CredentialClaim);
+        return stamp is { Length: 64 } && CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(stamp), Encoding.UTF8.GetBytes(CredentialStamp(account)));
+    }
+
     public string Issue(Account account)
     {
         var token = new JwtSecurityToken(
             issuer: Issuer, audience: Issuer,
             claims: [new Claim(JwtRegisteredClaimNames.Sub, account.Id.ToString()),
-                     new Claim(ClaimTypes.NameIdentifier, account.Id.ToString())],
+                     new Claim(ClaimTypes.NameIdentifier, account.Id.ToString()),
+                     new Claim(CredentialClaim, CredentialStamp(account))],
             notBefore: DateTime.UtcNow,
             expires: DateTime.UtcNow.AddHours(12),
             signingCredentials: new SigningCredentials(_key, SecurityAlgorithms.HmacSha256));

@@ -460,8 +460,10 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     fields={
         "lookup-email":{"action","email","source"},
         "lookup-id":{"action","tenant"},
+        "lookup-id-for-auth":{"action","tenant","source"},
         "create":{"action","tenant","account","source"},
-        "update":{"action","tenant","expectedVersion","previousDigest","account"}}
+        "update":{"action","tenant","expectedVersion","previousDigest","account"},
+        "change-password":{"action","tenant","expectedVersion","previousDigest","account"}}
     require(isinstance(action,str) and action in fields and set(request)==fields[action],
             "account_api_invalid_request")
     def alias_for(email):
@@ -570,12 +572,14 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         return api_projection(record)
     status=coordinator.call({"action":"status","tenant":tenant},missing_ok=True)
     if status is None:
-        require(action=="lookup-id","account_api_missing_update")
+        require(action in ("lookup-id","lookup-id-for-auth"),"account_api_missing_update")
         return {"state":"missing"}
     alias=status.get("accountBootstrapAlias")
     check_alias(alias)
+    if action=="lookup-id-for-auth" and not admitted(alias):
+        return {"state":"rate_limited"}
     record=load(tenant,alias)
-    if action=="lookup-id":
+    if action in ("lookup-id","lookup-id-for-auth"):
         return api_projection(record)
     account=request["account"]
     validate_account(account)
@@ -583,10 +587,10 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     previous=request["previousDigest"]
     require(type(expected) is int and expected>=1 and isinstance(previous,str)
             and HASH.fullmatch(previous),"account_api_invalid_version")
-    # Auth endpoints may only change verification/trial fields, not technical
-    # credentials, billing, email, password, quota or other business state.
-    mutable={"emailVerifiedUnix","trialUntilUnix","verificationTokenHash",
-             "verificationExpiresUnix","verificationSentUnix"}
+    # Separate closed transitions: no change of unrelated business state.
+    mutable=({"passwordHash"} if action=="change-password" else
+             {"emailVerifiedUnix","trialUntilUnix","verificationTokenHash",
+              "verificationExpiresUnix","verificationSentUnix"})
     require(all(record["account"][k]==account[k] for k in account.keys()-mutable),
             "account_api_non_auth_change")
     if record["version"]==expected+1:
@@ -596,29 +600,33 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     require(record["version"]==expected and digest(record)==previous,
             "account_api_update_conflict")
     prior=record["account"]
-    require(prior["emailVerifiedUnix"] is None,"account_api_already_verified")
-    # The shared C# AccountRegistration owns token generation, cooldown
-    # and verification. The private bridge also restricts field transitions.
-    if account["emailVerifiedUnix"] is not None:
-        require(account["verificationTokenHash"] is None
-                and account["verificationExpiresUnix"] is None
-                and account["verificationSentUnix"]==prior["verificationSentUnix"],
-                "account_api_invalid_verification")
+    if action=="change-password":
+        require(prior["emailVerifiedUnix"] is not None and prior["passwordHash"]!=account["passwordHash"],
+                "account_api_invalid_password_change")
     else:
-        sent=account["verificationSentUnix"]
-        expiry=account["verificationExpiresUnix"]
-        require(account["verificationTokenHash"] is not None
-                and sent is not None and expiry is not None
-                and (prior["verificationSentUnix"] is None or
-                     sent>=prior["verificationSentUnix"]+600),
-                "account_api_invalid_resend")
-        # A recoverable valid token may be sent again after cooldown,
-        # but its original expiry must not move. A newly issued token
-        # must have the ordinary 24-hour validity.
-        same_token=account["verificationTokenHash"]==prior["verificationTokenHash"]
-        require((same_token and expiry==prior["verificationExpiresUnix"] and sent<expiry)
-                or (not same_token and expiry==sent+86400),
-                "account_api_invalid_resend")
+        require(prior["emailVerifiedUnix"] is None,"account_api_already_verified")
+        # The shared C# AccountRegistration owns token generation, cooldown
+        # and verification. The private bridge also restricts field transitions.
+        if account["emailVerifiedUnix"] is not None:
+            require(account["verificationTokenHash"] is None
+                    and account["verificationExpiresUnix"] is None
+                    and account["verificationSentUnix"]==prior["verificationSentUnix"],
+                    "account_api_invalid_verification")
+        else:
+            sent=account["verificationSentUnix"]
+            expiry=account["verificationExpiresUnix"]
+            require(account["verificationTokenHash"] is not None
+                    and sent is not None and expiry is not None
+                    and (prior["verificationSentUnix"] is None or
+                         sent>=prior["verificationSentUnix"]+600),
+                    "account_api_invalid_resend")
+            # A recoverable valid token may be sent again after cooldown,
+            # but its original expiry must not move. A newly issued token
+            # must have the ordinary 24-hour validity.
+            same_token=account["verificationTokenHash"]==prior["verificationTokenHash"]
+            require((same_token and expiry==prior["verificationExpiresUnix"] and sent<expiry)
+                    or (not same_token and expiry==sent+86400),
+                    "account_api_invalid_resend")
     result=update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected,previous,
                   record["technical"],account,clock=clock)
     confirmed=load(tenant,alias)

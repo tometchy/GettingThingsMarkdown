@@ -348,19 +348,58 @@ app.MapPost("/api/auth/login", async (LoginRequest input, IAccountAuthStore stor
 }).RequireRateLimiting("auth");
 
 var authenticated = app.MapGroup("/api").RequireAuthorization();
-authenticated.MapGet("/account", async (ClaimsPrincipal user, IAccountAuthStore store, CancellationToken ct) =>
+// Git mode never authorizes an old credential stamp against a newer
+// committed password. Load once per request; never cache across requests.
+if (gitAccountMode)
 {
-    var id = AdminSecurity.UserId(user);
-    var account = id is null ? null : (await store.FindByIdAsync(id.Value, ct))?.Account;
+    authenticated.AddEndpointFilter(async (invocation, next) =>
+    {
+        var context = invocation.HttpContext;
+        var id = AdminSecurity.UserId(context.User);
+        if (id is null) return Results.Unauthorized();
+        var store = context.RequestServices.GetRequiredService<IAccountAuthStore>();
+        var reauthenticate = context.GetEndpoint()?.Metadata.GetMetadata<PasswordReauthentication>() is not null;
+        var record = reauthenticate
+            ? await store.FindForReauthenticationAsync(id.Value, context.RequestAborted)
+            : await store.FindByIdAsync(id.Value, context.RequestAborted);
+        if (record is null || !tokenService.IsCurrent(context.User, record.Account))
+            return Results.Unauthorized();
+        context.Items[typeof(AuthAccountRecord)] = record;
+        return await next(invocation);
+    });
+}
+authenticated.MapGet("/account", async (HttpContext context, IAccountAuthStore store, CancellationToken ct) =>
+{
+    var id = AdminSecurity.UserId(context.User);
+    var account = gitAccountMode ? ((AuthAccountRecord)context.Items[typeof(AuthAccountRecord)]!).Account
+        : id is null ? null : (await store.FindByIdAsync(id.Value, ct))?.Account;
     return account is null ? Results.NotFound() :
         Results.Ok(AuthView(account, clock.GetUtcNow()));
 });
 
-// The public auth contract uses real committed Git snapshots in this mode,
-// but no live writer, billing, mail or provisioning endpoint is authorized.
+// The verified account exists, but no live writer or route is authorized.
 // Keep readiness false until the remaining stage-2 operations are integrated.
 if (gitAccountMode)
 {
+    authenticated.MapGet("/tenant", () => Results.Ok(new TenantStatusView(
+        "Pending", null, "Writer activation not started.", TenantNames.FolderId, null)));
+    authenticated.MapPost("/account/password", async (ChangePasswordRequest input, HttpContext context,
+        IAccountAuthStore store, IPasswordHasher<Account> hasher, TokenService tokens, CancellationToken ct) =>
+    {
+        var record = (AuthAccountRecord)context.Items[typeof(AuthAccountRecord)]!;
+        var account = record.Account;
+        if (input.CurrentPassword is not { Length: >= 1 and <= 1024 } ||
+            input.NewPassword is not { Length: >= 12 and <= 1024 } ||
+            input.CurrentPassword == input.NewPassword)
+            return Results.BadRequest();
+        if (account.EmailVerifiedUtc is null ||
+            hasher.VerifyHashedPassword(account, account.PasswordHash, input.CurrentPassword)
+                == PasswordVerificationResult.Failed)
+            return Results.Unauthorized();
+        account.PasswordHash = hasher.HashPassword(account, input.NewPassword);
+        await store.ChangePasswordAsync(record, ct);
+        return Results.Ok(new AuthResponse(tokens.Issue(account), AuthView(account, clock.GetUtcNow())));
+    }).WithMetadata(new PasswordReauthentication()).RequireRateLimiting("auth");
     app.Run();
     return;
 }

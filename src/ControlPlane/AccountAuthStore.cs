@@ -18,6 +18,8 @@ public interface IAccountAuthStore
 {
     Task<AuthAccountRecord?> FindByEmailAsync(string email, CancellationToken ct);
     Task<AuthAccountRecord?> FindByIdAsync(Guid id, CancellationToken ct);
+    Task<AuthAccountRecord?> FindForReauthenticationAsync(Guid id, CancellationToken ct);
+    Task ChangePasswordAsync(AuthAccountRecord record, CancellationToken ct);
     Task<bool> CreateAsync(Account account, CancellationToken ct);
     Task SaveAsync(AuthAccountRecord record, CancellationToken ct);
 }
@@ -42,6 +44,9 @@ public sealed class PreviewAccountAuthStore(AppDb db) : IAccountAuthStore
         try { await db.SaveChangesAsync(ct); return true; }
         catch (DbUpdateException) { return false; }
     }
+
+    public Task<AuthAccountRecord?> FindForReauthenticationAsync(Guid id, CancellationToken ct) => FindByIdAsync(id, ct);
+    public Task ChangePasswordAsync(AuthAccountRecord record, CancellationToken ct) => SaveAsync(record, ct);
 
     public async Task SaveAsync(AuthAccountRecord record, CancellationToken ct) =>
         await db.SaveChangesAsync(ct);
@@ -85,9 +90,14 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
         return record;
     }
 
-    public async Task<AuthAccountRecord?> FindByIdAsync(Guid id, CancellationToken ct)
+    public Task<AuthAccountRecord?> FindByIdAsync(Guid id, CancellationToken ct) => FindIdAsync(id, false, ct);
+    public Task<AuthAccountRecord?> FindForReauthenticationAsync(Guid id, CancellationToken ct) => FindIdAsync(id, true, ct);
+
+    private async Task<AuthAccountRecord?> FindIdAsync(Guid id, bool reauthenticate, CancellationToken ct)
     {
-        var reply = await CallAsync(new { action = "lookup-id", tenant = Tenant(id) }, ct);
+        var reply = reauthenticate
+            ? await CallAsync(new { action = "lookup-id-for-auth", tenant = Tenant(id), source = Peer() }, ct)
+            : await CallAsync(new { action = "lookup-id", tenant = Tenant(id) }, ct);
         if (reply.State == "missing") return null;
         var record = Restore(reply);
         if (record.Account.Id != id) throw new AccountStoreUnavailableException();
@@ -103,13 +113,16 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
         return true;
     }
 
-    public async Task SaveAsync(AuthAccountRecord record, CancellationToken ct)
+    public Task SaveAsync(AuthAccountRecord record, CancellationToken ct) => SaveAsync(record, "update", ct);
+    public Task ChangePasswordAsync(AuthAccountRecord record, CancellationToken ct) => SaveAsync(record, "change-password", ct);
+
+    private async Task SaveAsync(AuthAccountRecord record, string action, CancellationToken ct)
     {
         if (record.Version is not { } version || version < 1 || version == long.MaxValue ||
             record.Digest is not { } digest || !DigestPattern.IsMatch(digest))
             throw new AccountStoreUnavailableException();
         var account = AccountGitSnapshot.Capture(record.Account);
-        var reply = await CallAsync(new { action = "update", tenant = Tenant(record.Account.Id),
+        var reply = await CallAsync(new { action, tenant = Tenant(record.Account.Id),
             expectedVersion = version, previousDigest = digest, account }, ct);
         Confirm(reply, record.Account.Id, version + 1, account);
     }

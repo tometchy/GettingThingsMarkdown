@@ -525,7 +525,8 @@ def main(endpoints):
             http(b,"/api/auth/login",401,{**login,"password":secrets.token_hex(20)})
             view = http(b,"/api/account",200,token=final["accessToken"])
             assert view["id"]==account["id"] and view["emailVerified"] and not view["canWrite"]
-            http(a,"/api/tenant",404,token=final["accessToken"])
+            pending = http(a,"/api/tenant",200,token=final["accessToken"])
+            assert pending["status"]=="Pending" and pending["serverDeviceId"] is None
             # Stop one actual role process after an explicit native unmount.
             # No replacement repo, reset, clone or recovery fixture.
             old = daemons["history"]
@@ -543,10 +544,23 @@ def main(endpoints):
             recovered = http(b,"/api/account",200,token=final["accessToken"])
             assert recovered==view and witness.status(tenant)==pinned
             committed(tenant,3)
+            print("HTTP E2E: password change through dual Git, reject old sessions on both APIs",flush=True)
+            new_password = secrets.token_hex(20)
+            http(a,"/api/account/password",401,{"currentPassword":secrets.token_hex(20),"newPassword":new_password},token=final["accessToken"])
+            assert witness.status(tenant)==pinned
+            changed = http(b,"/api/account/password",200,{"currentPassword":password,"newPassword":new_password},token=final["accessToken"])
+            assert changed["account"]==view
+            committed(tenant,4)
+            http(a,"/api/account",401,token=final["accessToken"])
+            http(b,"/api/tenant",401,token=final["accessToken"])
+            http(a,"/api/auth/login",401,login)
+            new_login = http(a,"/api/auth/login",200,{**login,"password":new_password})
+            assert new_login["account"]==view
+            assert http(a,"/api/account",200,token=changed["accessToken"])==view
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
-            print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery; no SQLite or writer",flush=True)
+            print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite or writer",flush=True)
         except Exception:
             for name in containers:
                 log = subprocess.run(["docker","logs",name],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
