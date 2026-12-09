@@ -651,7 +651,7 @@ class Tests(unittest.TestCase):
                         raise RecoveryError("fixture_lost_target_ack")
                     return result
                 def bridge(request):
-                    if request["action"] in ("lookup-email","create"):
+                    if request["action"] in ("lookup-email","create","lookup-id-for-auth"):
                         request={**request,"source":"192.0.2.1"}
                     return account_coordinator.api_request(request,None,api,api,None,host_config,
                         self.f.witness_pub,routing_key,[account["email"]],clock=lambda:now)
@@ -722,6 +722,24 @@ class Tests(unittest.TestCase):
                     self.assertEqual(fourth["version"],4)
                     self.assertEqual(fourth["account"],verified)
                     self.assertEqual(fourth,bridge({"action":"lookup-id","tenant":tenant}))
+                    self.assertEqual(fourth,bridge({"action":"lookup-id-for-auth","tenant":tenant}))
+                    changed=dict(verified,passwordHash=self.account()["passwordHash"])
+                    password_request=dict(request,action="change-password",expectedVersion=fourth["version"],
+                                          previousDigest=fourth["recordDigest"],account=changed)
+                    with self.assertRaisesRegex(RecoveryError,"account_api_non_auth_change"):
+                        bridge(dict(password_request,action="update"))
+                    with self.assertRaisesRegex(RecoveryError,"account_api_non_auth_change"):
+                        bridge(dict(password_request,account=dict(changed,plan="pro")))
+                    with self.assertRaisesRegex(RecoveryError,"account_api_invalid_password_change"):
+                        bridge(dict(password_request,account=verified))
+                    self.assertEqual(w.status(tenant)["generation"],4)
+                    loss[0]="after"
+                    with self.assertRaisesRegex(RecoveryError,"fixture_lost_target_ack"):
+                        bridge(password_request)
+                    fifth=bridge({"action":"lookup-id","tenant":tenant})
+                    self.assertEqual(fifth["version"],5)
+                    self.assertEqual(fifth["account"],changed)
+                    self.assertEqual(fifth,bridge(password_request))
                     self.assertEqual(load(a,self.f.age[0]),load(b,self.f.age[1]))
                     self.assertIsNone(w.status(tenant).get("writerFence"))
                     self.assertFalse(status(w,alias)["routingAllowed"])
