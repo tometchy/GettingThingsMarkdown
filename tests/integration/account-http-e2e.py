@@ -35,7 +35,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
 from account_enrollment import authorities
 from account_ssh_install import install
-from account_host import REPOSITORY
+from account_host import REPOSITORY, native_history_candidate
+from git_integrity import refs, scan
+from history_startup import verify_database
 from recovery_crypto import RecoveryError
 from recovery_witness import Witness, account_watermark
 from witness_api import make_server, tls_context
@@ -237,11 +239,43 @@ def http(p, path, expected, payload=None, token=None):
         return json.loads(raw) if raw and response.headers.get_content_type().endswith("json") else None
 
 
+def native_history_preflight(image,root):
+    """Fast regression using the exact same Podman entrypoint and empty main."""
+    source=root/"source.git"
+    stage=root/"stage"
+    stage.mkdir(mode=0o700)
+    run("git","init","--bare","--template=","--initial-branch=main",source)
+    tree=run("git","--git-dir",source,"mktree",data=b"").decode().strip()
+    oid=run("git","--git-dir",source,"-c","user.name=CI","-c","user.email=ci@example.invalid",
+            "commit-tree",tree,data=b"empty bootstrap\n").decode().strip()
+    for branch in ("main","gtm-tenant","gtm-vault","gtm-mail"):
+        run("git","--git-dir",source,"update-ref","refs/heads/"+branch,oid)
+    manifest=refs(source)
+    for path in (source,*source.rglob("*"),stage):
+        os.chown(path,1000,1000)
+    def identity(path):
+        st=path.stat()
+        return [st.st_dev,st.st_ino]
+    payload={"manifest":manifest,"passwords":{u:"Aa1!"+secrets.token_hex(24)
+             for u in ("archive","reader","sync")},
+             "sourceIdentity":identity(source),"stageIdentity":identity(stage)}
+    native_history_candidate(image,source,stage,payload)
+    candidate=stage/"history"
+    scan(candidate/REPOSITORY["history"],manifest,120)
+    verify_database(candidate)
+    assert refs(source)==manifest
+
+
 def main(endpoints):
     assert os.geteuid() == 0 and os.environ.get("GITHUB_ACTIONS") == "true"
     assert run("kubectl", "config", "current-context").strip() == b"kind-gtm"
     assert set(run("kind", "get", "nodes", "--name", "gtm").decode().split()) >= {"gtm-worker","gtm-worker2"}
     os.umask(0o077)
+    image=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
+    image="sha256:"+image.removeprefix("sha256:")
+    print("HTTP E2E preflight: same native Gitea preparation with synthetic empty main",flush=True)
+    with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
+        native_history_preflight(image,Path(tmp))
     suffix = uuid.uuid4().hex[:8]
     with tempfile.TemporaryDirectory(prefix="gtmd-http-ci-", dir="/run") as tmp, ExitStack() as stack:
         root = Path(tmp)
@@ -562,8 +596,6 @@ def main(endpoints):
             pinned=witness.status(tenant)
             host,mount,_,_,node_name,_=host_info["history"]
             node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",node_name))
-            image=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
-            image="sha256:"+image.removeprefix("sha256:")
             args=["nsenter","--mount=/proc/"+str(daemons["history"].pid)+"/ns/mnt",
                   "/usr/bin/env","PYTHONPATH="+str(code/"server/integrity")+":"+str(code/"server/storage-controller"),
                   "/usr/bin/python3","-B",str(code/"server/integrity/account_host.py"),

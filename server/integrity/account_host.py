@@ -543,6 +543,39 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         return read_current(age)
 
 
+def native_history_candidate(image,source,stage,payload):
+    """Run the same one-shot native preparation; expose only bounded reason codes."""
+    result=subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
+        "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
+        "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
+        "--env=HOME=/tmp","--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
+        "--timeout=240","--interactive",
+        "--mount","type=bind,src="+str(source)+",dst=/source.git,ro",
+        "--mount","type=bind,src="+str(stage)+",dst=/stage,rw",
+        "--entrypoint","python3",image,"-B","/usr/local/bin/history_metadata_rebuild.py",
+        "--prepare-account-candidate"],input=canonical(payload),stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=270,check=False,
+        env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
+    if result.returncode:
+        # Podman reserves 125/126/127 for runtime/exec failure. Never relay
+        # arbitrary stderr or stdout from the image, even on failure.
+        if result.returncode in (125,126,127):
+            raise RecoveryError("account_history_podman_exit_"+str(result.returncode))
+        try:
+            blocked=decode(result.stdout)
+        except RecoveryError:
+            blocked=None
+        if (isinstance(blocked,dict) and set(blocked)=={"state","reason","activationAllowed"}
+                and blocked["state"]=="blocked" and blocked["activationAllowed"] is False
+                and isinstance(blocked["reason"],str)
+                and re.fullmatch(r"account_history_native_l[1-9][0-9]{0,4}_(?:validation|git|process|timeout|io|other)",blocked["reason"])):
+            raise RecoveryError(blocked["reason"])
+        raise RecoveryError("account_history_native_preparation_failed")
+    require(decode(result.stdout)=={
+        "state":"history_metadata_rebuilt_isolated","refs":len(payload["manifest"]),"activationAllowed":False},
+        "account_history_native_preparation_failed")
+
+
 def prepare_history_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
                          config_public,witness_public,image):
     """Prepare native Gitea on the allocated History PVC, without promotion."""
@@ -576,20 +609,7 @@ def prepare_history_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
             return [s.st_dev,s.st_ino]
         payload={"manifest":manifest,"passwords":record["technical"]["historyPasswords"],
                  "sourceIdentity":identity(source),"stageIdentity":identity(stage)}
-        result=subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
-            "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
-            "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
-            "--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
-            "--timeout=240","--interactive",
-            "--mount","type=bind,src="+str(source)+",dst=/source.git,ro",
-            "--mount","type=bind,src="+str(stage)+",dst=/stage,rw",
-            "--entrypoint","python3",image,"-B","/usr/local/bin/history_metadata_rebuild.py",
-            "--prepare-account-candidate"],input=canonical(payload),stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,timeout=270,check=False,
-            env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
-        require(result.returncode==0 and decode(result.stdout)=={
-            "state":"history_metadata_rebuilt_isolated","refs":len(manifest),"activationAllowed":False},
-            "account_history_native_preparation_failed")
+        native_history_candidate(image,source,stage,payload)
         check()
         require(identity(source)==payload["sourceIdentity"] and identity(stage)==payload["stageIdentity"],
                 "account_history_mount_changed")

@@ -19,9 +19,9 @@ import time
 import urllib.error
 import urllib.request
 
-from git_integrity import git, refs, scan
+from git_integrity import IntegrityError, git, refs, scan
 from recovery_witness import require, refmap
-from recovery_crypto import MAX, decode
+from recovery_crypto import MAX, RecoveryError, decode
 
 MAIN="refs/heads/main"
 BRANCHES={MAIN,"refs/heads/gtm-tenant","refs/heads/gtm-vault","refs/heads/gtm-mail"}
@@ -289,9 +289,21 @@ def account_candidate():
         result=prepare(source,stage/"history",refmap(request["manifest"]),request["passwords"])
         print(json.dumps(result,separators=(",",":")))
         return 0
-    except Exception:
-        # Gitea/HTTP errors can contain credentials. Never expose them here.
-        print(json.dumps({"state":"blocked","reason":"account_history_native_preparation_failed",
+    except Exception as exc:
+        # The source line and closed category identify the failing phase
+        # without leaking native commands, credentials, paths or HTTP errors.
+        line=1
+        tb=exc.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename==__file__:
+                line=tb.tb_lineno
+            tb=tb.tb_next
+        kind=("validation" if isinstance(exc,RecoveryError) else
+              "git" if isinstance(exc,IntegrityError) else
+              "timeout" if isinstance(exc,(subprocess.TimeoutExpired,TimeoutError)) else
+              "process" if isinstance(exc,subprocess.CalledProcessError) else
+              "io" if isinstance(exc,OSError) else "other")
+        print(json.dumps({"state":"blocked","reason":f"account_history_native_l{line}_{kind}",
                           "activationAllowed":False}))
         return 1
 
