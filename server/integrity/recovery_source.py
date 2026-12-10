@@ -40,7 +40,38 @@ def verify_source(repo, manifest, anchor, public, tenant, generation, readonly=T
     return path, expected
 
 
-def make_source(address, tls, repo, expected, fingerprints, timeout=86400):
+def verify_bootstrap_source(repo, api, witness_public, challenge, tenant, proof, *, readonly=True, clock=time.time):
+    """Export only the exact independently signed bootstrap candidate, not an anchor.
+
+    Reuse the existing read-only upload-pack server. This is not authorization
+    to mount a volume or start any writer; the trusted host owns that boundary.
+    """
+    from tenant_config import bootstrap_guard, bootstrap_source_review, bare_replica
+    path = bare_replica(repo)
+    if readonly:
+        require(bool(os.statvfs(path).f_flag & os.ST_RDONLY), "source_mount_not_readonly")
+    ch, check = bootstrap_guard(api, witness_public, challenge, tenant, clock)
+    _, review = bootstrap_source_review(check(), ch, proof, clock)
+    scan(path, review["refs"], 120)
+    check()
+    return path, review["refs"]
+
+
+def verify_update_source(repo, api, witness_public, tenant, config_public, age_key,
+                         expected_refs_digest, *, readonly=True):
+    """Source-local verification of an exact staged next configuration."""
+    from tenant_config import bare_replica, review_candidate
+    path = bare_replica(repo)
+    if readonly:
+        require(bool(os.statvfs(path).f_flag & os.ST_RDONLY), "source_mount_not_readonly")
+    review = review_candidate(path, api, witness_public, tenant, config_public, age_key,
+                              expected_refs_digest)
+    return path, review
+
+
+def make_source(address, tls, repo, expected, fingerprints, timeout=86400, *, repo_path="/repo.git", guard=None):
+    require(repo_path == "/repo.git" or re.fullmatch(r"/gtm-[0-9a-f]{32}/repo\.git", repo_path),
+            "invalid_source_repo_path")
     require(bool(fingerprints) and all(re.fullmatch(r"[0-9a-f]{64}", x) for x in fingerprints),
             "invalid_source_client_fingerprint")
     class Handler(BaseHTTPRequestHandler):
@@ -57,13 +88,13 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400):
             if not self.authorized():
                 self.send_error(403)
                 return
-            if self.path != "/repo.git/info/refs?service=git-upload-pack":
+            if self.path != repo_path + "/info/refs?service=git-upload-pack":
                 self.send_error(404)
                 return
             self.serve_git(True, b"")
 
         def do_POST(self):
-            if self.path != "/repo.git/git-upload-pack":
+            if self.path != repo_path + "/git-upload-pack":
                 self.send_error(404)
                 return
             try:
@@ -89,6 +120,8 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400):
             proc = None
             started = False
             try:
+                if guard:
+                    guard()
                 if refs(repo) != expected:
                     self.send_error(503)
                     return
@@ -97,7 +130,19 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400):
                        "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,
                        "GIT_NO_REPLACE_OBJECTS":"1","GIT_NO_LAZY_FETCH":"1",
                        "GIT_TERMINAL_PROMPT":"0"}
-                args = ["git","-c","uploadpack.allowTipSHA1InWant=false",
+                # A role-owned repository (UID 1000) is served by the root
+                # host process. Git upload-pack performs its own ownership
+                # check even though explicit --git-dir inspection succeeded.
+                # Trust only the exact path revalidated by the host guard;
+                # never change system/global safe.directory or allow "*".
+                trusted = []
+                if guard:
+                    path = Path(repo)
+                    require(path.is_absolute() and path.resolve(strict=True) == path
+                            and path.is_dir() and "*" not in str(path),
+                            "source_guarded_path_not_canonical")
+                    trusted = ["-c", "safe.directory=" + str(path)]
+                args = ["git",*trusted,"-c","uploadpack.allowTipSHA1InWant=false",
                         "-c","uploadpack.allowReachableSHA1InWant=false",
                         "-c","uploadpack.allowAnySHA1InWant=false",
                         "-c","uploadpack.allowFilter=false",
@@ -140,9 +185,13 @@ def make_source(address, tls, repo, expected, fingerprints, timeout=86400):
                         raise OSError("upload_pack_failed")
                     # Explicit successful end-of-stream; TLS EOF alone is not
                     # a reliable completion marker for libcurl/GnuTLS.
+                    if guard:
+                        guard()
+                    if refs(repo)!=expected:
+                        raise RecoveryError("source_refs_changed")
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
-            except (OSError,IntegrityError,subprocess.SubprocessError):
+            except (OSError,RecoveryError,IntegrityError,subprocess.SubprocessError):
                 if not started:
                     self.send_error(503)
             finally:

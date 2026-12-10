@@ -1,0 +1,1061 @@
+#!/usr/bin/env python3
+"""One-shot trusted host bootstrap of the final repository for ONE role.
+
+No writer permit or API writes. One role's local key never leaves its host.
+Explicit development
+volume preparation can create a new linear LV in a pinned single-PV VG.
+The host owns the pinned pool inventory and authority key; the public API must
+never be allowed to select these files or execute this command directly.
+"""
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager
+import errno
+import fcntl
+import json
+import select
+import threading
+import os
+import re
+from pathlib import Path
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.parse import urlsplit
+
+from account_allocator import ROLES, reconcile, reservation_guard
+from account_alias import check_alias
+from account_volume import prepare_volume
+from recovery_binding import size
+from anchored_git import command, git, current, encrypt
+from controller import inventory
+from host_runtime_fence import Cri, CID
+from kube_client import ApiError, Kube
+from local_lvm_fence import Lvm, host_lock
+from recovery_crypto import RecoveryError, MAX, canonical, age_recipient, valid_age_recipient, decode, digest, fingerprint, public_der, read, sign, verify
+from recovery_witness import require, TENANT
+from stage_mount_guard import verify_pv, verify_target, volume_configuration
+from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
+from witness_client import Client
+from git_integrity import IntegrityError, complete_repo, refs, scan
+from history_startup import verify_database
+from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target, load, update_context, update_source, update_target
+from recovery_source import make_source, tls_context, verify_bootstrap_source
+
+# Same directories and identity as the existing tenant StatefulSets.
+REPOSITORY = {"sync": "git", "history": "git/repositories/archive/history.git"}
+UID = 1000
+
+
+def runtime_empty(cri, tenant):
+    pods, containers = cri.list()
+    ids = set()
+    for pod in pods:
+        sid = pod["id"]
+        require(isinstance(sid, str) and CID.fullmatch(sid) and sid not in ids,
+                "invalid_or_duplicate_sandbox_id")
+        ids.add(sid)
+        require(pod["metadata"]["namespace"] != tenant, "account_runtime_writer_present")
+    for c in containers:
+        require(c["podSandboxId"] in ids, "runtime_container_without_sandbox")
+        require((c.get("labels") or {}).get("io.kubernetes.pod.namespace") != tenant,
+                "account_runtime_writer_present")
+
+
+def empty_children(path, allowed):
+    require(path.is_dir() and not path.is_symlink()
+            and all(child.name in allowed for child in path.iterdir()),
+            "account_volume_not_empty")
+
+
+def empty_repo(root, repo):
+    """Check a native empty bare repository before invoking Git on it.
+
+    No existing commits, hidden objects, refs, hooks, includes or alternate
+    object databases are accepted, including unreachable objects.
+    """
+    local_tree(root, repo)
+    empty_children(repo, {"HEAD", "config", "refs", "objects"})
+    repository_config(repo)
+    for d, allowed in (("refs", {"heads","tags"}), ("refs/heads", set()), ("refs/tags", set()),
+                       ("objects", {"pack","info"}), ("objects/pack", set()), ("objects/info", set())):
+        empty_children(repo/d, allowed)
+    require(git(repo, "rev-parse", "--is-bare-repository").strip() == b"true"
+            and not git(repo, "for-each-ref")
+            and not git(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"),
+            "account_repo_not_empty")
+    git(repo, "fsck", "--full", "--strict")
+
+
+def repository_config(repo):
+    for p in (repo/"HEAD", repo/"config"):
+        s = p.stat()
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_size <= 4096,
+                "account_repo_file_invalid")
+    require((repo/"HEAD").read_bytes() == b"ref: refs/heads/main\n", "account_repo_head_mismatch")
+    # Inspect only this file, explicitly disable includes; never load an
+    # untrusted repo configuration for native operations.
+    cfg = command(["git", "config", "--file", str(repo/"config"), "--no-includes", "--list"],
+                  env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+                  operation="account_repo_config")
+    require(cfg in (b"core.repositoryformatversion=0\ncore.filemode=true\ncore.bare=true\n",
+                    b"core.repositoryformatversion=0\ncore.filemode=false\ncore.bare=true\n"),
+            "account_repo_config_invalid")
+
+
+def prepare_repository(root, role, check):
+    path = root
+    parts = Path(REPOSITORY[role]).parts
+    for i, part in enumerate(parts):
+        empty_children(path, {part, "lost+found"} if i == 0 else {part})
+        if i == 0 and ((path/"lost+found").exists() or (path/"lost+found").is_symlink()):
+            empty_children(path/"lost+found", set())
+        child = path/part
+        check()
+        if not child.exists() and not child.is_symlink():
+            child.mkdir(mode=0o750)
+            os.chown(child, UID, UID)
+        local_tree(root, child)
+        require(child.stat().st_uid == UID and child.stat().st_gid == UID,
+                "account_repo_owner_mismatch")
+        path = child
+    if not any(path.iterdir()):
+        check()
+        command(["git", "init", "--bare", "--template=", "--initial-branch=main", str(path)],
+                env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM":"1", "GIT_CONFIG_GLOBAL":os.devnull},
+                operation="account_repo_init")
+        for base, dirs, files in os.walk(path):
+            for entry in dirs+files:
+                os.chown(Path(base)/entry, UID, UID, follow_symlinks=False)
+    empty_repo(root, path)
+    # Persist the native initialization before emitting the evidence.
+    for base, dirs, files in os.walk(path, topdown=False):
+        for entry in dirs+files:
+            st = (Path(base)/entry).lstat()
+            require(st.st_uid == UID and st.st_gid == UID and not st.st_mode&0o022,
+                    "account_repo_owner_mismatch")
+        for entry in files:
+            fd = os.open(Path(base)/entry, os.O_RDONLY|os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        fd = os.open(base, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    for p in path.parents:
+        if p == root.parent:
+            break
+        fd = os.open(p, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    check()
+    return path
+
+
+@contextmanager
+def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
+                *, clock=time.time, prepare_volumes=False, enrolled=None, bound_only=False):
+    """The same native allocation/mount checks and pinned FDs for enrollment and Git."""
+
+    require(not bound_only or enrolled is not None, "account_bound_requires_enrollment")
+    require(isinstance(cfg, dict) and set(cfg) == {"tenant", "alias", "role", "storageClass",
+            "clouds", "requests", "volumes", "sourceUrl"}, "invalid_account_host_inventory")
+    tenant, alias, role = cfg["tenant"], cfg["alias"], cfg["role"]
+    require(role in REPOSITORY, "invalid_account_host_role")
+    primary = role+"-data"
+    expected = {primary}
+    if role == "sync" and "sync-live" in cfg["requests"]:
+        expected.add("sync-live")
+    require(set(cfg["volumes"]) == expected, "account_host_volume_set_mismatch")
+    volumes = {}
+    pending = set()
+    for claim, v in cfg["volumes"].items():
+        if prepare_volumes and v.get("lvUuid") is None:
+            # Validate the closed inventory before any native operation;
+            # only the newly discovered LV UUID may be filled locally.
+            volume_configuration(v,allow_unallocated=True)
+            volumes[claim] = dict(v)
+            pending.add(claim)
+        else:
+            volumes[claim] = volume_configuration(v)
+    require(all(v["tenant"] == tenant and v["role"] == role and v["machineId"] == machine_id
+                and v["nodeName"] == volumes[primary]["nodeName"] for v in volumes.values()),
+            "account_host_identity_mismatch")
+    require(len({v["mount"] for v in volumes.values()}) == len(volumes), "account_host_mount_alias")
+    u = urlsplit(cfg["sourceUrl"])
+    require(u.scheme == "https" and u.hostname and not u.username and not u.password
+            and not u.query and not u.fragment and u.path.endswith("/repo.git"),
+            "invalid_account_source_url")
+    cloud = cfg["clouds"][role]
+    node = storage[1].get(volumes[primary]["nodeName"])
+    require(node and node["cloud"] == cloud, "account_host_node_mismatch")
+    initial = reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only)
+    enrollment = enrolled() if enrolled else None
+
+    def check_allocation():
+        result = reconcile(kube, witness, storage, cfg["storageClass"], tenant, alias,
+                           cfg["clouds"], cfg["requests"], apply=False, clock=clock, bound_only=bound_only)
+        require(result["state"] == "allocated" and not result["activationAllowed"],
+                "account_final_allocation_not_verified")
+        require(reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only) == initial,
+                "account_reservation_changed_during_allocation")
+        runtime_empty(cri, tenant)
+        if enrolled:
+            state = enrolled()
+            require(state.get("accountEnrollment") == enrollment.get("accountEnrollment")
+                    and state["trustDigest"] == enrollment["trustDigest"],
+                    "account_enrollment_changed")
+            claim = state["accountEnrollment"]["allocations"][role]
+            require(all(claim.get(k) == val for k, val in {
+                "tenant":tenant, "alias":alias, "role":role, "cloud":cloud,
+                "pvcUid":volumes[primary]["pvcUid"], "nodeUid":node["uid"],
+                "sourceUrl":cfg["sourceUrl"]}.items()), "account_enrolled_binding_mismatch")
+            live = volumes.get("sync-live")
+            require(claim.get("livePvcUid") == (live["pvcUid"] if live else None)
+                    and (live is None or claim.get("schema") == 2),
+                    "account_enrolled_binding_mismatch")
+        for claim, v in volumes.items():
+            require(result["bindings"][claim] == {"pvcUid":v["pvcUid"], "pvUid":v["pvUid"],
+                    "nodeUid":node["uid"], "cloud":cloud}, "account_host_binding_mismatch")
+            verify_pv(kube, storage, {"target_cloud":cloud}, v)
+        return result
+
+    observed = check_allocation()
+    for claim in sorted(pending):
+        v = volumes[claim]
+        def capacity():
+            pv = verify_pv(kube,storage,{"target_cloud":cloud},v)
+            return size(pv["spec"]["capacity"]["storage"])
+        expected_capacity = capacity()
+        def guard():
+            require(check_allocation() == observed and capacity() == expected_capacity,
+                    "account_host_binding_changed")
+        volumes[claim] = prepare_volume(lvm,v,expected_capacity,guard,
+                                       existing_only=enrolled is not None)
+
+    with ExitStack() as stack:
+        fds = {}
+        for claim, v in sorted(volumes.items()):
+            fd = os.open(v["mount"], os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fds[claim] = fd
+        def check():
+            result = check_allocation()
+            require(result == observed, "account_host_binding_changed")
+            raw = Path("/proc/self/mountinfo").read_text()
+            entries = mount_entries(raw)
+            for claim, v in volumes.items():
+                mounted = verify_target(kube, storage, {"target_cloud":cloud}, v, lvm, raw)
+                require(sum(e["device"] == mounted["device"] for e in entries) == 1
+                        and mounted["mountId"] == fd_mount_id(fds[claim])
+                        and os.fstat(fds[claim]).st_ino == Path(v["mount"]).stat().st_ino,
+                        "account_host_mount_alias")
+            return result
+        observed = check()
+        if "sync-live" in volumes:
+            root = Path(volumes["sync-live"]["mount"])
+            empty_children(root, {"lost+found"})
+            if (root/"lost+found").exists() or (root/"lost+found").is_symlink():
+                empty_children(root/"lost+found", set())
+        yield volumes, node, check
+        check()
+
+
+def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key, replica_public,
+                *, age_public, clock=time.time, prepare_volumes=False):
+    require(valid_age_recipient(age_public), "invalid_account_age_recipient")
+    replica = public_der(replica_public)
+    require(replica != public_der(authority_key, True), "account_authority_is_replica_key")
+    tenant, alias, role = cfg["tenant"], cfg["alias"], cfg["role"]
+    primary = role+"-data"
+    with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
+                     prepare_volumes=prepare_volumes) as (volumes,node,check):
+        prepare_repository(Path(volumes[primary]["mount"]), role, check)
+        observed = check()
+        payload = {"schema":1, "kind":"account_repo_allocation", "tenant":tenant, "alias":alias,
+                   "role":role, "cloud":cfg["clouds"][role], "pvcUid":volumes[primary]["pvcUid"],
+                   "nodeUid":node["uid"], "publicKeyDer":base64.b64encode(replica).decode(),
+                   "sourceUrl":cfg["sourceUrl"], "ageRecipient":age_public, "issuedUnix":int(clock()),
+                   "emptyBareGit":True, "writersAbsent":True}
+        if "sync-live" in volumes:
+            payload.update(schema=2, livePvcUid=volumes["sync-live"]["pvcUid"])
+        proof = sign(payload, authority_key)
+        require(check() == observed, "account_host_binding_changed")
+        return proof
+
+
+def pool_node(pool,storage,machine_id):
+    require(isinstance(pool,dict) and set(pool) == {"role","machineId","nodeName",
+            "storageClass","clouds","requests","slots","sourceUrlTemplate"}
+            and isinstance(pool["slots"],dict), "invalid_account_pool_inventory")
+    role=pool["role"]
+    node=storage[1].get(pool["nodeName"])
+    require(role in REPOSITORY and node and pool["machineId"]==machine_id
+            and node["cloud"]==pool["clouds"][role], "account_host_identity_mismatch")
+    return node
+
+
+def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time.time):
+    """Derive one role's exact final bindings from the native binder.
+
+    The host's preconfigured PV slot table pins paths and VG UUIDs. The
+    coordinator and mutable Kubernetes objects cannot choose a host path
+    or key. No per-tenant inventory file needs to be written.
+    """
+    node=pool_node(pool,storage,machine_id)
+    role, tenant, alias = pool["role"], request["tenant"], request["alias"]
+    require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
+    check_alias(alias)
+    template=pool["sourceUrlTemplate"]
+    require(isinstance(template,str) and template.count("{tenant}")==1
+            and "{" not in template.replace("{tenant}","")
+            and "}" not in template.replace("{tenant}",""), "invalid_account_source_url")
+    source=template.replace("{tenant}",tenant)
+    u=urlsplit(source)
+    require(u.scheme=="https" and u.hostname and not u.username and not u.password
+            and not u.query and not u.fragment and u.path.endswith("/repo.git"),
+            "invalid_account_source_url")
+    allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
+                           pool["clouds"],pool["requests"],apply=False,clock=clock,
+                           bound_only=request.get("action") in ("read","update-source","update-target"))
+    require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
+            "account_final_allocation_not_verified")
+    volumes={}
+    for claim, binding in allocation["bindings"].items():
+        if ROLES[claim] != role:
+            continue
+        require(binding["nodeUid"] == node["uid"] and binding["cloud"] == node["cloud"],
+                "account_host_node_mismatch")
+        slot=pool["slots"].get(binding["pvUid"])
+        require(isinstance(slot,dict) and set(slot)=={"pvName","mount","vgName","vgUuid"},
+                "account_pool_slot_not_pinned")
+        v=volume_configuration({**slot,"tenant":tenant,"role":role,"machineId":machine_id,
+                "nodeName":pool["nodeName"],"pvUid":binding["pvUid"],"pvcUid":binding["pvcUid"],
+                "lvUuid":None},allow_unallocated=True)
+        verify_pv(kube,storage,{"target_cloud":node["cloud"]},v)
+        volumes[claim]=v
+    require(set(volumes) == {c for c in pool["requests"] if ROLES[c]==role},
+            "account_host_volume_set_mismatch")
+    return {"tenant":tenant,"alias":alias,"role":role,"storageClass":pool["storageClass"],
+            "clouds":pool["clouds"],"requests":pool["requests"],"volumes":volumes,
+            "sourceUrl":source}
+
+
+def trusted_key_root(value):
+    p=Path(value)
+    require(p.is_absolute() and p==p.resolve(strict=True) and p.is_dir()
+            and p.stat().st_uid==0 and not p.stat().st_mode&0o077
+            and all(parent.stat().st_uid==0 and not parent.stat().st_mode&0o022
+                    for parent in p.parents), "untrusted_account_replica_key_root")
+    return p
+
+
+def local_identity(root, tenant, suffix, generator, validate, reason):
+    """Publish a validated local identity once; never overwrite existing keys."""
+    require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
+    root=trusted_key_root(root)
+    target=root/(tenant+suffix)
+    if not target.exists() and not target.is_symlink():
+        with tempfile.NamedTemporaryFile(dir=root,prefix=".identity-",delete=False) as tmp:
+            path=Path(tmp.name)
+            try:
+                result=subprocess.run(generator, stdin=subprocess.DEVNULL,stdout=tmp,
+                    stderr=subprocess.DEVNULL,env={"PATH":os.defpath,"LC_ALL":"C"},timeout=30)
+                require(result.returncode==0,reason)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                validate(path)
+                os.link(path,target,follow_symlinks=False)
+                fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                path.unlink()
+    p=trusted_file(target)
+    require(p.stat().st_nlink==1 and not p.stat().st_mode&0o077,reason)
+    return validate(p)
+
+
+def local_replica_public(root,tenant):
+    return local_identity(root,tenant,".pem",["openssl","genpkey","-algorithm","ED25519"],
+                          lambda p:public_der(p,True),"insecure_account_replica_key")
+
+
+def local_age_recipient(root,tenant):
+    # Separate native X25519 identity; only its public recipient is returned.
+    return local_identity(root,tenant,".age",["age-keygen"],age_recipient,
+                          "insecure_account_age_identity")
+
+
+def existing_identity(root, tenant, suffix):
+    require(isinstance(tenant,str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
+    p = trusted_file(trusted_key_root(root)/(tenant+suffix))
+    require(p.stat().st_nlink == 1 and not p.stat().st_mode & 0o077,
+            "insecure_account_existing_identity")
+    return p
+
+
+def check_repository(root, repo, *, publish_owner=False):
+    # The enrollment initialized this repository with an empty template.
+    # Retry must never load substituted Git configuration or external files.
+    local_tree(root,repo)
+    repository_config(repo)
+    complete_repo(repo)
+    require(repo.stat().st_uid==UID and repo.stat().st_gid==UID
+            and not repo.stat().st_mode&0o022,"account_repo_owner_mismatch")
+    for base, dirs, names in os.walk(repo,topdown=False):
+        for name in dirs+names:
+            path=Path(base)/name
+            st=path.lstat()
+            require(st.st_uid in (0,UID) and st.st_gid in (0,UID)
+                    and not st.st_mode&0o022
+                    and (stat.S_ISDIR(st.st_mode) or st.st_nlink==1),
+                    "account_repo_owner_mismatch")
+            if publish_owner:
+                os.chown(path,UID,UID,follow_symlinks=False)
+        if publish_owner:
+            # Git fetch does not itself promise fsync of every transferred
+            # object; persist files, directory entries and ownership before
+            # allowing the signed scan to leave this host.
+            for path in [Path(base)/name for name in names]+[Path(base)]:
+                fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
+
+@contextmanager
+def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+                   config_public,witness_public,*,config_signing=None,routing_key=None,
+                   clock=time.time,prepare_volumes=True):
+    """Stage/receive on the actual enrolled final mount, under the shared guard.
+
+    No caller-controlled path or recipient. Only this role's existing private
+    identities are loaded. The source remains locked until the export ends.
+    """
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    fields={"tenant","alias","action","challenge"}
+    updating=request.get("action") in ("update-source","update-target")
+    prefix="update" if updating else "bootstrap"
+    resume=request.get("resume") is True
+    source_fields=({"resume"} if resume else {"technical","account"}) | (
+        {"expectedVersion","previousDigest"} if updating else set())
+    require((not resume or role=="sync") and request.get("tenant")==tenant and request.get("alias")==alias
+            and request.get("action")==prefix+("-source" if role=="sync" else "-target")
+            and set(request)==fields|(source_fields if role=="sync" else {"sourceProof"}),
+            "invalid_account_bootstrap_request")
+    if updating:
+        ch,_,_,roles,guard=update_context(witness,witness_public,request["challenge"],tenant,clock)
+        def enrolled():
+            guard()
+            return witness.call({"action":"status","tenant":tenant})
+    else:
+        ch,enrolled=bootstrap_guard(witness,witness_public,request["challenge"],tenant,clock)
+        roles=bootstrap_trust(enrolled(),ch)
+    require(ch["alias"]==alias,"bootstrap_challenge_mismatch")
+    replica=existing_identity(key_root,tenant,".pem")
+    age=existing_identity(key_root,tenant,".age")
+    require(fingerprint(replica,True)==roles[role]["fingerprint"]
+            and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+    with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
+                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=updating) as (volumes,_,check):
+        root=Path(volumes[role+"-data"]["mount"])
+        repo=root/REPOSITORY[role]
+        check_repository(root,repo)
+        check()
+        if updating and role=="sync":
+            proof=update_source(repo,witness,witness_public,request["challenge"],tenant,config_public,
+                config_signing,age,replica,request["expectedVersion"],request["previousDigest"],
+                request.get("technical"),request.get("account"),clock=clock,resume=resume)
+        elif updating:
+            proof=update_target(repo,witness,witness_public,request["challenge"],tenant,config_public,
+                age,replica,request["sourceProof"],clock=clock)
+        elif role=="sync":
+            proof=bootstrap_source(repo,witness,witness_public,request["challenge"],tenant,
+                config_public,config_signing,age,replica,[v["ageRecipient"] for v in roles.values()],
+                routing_key,request.get("technical"),request.get("account"),clock=clock,resume=resume)
+        else:
+            proof=bootstrap_target(repo,witness,witness_public,request["challenge"],tenant,
+                config_public,age,replica,request["sourceProof"],clock=clock)
+        check_repository(root,repo,publish_owner=True)
+        check()
+        yield proof,repo,check
+        check()
+
+
+@contextmanager
+def committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                   *,clock=time.time,prepare_volumes=True,account_challenge=None):
+    """Reuse the exact committed pre-writer mount and signed witness guard."""
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    def snapshot():
+        return current(witness,witness_public,tenant,include_account_watermark=True,
+                       account_challenge=account_challenge,clock=clock)
+    anchored=snapshot()
+    require(anchored[1]["accountBootstrapAlias"]==alias,"account_read_alias_mismatch")
+    def enrolled():
+        state=witness.call({"action":"status","tenant":tenant})
+        require(state.get("tenant")==tenant and state.get("writerFence") is None
+                and state.get("activationAllowed") is False
+                and state.get("accountBootstrapAlias")==alias
+                and snapshot()==anchored,"account_read_state_changed")
+        return state
+    roles=bootstrap_trust(enrolled(),{"tenant":tenant,"alias":alias})
+    with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
+                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=True) as (volumes,_,check):
+        root=Path(volumes[role+"-data"]["mount"])
+        repo=root/REPOSITORY[role]
+        check_repository(root,repo)
+        def read_current(age):
+            record=load(repo,witness,witness_public,tenant,config_public,age,
+                        account_challenge=account_challenge,clock=clock)
+            require(record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+                    "bootstrap_enrolled_recipients_mismatch")
+            check()
+            return record
+        check()
+        yield roles,read_current,check
+        check()
+
+
+def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+              config_public,witness_public,*,clock=time.time,prepare_volumes=True):
+    """Private SSH read of the exact committed pre-writer snapshot on one role."""
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    base={"tenant":tenant,"alias":alias,"action":"read"}
+    challenge=request.get("challenge")
+    require(request==base or (isinstance(challenge,dict) and request=={**base,"challenge":challenge}),
+            "invalid_account_read_request")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                        clock=clock,prepare_volumes=prepare_volumes,
+                        account_challenge=challenge) as (roles,read_current,_):
+        replica=existing_identity(key_root,tenant,".pem")
+        age=existing_identity(key_root,tenant,".age")
+        require(fingerprint(replica,True)==roles[role]["fingerprint"]
+                and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+        return read_current(age)
+
+
+def native_history_candidate(image,source,stage,payload):
+    """Run the same one-shot native preparation; expose only bounded reason codes."""
+    result=subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
+        "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
+        "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
+        "--env=HOME=/tmp","--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
+        "--timeout=240","--interactive",
+        "--mount","type=bind,src="+str(source)+",dst=/source.git,ro",
+        "--mount","type=bind,src="+str(stage)+",dst=/stage,rw",
+        "--entrypoint","python3",image,"-B","/usr/local/bin/history_metadata_rebuild.py",
+        "--prepare-account-candidate"],input=canonical(payload),stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=270,check=False,
+        env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
+    if result.returncode:
+        # Podman reserves 125/126/127 for runtime/exec failure. Never relay
+        # arbitrary stderr or stdout from the image, even on failure.
+        if result.returncode in (125,126,127):
+            raise RecoveryError("account_history_podman_exit_"+str(result.returncode))
+        try:
+            blocked=decode(result.stdout)
+        except RecoveryError:
+            blocked=None
+        if (isinstance(blocked,dict) and set(blocked)=={"state","reason","activationAllowed"}
+                and blocked["state"]=="blocked" and blocked["activationAllowed"] is False
+                and isinstance(blocked["reason"],str)
+                and re.fullmatch(r"account_history_native_l[1-9][0-9]{0,4}_(?:validation|git|process|timeout|io(?:_(?:eperm|eacces|enoent|erofs|eio|enospc|einval|esrch))?|other)",blocked["reason"])):
+            raise RecoveryError(blocked["reason"])
+        raise RecoveryError("account_history_native_preparation_failed")
+    require(decode(result.stdout)=={
+        "state":"history_metadata_rebuilt_isolated","refs":len(payload["manifest"]),"activationAllowed":False},
+        "account_history_native_preparation_failed")
+
+
+def prepare_history_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
+                         config_public,witness_public,image):
+    """Prepare native Gitea on the allocated History PVC, without promotion."""
+    tenant,role=cfg["tenant"],cfg["role"]
+    require(role=="history" and re.fullmatch(r"sha256:[0-9a-f]{64}",image),
+            "account_history_image_or_role_invalid")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public) as (roles,read_current,check):
+        replica=existing_identity(key_root,tenant,".pem")
+        age=existing_identity(key_root,tenant,".age")
+        require(fingerprint(replica,True)==roles[role]["fingerprint"]
+                and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+        record=read_current(age)
+        require(record["account"]["emailVerifiedUnix"] is not None,"account_history_email_unverified")
+        root=Path(cfg["volumes"]["history-data"]["mount"])
+        source=root/REPOSITORY[role]
+        manifest=refs(source)
+        require(not git(source,"ls-tree","-r",manifest["refs/heads/main"]),
+                "account_history_requires_empty_main")
+        # A temporary small bootstrap copy, never a third live data replica.
+        require(sum(p.stat().st_size for p in source.rglob("*") if p.is_file())<=4*1024*1024,
+                "account_history_bootstrap_too_large")
+        free=os.statvfs(root)
+        require(free.f_bavail*free.f_frsize>=32*1024*1024,"account_history_insufficient_space")
+        stage=root/".gtmd-history-bootstrap"
+        require(not stage.exists() and not stage.is_symlink(),"account_history_stage_exists")
+        check()
+        stage.mkdir(mode=0o700)
+        os.chown(stage,UID,UID)
+        def identity(p):
+            s=p.stat()
+            return [s.st_dev,s.st_ino]
+        payload={"manifest":manifest,"passwords":record["technical"]["historyPasswords"],
+                 "sourceIdentity":identity(source),"stageIdentity":identity(stage)}
+        native_history_candidate(image,source,stage,payload)
+        check()
+        require(identity(source)==payload["sourceIdentity"] and identity(stage)==payload["stageIdentity"],
+                "account_history_mount_changed")
+        local_tree(root,stage)
+        candidate=stage/"history"
+        scan(candidate/REPOSITORY[role],manifest,120)
+        verify_database(candidate)
+        require(read_current(age)==record and refs(source)==manifest,"account_history_snapshot_changed")
+        return {"state":"account_history_candidate_prepared","version":record["version"],
+                "recordDigest":digest(record),"refsDigest":digest(manifest),"activationAllowed":False}
+
+
+def role_identity_operation(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
+                            config_public,witness_public,bundle,*,recipients=(),recovery_identity=None,
+                            clock=time.time,prepare_volumes=True):
+    """Local root-only export or missing-key restore on the SAME enrolled host.
+
+    No remote SSH action, new role, trust change, writer permit or plaintext
+    bundle on disk. Two independent recovery recipients, neither a replica
+    identity. The two local keys are checked against the live committed
+    enrollment and actual signed Git before any restore. Never overwrite.
+    Caller holds the existing host lock.
+    """
+    require(os.geteuid()==0,"trusted_host_root_required")
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    root=trusted_key_root(key_root)
+    path=Path(bundle)
+    require(path.is_absolute() and path.parent==trusted_key_root(path.parent)
+            and path.parent!=root and root not in path.parents,
+            "account_identity_backup_path_invalid")
+    mounts=[Path(v["mount"]) for v in cfg["volumes"].values()]
+    require(all(path!=m and m not in path.parents for m in mounts),
+            "account_trust_file_on_tenant_volume")
+    restoring=recovery_identity is not None
+    if restoring:
+        require(not recipients,"account_identity_backup_mode_invalid")
+        path=host_file(path,private=True)
+        recovery_identity=host_file(recovery_identity,private=True)
+        require(all(recovery_identity!=m and m not in recovery_identity.parents for m in mounts),
+                "account_trust_file_on_tenant_volume")
+    else:
+        require(not path.exists() and not path.is_symlink(),"account_identity_backup_exists")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                        clock=clock,prepare_volumes=prepare_volumes) as (roles,read_current,check):
+        entry=roles[role]
+        expected={"schema":1,"kind":"account_role_identities","tenant":tenant,"alias":alias,
+                  "role":role,"fingerprint":entry["fingerprint"],"ageRecipient":entry["ageRecipient"]}
+        replica_ages={v["ageRecipient"] for v in roles.values()}
+        validators={".pem":lambda p:fingerprint(p,True)==entry["fingerprint"],
+                    ".age":lambda p:age_recipient(p)==entry["ageRecipient"]}
+        def verify_key(p,suffix):
+            require(validators[suffix](p),"account_identity_backup_key_mismatch")
+        if not restoring:
+            require(len(recipients)==2 and len(set(recipients))==2
+                    and all(valid_age_recipient(x) and x not in replica_ages for x in recipients),
+                    "account_identity_backup_recipients_invalid")
+            keys={}
+            for suffix in validators:
+                p=existing_identity(root,tenant,suffix)
+                verify_key(p,suffix)
+                keys[suffix]=base64.b64encode(read(p,4096)).decode()
+            read_current(existing_identity(root,tenant,".age"))
+            cipher=encrypt(canonical({**expected,"keys":keys}),recipients)
+            require(len(cipher)<=65536,"account_identity_backup_too_large")
+            with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".role-backup-",delete=False) as out:
+                candidate=Path(out.name)
+                try:
+                    out.write(cipher)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    check()
+                    os.link(candidate,path,follow_symlinks=False)
+                    candidate.unlink()
+                    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                finally:
+                    candidate.unlink(missing_ok=True)
+            return "account_role_identities_exported"
+        require(age_recipient(recovery_identity) not in replica_ages,
+                "account_identity_backup_recipients_invalid")
+        raw=command(["age","-d","-i",str(recovery_identity)],data=read(path,65536))
+        data=decode(raw)
+        require(isinstance(data,dict) and set(data)==set(expected)|{"keys"}
+                and all(data[k]==v for k,v in expected.items())
+                and isinstance(data["keys"],dict) and set(data["keys"])==set(validators),
+                "account_identity_backup_binding_mismatch")
+        # Validate both candidates and any existing identity BEFORE publishing
+        # either missing key. Only the role's own root-owned key directory is
+        # used; a crash between publications leaves a safe, exact partial retry.
+        with tempfile.TemporaryDirectory(dir=root,prefix=".restore-role-") as directory:
+            staged={}
+            missing=[]
+            for suffix in validators:
+                candidate=Path(directory)/("identity"+suffix)
+                value=base64.b64decode(data["keys"][suffix],validate=True)
+                require(0<len(value)<=4096,"account_identity_backup_key_invalid")
+                fd=os.open(candidate,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"wb") as out:
+                    out.write(value)
+                    out.flush()
+                    os.fsync(out.fileno())
+                verify_key(candidate,suffix)
+                staged[suffix]=candidate
+                target=root/(tenant+suffix)
+                if target.exists() or target.is_symlink():
+                    verify_key(existing_identity(root,tenant,suffix),suffix)
+                else:
+                    missing.append(suffix)
+            read_current(staged[".age"])
+            for suffix in missing:
+                check()
+                os.link(staged[suffix],root/(tenant+suffix),follow_symlinks=False)
+                staged[suffix].unlink()
+                fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            for suffix in validators:
+                verify_key(existing_identity(root,tenant,suffix),suffix)
+            read_current(existing_identity(root,tenant,".age"))
+        return "account_role_identities_restored"
+
+def host_paths_outside_volumes(cfg,paths,key_root):
+    for v in cfg["volumes"].values():
+        mount=Path(v["mount"])
+        require(all(mount!=Path(path) and mount not in Path(path).parents for path in paths),
+                "account_trust_file_on_tenant_volume")
+        if key_root is not None:
+            require(key_root!=mount and key_root not in mount.parents and mount not in key_root.parents,
+                    "account_trust_file_on_tenant_volume")
+
+
+def restore_committed_mounts(kube,witness,storage,pool,lvm,cri,machine_id,key_root,
+                             transport_cfg,paths=(),*,clock=time.time):
+    """One local boot pass over pinned primary PV slots, never an allocator.
+
+    An unbound, uncommitted, live-writer or transitional tenant is not a
+    candidate. For each committed pre-writer role use the SAME guarded
+    existing-only LV/remount and actual signed Git read as an SSH request.
+    Never mount from fstab, create an LV, or authorize a writer here.
+    Caller holds the host lock; no additional durable state or daemon.
+    """
+    pool_node(pool,storage,machine_id)
+    key_root=trusted_key_root(key_root)
+    role=pool["role"]
+    candidates={}
+    for pv in kube.list("/api/v1/persistentvolumes"):
+        meta=pv.get("metadata",{})
+        uid=meta.get("uid")
+        if uid not in pool["slots"]:
+            continue
+        slot=pool["slots"][uid]
+        require(isinstance(slot,dict) and set(slot)=={"pvName","mount","vgName","vgUuid"}
+                and meta.get("name")==slot["pvName"] and not meta.get("deletionTimestamp"),
+                "account_boot_pool_slot_mismatch")
+        claim=pv.get("spec",{}).get("claimRef") or {}
+        if pv.get("status",{}).get("phase")!="Bound" or claim.get("name")!=role+"-data":
+            continue
+        tenant=claim.get("namespace")
+        require(isinstance(tenant,str) and TENANT.fullmatch(tenant)
+                and isinstance(claim.get("uid"),str) and tenant not in candidates,
+                "account_boot_claim_mismatch")
+        candidates[tenant]=(uid,claim["uid"])
+    verified=skipped=0
+    for tenant,binding in sorted(candidates.items()):
+        state=witness.call({"action":"status","tenant":tenant},missing_ok=True)
+        if state is None:
+            skipped+=1
+            continue
+        require(isinstance(state,dict) and state.get("tenant")==tenant,
+                "account_boot_status_mismatch")
+        # No boot-time permission for pending bootstrap, live accounts,
+        # repair, handoff, or an in-flight candidate/anchor.
+        if (state.get("activationAllowed") is not False or state.get("writerFence") is not None
+                or state.get("accountBootstrapAlias") is None
+                or state.get("accountWatermark") is None or state.get("challenge") is not None
+                or state.get("repair") is not None or state.get("providerHandoff") is not None):
+            skipped+=1
+            continue
+        request={"tenant":tenant,"alias":state["accountBootstrapAlias"],"action":"read"}
+        cfg=pool_config(kube,witness,storage,pool,request,machine_id,clock=clock)
+        primary=cfg["volumes"][role+"-data"]
+        require((primary["pvUid"],primary["pvcUid"])==binding,"account_boot_claim_changed")
+        host_paths_outside_volumes(cfg,paths,key_root)
+        transport=bootstrap_transport(transport_cfg,role,cfg["volumes"])
+        read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+                  transport["configPublic"],transport["witnessPublic"],clock=clock)
+        verified+=1
+    return {"state":"account_boot_mounts_checked","verified":verified,"skipped":skipped,
+            "activationAllowed":False}
+
+
+def host_file(value, *, private=False):
+    p=trusted_file(value)
+    require(p.is_absolute() and p==p.resolve(strict=True)
+            and all(parent.stat().st_uid==0 and not parent.stat().st_mode&0o022
+                    for parent in p.parents), "untrusted_account_host_directory")
+    require(not private or not p.stat().st_mode&0o077,"insecure_host_credential")
+    return p
+
+
+def bootstrap_transport(value,role,volumes):
+    common={"witnessPublic","configPublic","tlsCert","tlsKey","tlsCa"}
+    source={"configSigning","routingKey","bind","targetFingerprint"}
+    require(isinstance(value,dict) and set(value)==common|(source if role=="sync" else set()),
+            "invalid_account_bootstrap_inventory")
+    for field in common|({"configSigning","routingKey"} if role=="sync" else set()):
+        p=host_file(value[field],private=field in ("tlsKey","configSigning","routingKey"))
+        require(all(p!=Path(v["mount"]) and Path(v["mount"]) not in p.parents
+                    for v in volumes.values()),"account_trust_file_on_tenant_volume")
+    return value
+
+
+def serve_bootstrap(repo, proof, check, cfg, witness, request, transport):
+    # This is the existing upload-pack only server, on the exclusively locked
+    # final RW mount (no other writers/admission), not a new resident service.
+    # Check the host and witness again for each request and before its final ACK.
+    if request["action"]=="update-source":
+        # update_source already verified the exact candidate under this same lock.
+        check()
+        path,expected=repo,proof["payload"]["refs"]
+    else:
+        path,expected=verify_bootstrap_source(repo,witness,transport["witnessPublic"],
+            request["challenge"],cfg["tenant"],proof,readonly=False)
+    url=urlsplit(cfg["sourceUrl"])
+    ch=verify(request["challenge"],transport["witnessPublic"])
+    tls=tls_context(transport["tlsCert"],transport["tlsKey"],transport["tlsCa"])
+    with make_source((transport["bind"],url.port or 443),tls,path,expected,
+                     {transport["targetFingerprint"]},120,repo_path=url.path,guard=check) as server:
+        server.daemon_threads=False
+        thread=threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            print(json.dumps(proof,separators=(",",":")),flush=True)
+            remaining=min(180,ch["expiresUnix"]-time.time())
+            require(remaining>0 and select.select([sys.stdin.fileno()],[],[],remaining)[0]
+                    and os.read(sys.stdin.fileno(),1)==b"", "account_source_session_not_closed")
+        finally:
+            server.shutdown()
+            thread.join()
+    check()
+
+
+# Only static source module names, a bounded source line and a fixed errno
+# category may leave the role host. Never expose the exception's text,
+# filenames, command, URL, credentials or account payload.
+IO_MODULES = frozenset((
+    "account_host", "account_volume", "account_allocator", "local_lvm_fence", "startup_mounts", "stage_mount_guard",
+    "lvm_mount_binding", "host_runtime_fence", "kube_client", "witness_client", "recovery_crypto", "recovery_source",
+    "anchored_git", "tenant_config", "git_integrity", "controller", "recovery_binding", "recovery_witness",
+))
+IO_KINDS = frozenset((
+    "eacces", "enoent", "eperm", "eio", "ebusy", "eagain", "etimedout",
+    "econnrefused", "econnreset", "enospc", "erofs", "einval", "epipe", "enodev",
+    "estale", "emfile", "enomem", "tls", "timeout", "unknown",
+))
+
+
+def host_io_reason(exc):
+    location = None
+    tb = exc.__traceback__
+    while tb is not None:
+        module = Path(tb.tb_frame.f_code.co_filename).stem
+        if module in IO_MODULES and 0 < tb.tb_lineno <= 99999:
+            location = (module, tb.tb_lineno)
+        tb = tb.tb_next
+    if location is None:
+        return "account_host_io_failed"
+    cause = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(cause, ssl.SSLError):
+        kind = "tls"
+    elif isinstance(cause, TimeoutError):
+        kind = "timeout"
+    elif isinstance(cause, OSError):
+        kind = errno.errorcode.get(cause.errno, "unknown").lower()
+        if kind not in IO_KINDS:
+            kind = "unknown"
+    else:
+        kind = "unknown"
+    module, line = location
+    return f"account_host_io_failed_{module}_l{line}_{kind}"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for field in ("inventory","authority-key","cri-socket",
+                  "kube-endpoint","kube-ca","kube-token","witness-endpoint","witness-ca",
+                  "witness-cert","witness-key"):
+        p.add_argument("--"+field, required=True)
+    host = p.add_mutually_exclusive_group(required=True)
+    host.add_argument("--host-inventory")
+    host.add_argument("--pool-inventory")
+    public = p.add_mutually_exclusive_group(required=True)
+    public.add_argument("--replica-public")
+    public.add_argument("--replica-key-root")
+    p.add_argument("--age-recipient", help="Public recipient for explicit development fixture only")
+    p.add_argument("--bootstrap-inventory", help="Root-owned role-local bootstrap transport and trust files")
+    identity_operation=p.add_mutually_exclusive_group()
+    identity_operation.add_argument("--backup-role-identities")
+    identity_operation.add_argument("--restore-role-identities")
+    identity_operation.add_argument("--restore-committed-mounts",action="store_true")
+    identity_operation.add_argument("--prepare-history-image",help="Local root-only preparation using an already installed immutable Podman image ID")
+    p.add_argument("--backup-recipient",action="append",default=[])
+    p.add_argument("--recovery-identity")
+    p.add_argument("--prepare-development-volumes", action="store_true")
+    p.add_argument("--apply-development-enrollment", action="store_true", required=True)
+    a = p.parse_args()
+    try:
+        require(os.geteuid() == 0, "trusted_host_root_required")
+        request = None
+        identity_operation=a.backup_role_identities or a.restore_role_identities
+        require((identity_operation is not None and a.pool_inventory and a.bootstrap_inventory
+                 and ((a.backup_role_identities and len(a.backup_recipient)==2 and not a.recovery_identity)
+                      or (a.restore_role_identities and a.recovery_identity and not a.backup_recipient)))
+                or (identity_operation is None and not a.backup_recipient and not a.recovery_identity),
+                "account_identity_backup_mode_invalid")
+        require(not (a.restore_committed_mounts or a.prepare_history_image) or (a.pool_inventory and a.bootstrap_inventory),
+                "account_boot_requires_pool")
+        if a.pool_inventory:
+            require(not os.environ.get("SSH_ORIGINAL_COMMAND"),"account_ssh_command_not_allowed")
+            require(a.replica_key_root is not None and a.prepare_development_volumes and a.age_recipient is None,
+                    "account_pool_requires_local_key_root_and_preparation")
+            if not a.restore_committed_mounts:
+                raw=sys.stdin.buffer.readline(MAX+1)
+                require(len(raw)<=MAX,"invalid_account_host_request")
+                request = decode(raw)
+                require(isinstance(request,dict)
+                        and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target")))
+                        and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
+                        "invalid_account_host_request")
+                check_alias(request["alias"])
+                if identity_operation or a.prepare_history_image:
+                    require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
+                    # Only a local operator can select these CLI flags. The SSH
+                    # installer fixes argv and cannot invoke identity export/restore.
+                    request={**request,"action":"read"}
+            key_root=trusted_key_root(a.replica_key_root)
+        else:
+            require(a.replica_public is not None and valid_age_recipient(a.age_recipient),
+                    "account_host_public_file_required")
+        paths = (a.inventory,a.pool_inventory or a.host_inventory,a.authority_key,a.kube_ca,
+                 a.kube_token,a.witness_ca,a.witness_cert,a.witness_key)
+        if a.replica_public:
+            paths+=(a.replica_public,)
+        if a.bootstrap_inventory:
+            require(a.pool_inventory is not None,"account_bootstrap_requires_pool")
+            paths+=(a.bootstrap_inventory,)
+        for path in paths:
+            p = trusted_file(path)
+            require(p.is_absolute() and p == p.resolve(strict=True)
+                    and all(parent.stat().st_uid == 0 and not parent.stat().st_mode&0o022
+                            for parent in p.parents), "untrusted_account_host_directory")
+        for path in (a.authority_key,a.kube_token,a.witness_key):
+            require(not Path(path).stat().st_mode & 0o077, "insecure_host_credential")
+        with host_lock():
+            kube=Kube(a.kube_endpoint,a.kube_ca,a.kube_token)
+            witness=Client(a.witness_endpoint,a.witness_ca,a.witness_cert,a.witness_key)
+            storage=inventory(decode(read(a.inventory)))
+            machine=Path("/etc/machine-id").read_text().strip()
+            cri=Cri(a.cri_socket)
+            if a.restore_committed_mounts:
+                result=restore_committed_mounts(kube,witness,storage,decode(read(a.pool_inventory)),
+                    Lvm(),cri,machine,key_root,decode(read(a.bootstrap_inventory)),paths)
+                print(json.dumps(result,separators=(",",":")))
+                return 0
+            cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine) if request else decode(read(a.host_inventory))
+            host_paths_outside_volumes(cfg,paths,key_root if request else None)
+            if request:
+                runtime_empty(cri,cfg["tenant"])
+                reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
+                                  bound_only=request.get("action") in ("read","update-source","update-target"))
+                if "action" in request:
+                    transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
+                    if a.prepare_history_image:
+                        result=prepare_history_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,
+                            transport["configPublic"],transport["witnessPublic"],a.prepare_history_image)
+                        print(json.dumps(result,separators=(",",":")))
+                        return 0
+                    if identity_operation:
+                        result=role_identity_operation(kube,witness,storage,cfg,Lvm(),cri,machine,
+                            key_root,transport["configPublic"],transport["witnessPublic"],
+                            identity_operation,recipients=a.backup_recipient,
+                            recovery_identity=a.recovery_identity)
+                        print(json.dumps({"state":result,"activationAllowed":False}))
+                        return 0
+                    if request["action"]=="read":
+                        record=read_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
+                                         transport["configPublic"],transport["witnessPublic"])
+                        # Private pinned SSH stdout only; never log this snapshot.
+                        print(json.dumps(record,separators=(",",":")),flush=True)
+                        return 0
+                    if cfg["role"]=="history":
+                        for name in ("GIT_SSL_CAPATH","GIT_ASKPASS"):
+                            os.environ.pop(name,None)
+                        os.environ.update(GIT_SSL_CAINFO=transport["tlsCa"],GIT_SSL_CERT=transport["tlsCert"],
+                                          GIT_SSL_KEY=transport["tlsKey"])
+                    with bootstrap_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
+                            transport["configPublic"],transport["witnessPublic"],
+                            config_signing=transport.get("configSigning"),
+                            routing_key=read(transport["routingKey"]) if cfg["role"]=="sync" else None) as (proof,repo,check):
+                        if cfg["role"]=="sync":
+                            serve_bootstrap(repo,proof,check,cfg,witness,request,transport)
+                    if cfg["role"]=="history":
+                        print(json.dumps(proof,separators=(",",":")),flush=True)
+                    return 0
+                replica_public=local_replica_public(key_root,cfg["tenant"])
+                age_public=local_age_recipient(key_root,cfg["tenant"])
+            else:
+                replica_public=a.replica_public
+                age_public=a.age_recipient
+            proof = enroll_role(kube,witness,storage,cfg,Lvm(),cri,machine,
+                a.authority_key,replica_public,age_public=age_public,
+                prepare_volumes=a.prepare_development_volumes)
+        print(json.dumps(proof, separators=(",",":")))
+    except (RecoveryError,IntegrityError,ApiError,OSError,ValueError,TypeError,KeyError,AttributeError,
+            RuntimeError,subprocess.SubprocessError) as exc:
+        # Only fixed codes leave this private interface; do not include
+        # CalledProcessError.cmd/stderr, URLs, paths or account fields.
+        if isinstance(exc,(RecoveryError,IntegrityError,ApiError)):
+            reason=str(exc)
+        elif isinstance(exc,subprocess.TimeoutExpired):
+            reason="account_host_timeout"
+        elif isinstance(exc,subprocess.CalledProcessError):
+            binary=exc.cmd[0] if isinstance(exc.cmd,(list,tuple)) and exc.cmd else None
+            reason=({"/usr/bin/crictl":"account_host_native_cri_failed",
+                     "/usr/sbin/lvm":"account_host_native_lvm_failed"}
+                    .get(binary,"account_host_native_failed"))
+        elif isinstance(exc,OSError):
+            reason=host_io_reason(exc)
+        else:
+            reason="account_host_invalid_value"
+        print(json.dumps({"state":"blocked","reason":reason,"activationAllowed":False}))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

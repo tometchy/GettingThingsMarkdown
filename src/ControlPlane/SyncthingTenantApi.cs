@@ -1,7 +1,6 @@
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 
 namespace GettingThingsMarkdown.ControlPlane;
 
@@ -25,9 +24,23 @@ public sealed class SyncthingTenantApi : IDisposable
             ?? throw new InvalidOperationException("Syncthing has no device ID.");
     }
 
-    private static bool ValidId(string id) =>
-        Regex.IsMatch(id, @"^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$",
-            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    internal static bool ValidId(string? id)
+    {
+        // Eight groups of seven ASCII base32 characters, seven separators.
+        // Fixed work, no regex timeout or acceptance of a trailing newline.
+        if (id is null || id.Length != 63) return false;
+        for (int i = 0; i < id.Length; i++)
+        {
+            char c = id[i];
+            if (i % 8 == 7)
+            {
+                if (c != '-') return false;
+            }
+            else if (!(c >= 'A' && c <= 'Z') && !(c >= '2' && c <= '7'))
+                return false;
+        }
+        return true;
+    }
 
     public async Task AddDeviceAsync(string deviceId, string? name, CancellationToken ct)
     {
@@ -71,6 +84,19 @@ public sealed class SyncthingTenantApi : IDisposable
         using var save = await _http.PutAsJsonAsync(
             "rest/config/folders/" + TenantNames.FolderId, folder, ct);
         save.EnsureSuccessStatusCode();
+    }
+
+    // Null means the encrypted folder has not been paired yet, not a failed query.
+    public async Task<bool?> FolderPausedAsync(CancellationToken ct)
+    {
+        using var response = await _http.GetAsync("rest/config/folders/" + TenantNames.FolderId, ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        var folder = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!.AsObject();
+        if (folder["type"]?.ToString() != "receiveencrypted")
+            throw new InvalidOperationException("unexpected_folder_type");
+        return folder["paused"]?.GetValue<bool>()
+            ?? throw new InvalidOperationException("missing_folder_pause_state");
     }
 
     // Filesystem allocation rejects new writes without deliberately pausing

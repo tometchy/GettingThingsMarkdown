@@ -167,3 +167,14 @@ The integrated native paired-LVM test uses disposable CI loop volumes only, the 
 Explicit paired checkpoint re-verification reuses the already prepared volumes and existing scrub/checkpoint scan; count its duration in pre-cutover RTO. No permanent resources or plan-price change.
 
 The three delivery milestones do not change plan prices or production cost assumptions. Stage 1 uses existing local development resources and synthetic data; no paid provisioning.
+
+
+Bootstrap konta 2026-12-07 reużywa docelowe LV, Git, witness i krótkotrwałe mTLS upload-pack w sesji SSH. Nie dodaje stałego kontenera, magazynu, trzeciej kopii ani zmian cen. Zmierz wielokrotne guard API, Git scan/fsync, timeouty i koszt oczekujących alokacji przed rejestracją; gate abuse/reclaim nadal otwarty.
+
+Development Git auth reuses the existing coordinator as one-shot child of ControlPlane, no resident process or extra account store. Python/OpenSSH/OpenSSL runtime packages, repeated exact dual reads, native scans and synchronous reservation latency add CPU/image/operation cost; measure before commercial release. Static preallocated test pools and a bounded synthetic email allowlist avoid new paid resources, but the global rolling admission ceiling now bounds new alias reservation attempts to 20 per 24 hours on the existing watermarked quorum. This development cap adds one small signed coordination record and CAS per new registration, not a commercial budget or a guarantee of lifetime storage/SMTP costs. Per-client abuse, reclaim, verified capacity and production admission remain open. No plan or price change.
+
+Verification SMTP retry reuses the already committed token and native transport, at most two bounded attempts (12 seconds each). Budget up to two submissions per eligible request, including duplicate accepted delivery when ACK is uncertain. No queue, new permanent service/store or change to plan prices. Cross-process recovery, full SMTP abuse/cost admission and measured delivery remain open. Native loopback STARTTLS/AUTH/DATA fault test uses only ephemeral CI sockets and an ephemeral certificate; no new runtime service, transport dependency or price change.
+
+Git-mode verification recovery reuses existing signed account fields, with a separate 32-byte shared infrastructure secret and no additional database, queue or service. Same valid link can be resent after cooldown without extending expiry; budget unchanged (at most two SMTP attempts per eligible request), independent key-store deployment, rotation and production abuse measurements remain open.
+
+Distributed auth admission adds one bounded signed coordination record (up to 60 entries) and one quorum CAS before each eligible anonymous create/email lookup. Measure witness throughput and ingress fairness before commercial release. No permanent service, extra business store or price change.

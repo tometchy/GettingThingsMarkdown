@@ -16,7 +16,7 @@ from recovery_witness import refmap, require, ROLES
 
 
 def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, cloud,
-           clock=time.time, timeout=86400):
+           clock=time.time, timeout=86400, *, config_public=None, age_key=None):
     ch = verify(challenge_envelope, witness_public)
     require(ch["tenant"] == tenant and role in ROLES and ch["kind"] in ("anchor", "repair")
             and ch["issuedUnix"] <= clock() < ch["expiresUnix"], "invalid_challenge")
@@ -43,11 +43,40 @@ def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, 
             else:
                 require(current[ref] == oid, "protected_ref_changed")
     scan(repo, current, remaining())
+    require((config_public is None) == (age_key is None), "account_attestation_requires_both_keys")
+    account = None
+    if config_public is not None:
+        purpose = ch.get("purpose")
+        require(purpose in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment"),
+                "account_attestation_requires_frozen_or_unenrolled_anchor")
+        from tenant_config import read_record, parents, TENANT, BLOB, bootstrap_record
+        prospective = {"generation": ch["generation"] + 1, "previousDigest": ch["anchorDigest"]}
+        if purpose == "account_bootstrap":
+            record = bootstrap_record(repo, current, tenant, ch["alias"], config_public, age_key)
+        else:
+            record = read_record(repo, current[TENANT], prospective, tenant, config_public, age_key)
+        if record is not None and "account" in record:
+            if purpose == "account_pre_enrollment":
+                require(record.get("routingAlias") == ch["alias"]
+                        and record["generation"] == prospective["generation"],
+                        "account_pre_enrollment_binding_mismatch")
+            if purpose != "account_bootstrap" and record["generation"] == prospective["generation"]:
+                require(record["previousTenant"] == old[TENANT]
+                        and parents(repo, current[TENANT]) == [old[TENANT]]
+                        and git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+                                old[TENANT], current[TENANT], timeout=remaining(), capture=True) == BLOB + "\0",
+                        "account_attestation_candidate_invalid")
+            account = {"version": record["version"], "recordDigest": digest(record),
+                       "previousConfig": record["previousConfig"], "generation": record["generation"]}
+        require(refs(repo, min(60, remaining())) == current, "account_attestation_refs_changed")
     verified = int(clock())
     require(verified < ch["expiresUnix"], "attestation_timeout")
-    return sign({"schema": 1, "kind": "replica_scan", "tenant": tenant, "role": role,
-                 "cloud": cloud, "challengeDigest": digest(ch), "refs": current,
-                 "verifiedUnix": verified, "appendOnlyVerified": True}, replica_key)
+    payload = {"schema": 1, "kind": "replica_scan", "tenant": tenant, "role": role,
+               "cloud": cloud, "challengeDigest": digest(ch), "refs": current,
+               "verifiedUnix": verified, "appendOnlyVerified": True}
+    if config_public is not None:
+        payload["accountConfig"] = account
+    return sign(payload, replica_key)
 
 
 def sign_receipt(path, key):
@@ -65,6 +94,8 @@ def main():
     c = sub.add_parser("attest")
     for arg in ("repo", "challenge", "witness-public", "replica-key", "tenant", "role", "cloud"):
         c.add_argument("--" + arg, required=True)
+    c.add_argument("--config-public")
+    c.add_argument("--age-key")
     c = sub.add_parser("sign-receipt")
     c.add_argument("receipt")
     c.add_argument("replica_key")
@@ -72,7 +103,8 @@ def main():
     try:
         if a.command == "attest":
             result = attest(a.repo, decode(read(a.challenge)), a.witness_public, a.replica_key,
-                            a.tenant, a.role, a.cloud)
+                            a.tenant, a.role, a.cloud,
+                            config_public=a.config_public, age_key=a.age_key)
         else:
             result = sign_receipt(a.receipt, a.replica_key)
         print(json.dumps(result, separators=(",", ":")))

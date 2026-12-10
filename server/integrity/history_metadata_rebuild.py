@@ -5,21 +5,23 @@ namespace. Never runs against existing Gitea state or changes a live route.
 The source is read-only; only the fresh staged Git receives data.
 """
 import base64
+import errno
 import getpass
 import json
 import os
 from pathlib import Path
 import secrets
-import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 
-from git_integrity import git, refs, scan
-from recovery_witness import require
+from git_integrity import IntegrityError, git, refs, scan
+from recovery_witness import require, refmap
+from recovery_crypto import MAX, RecoveryError, decode
 
 MAIN="refs/heads/main"
 BRANCHES={MAIN,"refs/heads/gtm-tenant","refs/heads/gtm-vault","refs/heads/gtm-mail"}
@@ -79,6 +81,7 @@ HTTP_ADDR = 127.0.0.1
 HTTP_PORT = {port}
 DOMAIN = 127.0.0.1
 ROOT_URL = {url}/
+LOCAL_ROOT_URL = {url}/
 DISABLE_SSH = true
 OFFLINE_MODE = true
 APP_DATA_PATH = {dest}/data
@@ -115,7 +118,8 @@ LEVEL = Error
     fd=os.open(global_git,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     os.close(fd)
     env.update(HOME=str(dest),GITEA_WORK_DIR=str(dest),GITEA_CUSTOM=str(dest/"custom"),
-               GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=str(global_git),GIT_TERMINAL_PROMPT="0")
+               GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=str(global_git),GIT_TERMINAL_PROMPT="0",
+               NO_PROXY="127.0.0.1",no_proxy="127.0.0.1")
     base=["gitea","--work-path",str(dest),"--custom-path",str(dest/"custom"),"--config",str(cfg)]
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def api(user,path,method="GET",body=None):
@@ -149,17 +153,14 @@ LEVEL = Error
         raise RuntimeError("history_rebuild_api_timeout")
     def stop():
         nonlocal child
-        if child is not None:
-            if child.poll() is None:
-                child.send_signal(signal.SIGTERM)
-            try:
-                child.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait(timeout=10)
-                raise RuntimeError("history_rebuild_shutdown_timeout")
-            finally:
-                child=None
+        isolation()
+        require(child is not None and child.poll() is None,
+                "history_rebuild_process_exited_before_shutdown")
+        # Native authenticated management command on the isolated listener.
+        # No additional capability, network or container exception.
+        run(base+["manager","shutdown"],env,timeout=15)
+        require(child.wait(timeout=30)==0,"history_rebuild_unclean_shutdown")
+        child=None
     askpass=dest/"askpass"
     askpass.write_text('#!/bin/sh\ncase "$1" in *sername*) printf "%s\\n" "$GTMD_TEST_USER";; *) printf "%s\\n" "$GTMD_TEST_PASSWORD";; esac\n')
     askpass.chmod(0o700)
@@ -244,11 +245,23 @@ LEVEL = Error
         isolation()
         return {"state":"history_metadata_rebuilt_isolated","refs":len(manifest),
                 "activationAllowed":False}
+    except BaseException as original:
+        # Cleanup must not mask the first failed operation. This path can
+        # never return a prepared candidate, even after forced termination.
+        if child is not None:
+            try:
+                if child.poll() is None:
+                    child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
+            except (OSError,subprocess.SubprocessError):
+                original.add_note("history_rebuild_failed_candidate_cleanup_failed")
+        raise
     finally:
-        try:
-            stop()
-        finally:
-            askpass.unlink(missing_ok=True)
+        askpass.unlink(missing_ok=True)
 
 
 
@@ -268,3 +281,50 @@ def prepare_from_config(source, dest, api, witness_public, tenant, config_public
     require(tenant_config.current(api, witness_public, tenant) == (anchor, snap)
             and refs(source) == snap["refs"], "history_rebuild_config_state_changed")
     return {**result, "configVersion": record["version"], "generation": anchor["generation"]}
+
+def account_candidate():
+    """Fixed two-mount interface; no host keys, witness or network in this container."""
+    try:
+        request=decode(sys.stdin.buffer.read(MAX+1))
+        require(isinstance(request,dict) and set(request)=={
+            "manifest","passwords","sourceIdentity","stageIdentity"},
+            "account_history_invalid_request")
+        source,stage=Path("/source.git"),Path("/stage")
+        for path,key in ((source,"sourceIdentity"),(stage,"stageIdentity")):
+            s=path.stat()
+            require([s.st_dev,s.st_ino]==request[key],"account_history_mount_changed")
+        require(source.stat().st_dev==stage.stat().st_dev
+                and os.statvfs(source).f_flag&os.ST_RDONLY
+                and not os.statvfs(stage).f_flag&os.ST_RDONLY,
+                "account_history_mount_mode_invalid")
+        result=prepare(source,stage/"history",refmap(request["manifest"]),request["passwords"])
+        print(json.dumps(result,separators=(",",":")))
+        return 0
+    except Exception as exc:
+        # The source line and closed category identify the failing phase
+        # without leaking native commands, credentials, paths or HTTP errors.
+        line=1
+        tb=exc.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename==__file__:
+                line=tb.tb_lineno
+            tb=tb.tb_next
+        kind=("validation" if isinstance(exc,RecoveryError) else
+              "git" if isinstance(exc,IntegrityError) else
+              "timeout" if isinstance(exc,(subprocess.TimeoutExpired,TimeoutError)) else
+              "process" if isinstance(exc,subprocess.CalledProcessError) else
+              "io" if isinstance(exc,OSError) else "other")
+        if kind=="io":
+            # Never include the raw exception or path. Only fixed errno names.
+            name=errno.errorcode.get(exc.errno,"")
+            if name in {"EPERM","EACCES","ENOENT","EROFS","EIO","ENOSPC","EINVAL","ESRCH"}:
+                kind+="_"+name.lower()
+        print(json.dumps({"state":"blocked","reason":f"account_history_native_l{line}_{kind}",
+                          "activationAllowed":False}))
+        return 1
+
+
+if __name__=="__main__":
+    if sys.argv[1:]!=["--prepare-account-candidate"]:
+        sys.exit(2)
+    sys.exit(account_candidate())

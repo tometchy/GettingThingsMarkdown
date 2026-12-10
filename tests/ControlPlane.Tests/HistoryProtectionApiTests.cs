@@ -15,14 +15,12 @@ public sealed class HistoryProtectionApiTests
     public async Task PasswordGatedIntentUndoAndAdminWideIncidentHoldAreAudited()
     {
         var accountsPath = Path.Combine(Path.GetTempPath(), "gtm-history-" + Guid.NewGuid() + ".db");
-        var tenantsPath = Path.Combine(Path.GetTempPath(), "gtm-provision-" + Guid.NewGuid() + ".db");
-        string[] keys = ["GTM_DB", "GTM_PROVISIONING_DB", "GTM_JWT_SECRET",
+        string[] keys = ["GTM_DB", "GTM_JWT_SECRET",
             "GTM_ADMIN_TOKEN", "GTM_KUBE_ENABLED"];
         var previous = keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
         try
         {
             Environment.SetEnvironmentVariable("GTM_DB", "Data Source=" + accountsPath);
-            Environment.SetEnvironmentVariable("GTM_PROVISIONING_DB", "Data Source=" + tenantsPath);
             Environment.SetEnvironmentVariable("GTM_JWT_SECRET",
                 "history-integration-tests-use-a-different-32-byte-secret");
             Environment.SetEnvironmentVariable("GTM_ADMIN_TOKEN", "test-admin-observability-token");
@@ -121,7 +119,7 @@ public sealed class HistoryProtectionApiTests
         finally
         {
             foreach (var key in keys) Environment.SetEnvironmentVariable(key, previous[key]);
-            foreach (var path in new[] { accountsPath, tenantsPath })
+            foreach (var path in new[] { accountsPath })
                 foreach (var suffix in new[] { "", "-wal", "-shm" })
                     if (File.Exists(path + suffix)) File.Delete(path + suffix);
         }

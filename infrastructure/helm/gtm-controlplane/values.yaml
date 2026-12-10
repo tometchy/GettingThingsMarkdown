@@ -91,3 +91,9 @@ writerFence:
 repairAllocator:
   enabled: false
   storageClass: "" # dedicated static no-provisioner class; pre-created spare PVs only
+
+# One-shot final account allocation before writer admission. Disabled until
+# verified host signer/activation integration; no new running service.
+accountAllocator:
+  enabled: false
+  storageClass: "" # dedicated static Immediate class, account-pool labelled PVs

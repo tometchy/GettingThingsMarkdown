@@ -16,19 +16,27 @@ from startup_mounts import mount_entries
 from repair_allocator import reconcile as inspect_allocation
 
 
-def configuration(value):
+def volume_configuration(value, *, allow_unallocated=False):
     require(isinstance(value, dict) and set(value) == {
-        "tenant", "role", "incident", "machineId", "nodeName", "pvName", "pvUid",
+        "tenant", "role", "machineId", "nodeName", "pvName", "pvUid",
         "pvcUid", "mount", "vgName", "vgUuid", "lvUuid"}, "invalid_stage_binding_inventory")
     require(isinstance(value["tenant"], str) and TENANT.fullmatch(value["tenant"])
-            and value["role"] in ROLES and identifier(value["incident"])
+            and value["role"] in ROLES
             and isinstance(value["machineId"], str) and MACHINE.fullmatch(value["machineId"])
             and name(value["nodeName"]) and name(value["pvName"])
             and all(isinstance(value[k], str) and UID.fullmatch(value[k]) for k in ("pvUid", "pvcUid"))
             and isinstance(value["vgName"], str) and VG.fullmatch(value["vgName"])
-            and all(isinstance(value[k], str) and LVM_UUID.fullmatch(value[k]) for k in ("vgUuid", "lvUuid"))
+            and isinstance(value["vgUuid"], str) and LVM_UUID.fullmatch(value["vgUuid"])
+            and ((allow_unallocated and value["lvUuid"] is None)
+                 or (isinstance(value["lvUuid"], str) and LVM_UUID.fullmatch(value["lvUuid"])))
             and isinstance(value["mount"], str) and Path(value["mount"]).is_absolute()
             and Path(value["mount"]) != Path("/"), "invalid_stage_binding_inventory")
+    return value
+
+
+def configuration(value):
+    require(isinstance(value, dict) and identifier(value.get("incident")), "invalid_stage_binding_inventory")
+    volume_configuration({k: v for k, v in value.items() if k != "incident"})
     return value
 
 
@@ -85,7 +93,7 @@ def verify_binding(kube, witness, public, storage_inventory, repair_class, host_
     return primary
 
 
-def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
+def verify_pv(kube, storage_inventory, identity, cfg):
     pv = kube.get("/api/v1/persistentvolumes/" + cfg["pvName"])
     where = mapping(pv, storage_inventory[1])
     node = storage_inventory[1].get(cfg["nodeName"])
@@ -96,6 +104,11 @@ def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
             and pv["spec"]["local"]["path"] == cfg["mount"]
             and pv["spec"]["claimRef"]["uid"] == cfg["pvcUid"]
             and pv["status"]["phase"] == "Bound", "staging_pv_or_host_mapping_mismatch")
+    return pv
+
+
+def verify_target(kube, storage_inventory, identity, cfg, lvm, raw):
+    verify_pv(kube, storage_inventory, identity, cfg)
     # The trusted host has already provisioned/tagged the exact LV for this
     # PVC. Never derive a device from a mutable major:minor alone.
     lv_cfg = {"tenant": cfg["tenant"], "role": cfg["role"],

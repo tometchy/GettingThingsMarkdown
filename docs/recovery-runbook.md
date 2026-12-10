@@ -352,6 +352,38 @@ odczyt po izolacji, nie zwiększaj timeout bez końca.
 Log Gitea w izolowanym stage jest prywatny; sprawdź konkretny etap
 (migrate, start, repo, permissions, read, denied write, SQLite).
 
+### SMTP: rozbieżność ref lub pełna kolejka (development)
+
+W środowisku testowym po bezpiecznym zatrzymaniu writerów sprawdź `git --git-dir "$SYNC_REPO" rev-parse --verify refs/heads/gtm-mail` oraz odpowiednik dla `$HISTORY_REPO`. Brak ref po obu stronach oznacza pusty transport; brak ref tylko w A lub rozbieżność wymagają diagnozy, nie force push. Porównaj `git --git-dir "$SYNC_REPO" merge-base --is-ancestor "$B_HEAD" "$A_HEAD"` (kod 0 oznacza B przodkiem A, 1 rozbieżność, >1 błąd). Nie uruchamiaj samodzielnie naprawy. Writer potwierdza exact dual ref, a nie sam exit code push. HTTP 507: sprawdź limit liczby/rozmiaru kolejki oraz wolne miejsce Git; 429: limit dobowy; 503: niedostępność lub rozbieżność kopii. W CI `python3 tests/integration/git-mail-writer.py` używa tylko tymczasowych repo. Retry tego samego maila nie przyjmuje ponownie ciphertext. Nie czyść obiektów ręcznie; bezpieczny cleanup po dual import pozostaje obowiązkowy i nieukończony.
+
+### Konfiguracja konta i częściowa replikacja (development)
+
+`python3 tests/integration/tenant-config.py` odtwarza ścieżkę na dwóch
+lokalnych bare Git, z dwoma kluczami age i syntetycznym witness. W razie
+`config_candidate_review_changed`, `config_replica_diverged` lub
+`config_replication_state_changed` nie resetuj ani nie wykonuj force push.
+Porównaj aktualny witness i pełne refy (`git --git-dir=<repo> show-ref`),
+sprawdź obie kopie przez `git --git-dir=<repo> fsck --full --strict`.
+Po błędzie odbiorcy age ref docelowy pozostaje na poprzednim anchor;
+po udanym CAS retry jest dopuszczalne tylko dla identycznego reviewed
+kandydata i nadal aktualnego frozen witness. Nie drukuj odszyfrowanej
+konfiguracji ani haseł. Wynik candidate_replicated nie jest ACK ani
+pozwoleniem na uruchomienie. Zatwierdzenie wymaga dotychczasowego
+frozen final anchor z niezależnymi scan proofs obu ról. Brak live ścieżki.
+
+### Provisioning: status z zasobów zamiast SQLite (preview)
+
+`kubectl -n gtm-system logs deploy/controlplane -c controlplane` oraz
+`kubectl -n gtm-<uuid-bez-myślników> get statefulsets,pods,pvc` pozwalają
+sprawdzić gotowość dwóch ról. API /api/tenant nie odczytuje tenants.sqlite;
+Ready wymaga gotowych ról, odczytu main i natywnego Device ID oraz
+odpowiedniego stanu pauzy. Pending/Provisioning oznacza brak gotowości
+lub oczekiwanie na uzgodnienie pauzy; Failed z tenant_credentials_missing
+lub tenant_observation_failed oznacza odmowę dostępu do urządzeń, sprawdź
+istnienie Secret (nie jego wartości), usług i podów. Historia sprawdza
+osobno rolę B. Nie resetuj podów ani nie usuwaj PVC w celu wymuszenia Ready.
+Nadal jest accounts.sqlite, brak produkcyjnego failover i pełnego Git-only.
+
 ## 12. Granice obecnej implementacji
 
 Diagnoza nie rozstrzyga konfliktów między dwiema nowszymi kopiami,
@@ -361,3 +393,559 @@ niezależnego witness, fizycznego scrubu, stop proofs ani kontroli retencji.
 Nie uruchamia się jako trzeci stały serwis. Produkcyjny runbook musi
 zostać uzupełniony o realne mount binding, enrollment, routing, odtworzenie
 konfiguracji i przetestowaną procedurę przerwanej operacji.
+
+
+### Prywatna rezerwacja aliasu konta (etap 2, development)
+
+W istniejącym witnessie, bez dodatkowego serwisu, stosuj wyłącznie etcd
+z niezależnym watermarkiem oraz odrębny certyfikat `--alias-client-fingerprint`.
+Na izolowanym środowisku testowym wyślij przez istniejący
+`server/integrity/witness_client.py --endpoint "$WITNESS" --ca "$CA" --cert "$ALIAS_CERT" --key "$ALIAS_KEY" --request request.json`
+żądanie `{"action":"alias-status","alias":"<54-character opaque DNS label>"}`.
+Nie zapisuj jawnego e-maila ani hasła do request.json, logów lub ticketów.
+`alias-reserve` wymaga dodatkowo `tenant` w postaci gtm- i 32 znaków hex;
+na razie nie uruchamiaj go poza fixture. Status pending / expired_pending
+oznacza zarezerwowany alias, a unreserved nie dowodzi braku tenanta w Git.
+Po niepewnym CAS sprawdź status, nie generuj drugiego UUID ani nie usuwaj
+watermarka. Identyczny retry nie wydłuża 15-minutowego terminu.
+Po wygaśnięciu zatrzymaj bootstrap do uzgodnienia obu repozytoriów;
+nie ma jeszcze procedury bezpiecznego release. Przy 403 sprawdź scope certyfikatu,
+przy 409 sprawdź kategorie alias_requires_watermarked_quorum,
+account_alias_reserved, account_alias_cas_conflict, watermark rollback
+oraz quorum. Nie przywracaj wcześniejszego stanu. routingAllowed jest zawsze false.
+
+Nowa rezerwacja zużywa slot przed alokacją w tym samym etcd/watermark.
+account_registration_budget_exhausted: odczekaj, aż najstarszy zapis
+przekroczy 24h; nie kasuj aliasów ani journalu. account_registration_admission_busy
+lub account_registration_admission_uncertain: sprawdź alias-status i ponów
+tylko zgodnie z tym samym UUID; brak rezerwacji nie gwarantuje zwrotu slotu.
+account_registration_clock_rollback: sprawdź UTC/NTP i ostatni podpisany
+znacznik, nie przestawiaj zegara do przodu w celu obejścia limitu.
+Read-only diagnoza na uprawnionym hoście etcd (istniejące mTLS):
+`ETCDCTL_API=3 etcdctl --endpoints "$ETCD_ENDPOINT" --cacert "$ETCD_CA" --cert "$ETCD_CERT" --key "$ETCD_KEY" get /gtmd/recovery/v1/registration-admission --print-value-only`.
+Porównaj podpisane attemptsUnix z UTC i niezależnym journalem
+registration-admission.json; nie wyświetlaj sekretów ani nie zapisuj
+wartości ręcznie. Maks. 20 prób w 24h w development, nie limit komercyjny.
+Test: bash tests/integration/witness-etcd.sh; rzeczywisty trzywęzłowy etcd,
+konkurencja o ostatni slot, rollback i retry. Nie uznawaj tego za pełną
+ochronę przed abuse ani za zgodę na produkcję.
+Reprodukcja: `python3 tests/integration/witness-api.py` i istniejący
+`bash tests/integration/witness-etcd.sh` (disposable lokalny etcd, nie produkcja).
+
+### Zatwierdzenie podpisanej konfiguracji konta (zatrzymane repliki)
+
+Po istniejącym dual candidate CAS uzyskaj świeży frozen-anchor-challenge. Na każdej niezależnej, zatrzymanej replice wykonaj istniejący `replica_evidence.py attest` z dotychczasowymi argumentami oraz `--config-public "$CONFIG_PUBLIC" --age-key "$LOCAL_AGE_KEY"`. Klucze są lokalne i odrębne; nie przekazuj klucza age do witnessa. Wyślij oba dowody w istniejącym frozen-anchor-commit wraz z reviewed expectedRefsDigest. Zatwierdzenie zapisuje anchor i podpisany accountWatermark w tym samym watermarked CAS. Odczyt statusu i konfiguracji ma pokazać tę samą wersję i skrót. Przy `account_config_attestations_disagree`, `config_account_watermark_mismatch` lub `account_config_watermark_conflict` zatrzymaj operację i porównaj oba aktualne refy, podpisy, wersję i skrót; nigdy nie resetuj ani nie potwierdzaj wcześniejszego rekordu. Bez watermarka nie potwierdzaj konta. Nie jest to aktywacja ani publiczny bootstrap/API; zwykły anchor nie może zmienić gtm-tenant po zatwierdzeniu accountWatermark. Test: `python3 tests/integration/tenant-config.py` (w środowisku z git, age i openssl).
+
+### Bootstrap konta w dwóch istniejących Git (development, bez writerów)
+
+Po rezerwacji aliasu i zaufanym enrollment **trust** (nie writerów) oraz inicjalizacji witness dla UUID użyj dotychczasowego challenge (kind anchor, targetRole i targetPvcUid null) z polem alias. `tenant_config.bootstrap_candidate` jest wyłącznie lokalnym fixture dwóch prealokowanych bare repo. W docelowej ścieżce `bootstrap_source` wykonuje stage i podpisuje istniejący replica_scan wyłącznie kluczami roli sync; `recovery_source.verify_bootstrap_source` sprawdza proof, dokładne refs i RO mount przed użyciem istniejącego upload-pack. `bootstrap_target` pobiera exact commit z HTTPS URL enrollmentu z uwierzytelnionego statusu witnessa, samodzielnie odszyfrowuje i podpisuje scan roli history; nie dostaje klucza źródła. Nie uruchamiaj produkcyjnie wrappera z oboma kluczami. Przy bootstrap_role_key_mismatch, bootstrap_enrollment_mismatch lub bootstrap_source_account_proof_invalid porównaj publiczne fingerprinty/URL i challenge; zatrzymaj zapis, nie resetuj. Test `python3 tests/integration/tenant-config.py` obejmuje native Git/age i mTLS na loopback; bootstrap PASS w CI 47661943740; izolacja procesów i mountów nie jest jeszcze wdrożona. Ten sam wpis inicjalny powstaje w obu Git; retry zachowuje ciphertext i refy, odmawia zmienionego snapshotu lub rozbieżności. Uruchom oba niezależne `replica_evidence.py attest --config-public ... --age-key ...`, następnie istniejące anchor. Alias status bound jest pochodną zatwierdzonego watermarka, nie routowalnym DNS. Po zatwierdzeniu na roli sync wykonaj stage, potem verify_update_source na izolowanym RO mount z reviewed refs digest. Rola history wykonuje account_update_target z review i expected refs digest, używając tylko swojego age key i enrolled URL. Następnie uzyskaj challenge z aliasem, dwa niezależne scan proofs i anchor. Przy config_candidate_review_changed, config_replica_record_mismatch, config_replica_diverged lub config_replication_state_changed zatrzymaj transakcję; porównaj exact refs, podpisany watermark i digest bez ujawniania dokumentu. Nie resetuj i nie ACK. Lokalny replicate_candidate jest fixture, nie używaj obu kluczy produkcyjnie. `bootstrap_retry_conflict` / `bootstrap_replica_diverged` / `account_bootstrap_alias_mismatch`: zatrzymaj zapis, sprawdź status, oba pełne refy i dokładny snapshot bez ujawniania sekretów; nie resetuj i nie zwalniaj aliasu. Dynamiczny trust enrollment w witnessie jest dostępny (poniżej); faktyczna alokacja PVC, hostowe uruchomienie niezależnych ról, publiczne API i live routing jeszcze nie są podłączone. Test: `python3 tests/integration/tenant-config.py`.
+
+### Dynamiczny trust enrollment konta (bez writerów)
+
+W istniejącym witnessie skonfiguruj przypięte publiczne klucze niezależnych authority i szablony HTTPS zgodnie z WITNESS.md (`--account-enrollment-config`). Po prywatnej rezerwacji aliasu koordynator przekazuje `account-enroll` z tym samym tenant/alias i dwoma podpisanymi dowodami `allocations`. Dowody musi wytworzyć zaufana infrastruktura po sprawdzeniu rzeczywistej alokacji, nie klient ani operator ręcznie deklarujący stan. Nie uruchamiaj produkcji na podstawie fixture. Oczekuj `account_trust_enrolled` i `activationAllowed: false`. Przy `account_enrollment_conflict`, `account_enrollment_cas_conflict` lub `account_enrollment_outcome_uncertain` odczytaj status aliasu i tenanta, porównaj dokładny zestaw podpisanych dowodów, trustDigest i generację; tylko identyczny retry jest dozwolony. Nie resetuj witnessa ani PVC, nie zwalniaj aliasu po upływie deadline. `account_enrollment_reservation_expired_or_stale` wymaga uzgodnienia, nie przedłużenia. `account_writer_enrollment_requires_verified_admission` oznacza niezaimplementowaną bramkę, nie obchodź jej. Test odtworzenia: `python3 tests/integration/tenant-config.py` (git, age, openssl), `bash tests/integration/witness-etcd.sh` (kontenery testowego quorum, zgodnie z CI). Testy nie potwierdzają fizycznej niezależności dostawców ani rzeczywistego alokatora.
+
+### Finalne PVC konta (bez writerów, development)
+
+W istniejącym klastrze testowym użyj opcjonalnego `accountAllocator.enabled=true` i jawnego `accountAllocator.storageClass` (static Immediate, no-provisioner, osobna pula PV z `gtmd.io/account-pool=true` i Retain). Zaufane inventory przypina węzły, cloud i dyski; raport zdrowia musi być świeży. Najpierw potwierdź działanie admission, nie włączaj produkcji ani nie zdejmuj blokady. Konto musi mieć prywatną rezerwację aliasu w witnessie. Uruchom z repozytorium (krótkotrwałe uprawnienia gtm-account-allocator i osobny mTLS alias scope, wartości pojemności z zaufanej deklaracji planu, nie od klienta):
+
+```sh
+PYTHONPATH=server/integrity:server/storage-controller python3 server/storage-controller/account_allocator.py \\
+  --inventory inventory.json --storage-class "$CLASS" --tenant "$TENANT" --alias "$ALIAS" \\
+  --sync-cloud "$CLOUD_A" --history-cloud "$CLOUD_B" \\
+  --sync-data "$GIT_A_SIZE" --history-data "$GIT_B_SIZE" --sync-live "$LIVE_SIZE" \\
+  --kube-endpoint "$KUBE" --kube-ca "$KUBE_CA" --kube-token "$KUBE_TOKEN" \\
+  --witness-endpoint "$WITNESS" --witness-ca "$WITNESS_CA" --witness-cert "$ALIAS_CERT" --witness-key "$ALIAS_KEY"
+```
+Domyślnie odczyt/plan. Wyłącznie w izolowanym dev dopisz `--apply-development-allocation`. Nie uruchamiaj płatnych zasobów. `waiting_for_capacity`: sprawdź pool, klasę, dostępne pojemności, cloud/node, zdrowie i brak aliasów ścieżek. `waiting_for_binding`: ponów odczyt tego samego UUID; `kubectl -n "$TENANT" get pvc`, `kubectl get pv`, `kubectl get ns "$TENANT" -o yaml` (prywatnie). `allocated`: obie role i ewentualny sync-live mają exact native binding; nadal physicalMountVerified=false i activationAllowed=false. `account_claim_conflict` / `account_namespace_binding_mismatch` / `account_volume_changed` / `account_allocation_reservation_not_pending`: zatrzymaj, porównaj UID i rezerwację; nie kasuj, nie retargetuj, nie zdejmuj markerów, nie zwalniaj aliasu. Brak jeszcze hostowego podpisu, inicjalizacji bare Git i handoffu. Test odtworzenia: `python3 tests/integration/account-allocator-kind.py` wyłącznie w jednorazowym kind zgodnym z CI. Test nie montuje fizycznych dysków.
+
+
+### Finalne repozytorium i podpis zaufanego hosta (development)
+
+W trybie jawnie ręcznego development fixture po `account_allocator.py` i rzeczywistym bindzie finalnych PVC użyj `server/integrity/account_host.py` osobno na każdym hoście, z `PYTHONPATH=server/integrity:server/storage-controller`, opcją `--apply-development-enrollment` i plikami `--inventory`, `--host-inventory`, `--authority-key`, `--replica-public`, `--age-recipient` (publiczny odbiorca fixture), `--cri-socket`, `--kube-endpoint`, `--kube-ca`, `--kube-token`, `--witness-endpoint`, `--witness-ca`, `--witness-cert`, `--witness-key`. Wyłącznie zaufany root na hoście; credentials odczytu K8s `gtm-account-host-reader` (nie allocator), witness mTLS alias scope. Pliki zaufania pod root-owned bezpieczną ścieżką, poza tenant PVC; private mode 0600. Klucz authority tylko dla jednej roli, publiczny klucz repliki przypięty przez infrastrukturę, prywatny klucz repliki nie jest potrzebny signerowi. Nie przyjmować tych plików lub ścieżek od klienta.
+
+Host inventory: `tenant, alias, role, storageClass, clouds, requests, volumes, sourceUrl`. Clouds i requests identyczne jak przy alokacji (bytes); volumes mapuje tylko claims tej roli (sync-data i ewentualnie sync-live albo history-data) na obiekt `tenant, role, machineId, nodeName, pvName, pvUid, pvcUid, mount, vgName, vgUuid, lvUuid`. Wymagany rzeczywisty przygotowany i oznaczony LV, cały ext4/xfs, dokładny local PV mount i niezmienny marker namespace. sourceUrl musi odpowiadać przypiętemu szablonowi witnessa. Operator ma obowiązek utrzymywać admission włączone i izolację hosta, bez niezaufanych lokalnych writerów lub alternatywnych mount namespace. Narzędzie nie tworzy ani nie montuje LV i nie dowodzi niezależności dostawców.
+
+Signer czyta aktualny pending alias, ponownie sprawdza binding, zdrowie, role i brak workloadów, lokalny CRI i mount FD; blokuje role-volume flock. Tworzy tylko pusty native bare Git w finalnym `git` lub `git/repositories/archive/history.git`, UID/GID 1000, sprawdza dokładny HEAD, refy, obiekty (także unreachable), konfigurację i brak dodatkowej treści, fsync. Nie nadpisuje niepustej ścieżki; nie resetuje Git ani aliasu. Zwraca istniejący format podpisanego `account_repo_allocation`, nigdy writer permit. Po obu dowodach koordynator używa istniejącego `account-enroll`; po niepewnym ACK odczytuje istniejący enrollment i porównuje binding — nie tworzy nowej alokacji. Powtórne podpisanie ma nowy czas i nie zastąpi już zaakceptowanego dowodu. `account_host_binding_mismatch`, `account_runtime_writer_present`, `account_volume_not_empty`, `account_host_mount_alias`: zatrzymaj i sprawdź PVC/PV/LV UID, CRI, mountinfo i Git. Nie usuwaj treści ani markerów.
+
+Test `tests/integration/local-lvm-fence-real.py`: disposable loop-backed LV, native Git i Ed25519, odrzucenie dirty repo/CRI/binding; K8s i CRI fixture. Osobny real kind test finalnych claims/admission i read-only actor. CI dokładnego head do sprawdzenia. Brak podłączenia produkcyjnego wykonania hostowego, bootstrap/update Git/age na mountach, API, routingu, live writer admission i AppDb removal. Bez nowych stałych usług, kopii, magazynów i bez zmiany cen.
+
+
+### Development: przygotowanie finalnego LV i wywołanie dwóch hostów
+
+Opcja `--prepare-development-volumes` w account_host wymaga istniejącego,
+niezmiennego native bind i zaufanego hostowego inventory. Dla każdej nowej
+pozycji w volumes podaj `lvUuid: null`, dokładne pvName/pvUid/pvcUid/nodeName,
+machineId, mount oraz vgName/vgUuid; mountpoint i rodzice muszą być
+root-owned, bez symlinków i group/world write; pusty mountpoint musi już
+istnieć. VG musi mieć dokładnie jeden PV. Nie wskazuj VG z cudzymi danymi
+ani nie zamawiaj zasobów. Po natywnym lvcreate w tej samej operacji mkfs
+ustawia UUID ext4 równy PVC UID; istniejący LV NIGDY nie jest formatowany.
+Podaj null ponownie po przerwaniu: exact tagged LV, UUID filesystemu,
+pojemność i pojedynczy mount są weryfikowane, a poprawny mount odtwarzany.
+Niekompletny LV bez filesystemu blokuje się; brak automatycznego reclaim.
+
+Na każdym niezależnym hoście skonfiguruj istniejący OpenSSH z oddzielnym
+kluczem transportowym i przypiętym host key. W authorized_keys klucz ma
+`restrict,command="... account_host.py ... --pool-inventory /etc/gtmd/account-host/pool.json --replica-key-root /etc/gtmd/account-host/keys --apply-development-enrollment --prepare-development-volumes"`.
+Wstaw pełną stałą komendę z powyższymi obowiązkowymi ścieżkami i parametrami
+Kube/witness/CRI, środowiskiem PYTHONPATH oraz zaufaną ścieżką do Pythona;
+nie interpoluj SSH_ORIGINAL_COMMAND. Wyłącznie zaufany root, nie ogólny
+shell ani dostęp root dla publicznego API. Stały pool.json jest root-owned
+i przypina sloty PV UID do dokładnego pvName, mount, vgName/vgUuid; nie ma
+już pliku inventory per tenant. Przykład (wartości przykładowe, uzupełnij
+rzeczywiste UUID i wszystkie sloty TEGO hosta):
+
+```json
+{"role":"sync","machineId":"0123456789abcdef0123456789abcdef","nodeName":"storage-node-a","storageClass":"gtmd-local-hdd","clouds":{"sync":"a","history":"b"},"requests":{"sync-data":10737418240,"history-data":10737418240,"sync-live":10737418240},"slots":{"PV_UID_A":{"pvName":"pv-a","mount":"/srv/gtmd/disks/a/pv-a","vgName":"gtmd-disk-a","vgUuid":"000000-0000-0000-0000-0000-0000-000000"}},"sourceUrlTemplate":"https://sync.internal/{tenant}/repo.git"}
+```
+
+Host odczytuje native binder tym samym read-only aktorem, dopasowuje
+PV UID/node/role/claim i wyprowadza lokalne volume configuration. Brak
+przypiętego slotu lub zmieniona ścieżka blokuje operację. Key root istnieje
+wcześniej, root-owned mode 0700, poza wolumenami. Lokalny host generuje
+jednorazowy Ed25519 `<tenant>.pem` mode 0600, atomowo publikuje bez
+nadpisania; retry odczytuje dokładnie ten sam klucz. Do funkcji podpisującej
+trafia tylko public DER, nie prywatny klucz. Klucze authority i prywatne
+klucze replik nie są przekazywane koordynatorowi. SSH stdin zawiera tylko
+tenant/alias. W razie `insecure_account_replica_key` sprawdź owner, mode,
+liczbę linków oraz bezpieczną ścieżkę; nie generuj drugiego klucza na miejsce
+istniejącego ani nie ujawniaj jego treści. Brak jeszcze automatycznego
+backup/rotation. Ten sam mechanizm generuje osobną native X25519 age identity `<tenant>.age` mode 0600; wyłącznie publiczny ageRecipient trafia do podpisu alokacji. Weryfikuj `stat -c '%a %U %h' "$KEY_ROOT/$TENANT.age"` (0600, root, jeden link) i `age-keygen -y "$KEY_ROOT/$TENANT.age"` (tylko publiczny recipient) względem podpisanego enrollmentu tej roli. Nie wyświetlaj pliku prywatnego. Brak klucza po enrollment lub niezgodność recipient oznacza stop, nie reset i nie regenerację. Bootstrap wymaga dokładnej pary publicznych recipientów i lokalnego klucza właściwej roli; brak zgodności blokuje publikację refów.
+
+Koordynator korzysta z istniejącego RBAC account-allocator oraz osobnych
+mTLS scopes alias i coordinator. Przykład zamkniętego coordinator inventory
+(wartości przykładowe, requests w bajtach):
+
+```json
+{"storageClass":"gtmd-local-hdd","clouds":{"sync":"a","history":"b"},"requests":{"sync-data":10737418240,"history-data":10737418240,"sync-live":10737418240},"hosts":{"NODE_UID_A":{"destination":"root@sync.internal","identityFile":"/etc/gtmd/ssh/a","knownHostsFile":"/etc/gtmd/ssh/a.known"},"NODE_UID_B":{"destination":"root@history.internal","identityFile":"/etc/gtmd/ssh/b","knownHostsFile":"/etc/gtmd/ssh/b.known"}}}
+```
+
+```sh
+PYTHONPATH=server/integrity:server/storage-controller python3 server/integrity/account_coordinator.py \\
+  --inventory /etc/gtmd/storage.json --coordinator-inventory /etc/gtmd/account-coordinator.json \\
+  --tenant "$TENANT" --alias "$ALIAS" --kube-endpoint "$KUBE" \\
+  --kube-ca /etc/gtmd/kube-ca --kube-token /etc/gtmd/kube-token \\
+  --witness-endpoint "$WITNESS" --witness-ca /etc/gtmd/witness-ca \\
+  --alias-cert /etc/gtmd/alias.crt --alias-key /etc/gtmd/alias.key \\
+  --coordinator-cert /etc/gtmd/coordinator.crt --coordinator-key /etc/gtmd/coordinator.key \\
+  --apply-development-enrollment
+```
+
+Oczekuj waiting_for_capacity/waiting_for_binding albo account_trust_enrolled;
+nie oznacza to ACK publicznej rejestracji, routingAllowed ani writer permit.
+Po niepewnym wyniku ponów tę samą parę tenant/alias; tylko uwierzytelniony
+witness_state_missing uprawnia do pierwszej alokacji, inny konflikt blokuje.
+Po istniejącym enrollment koordynator porównuje przypięte bindingi i nie
+wywołuje ponownie signerów. `host_<kod>`: prywatny coordinator rozpoznał
+zamkniętą odpowiedź odmowy hosta z listy stałych kodów. `host_account_host_native_cri_failed`
+i `host_account_host_native_lvm_failed` rozróżniają błąd natywnego programu,
+Jeśli pojawi się `host_account_lv_device_path_missing`, sprawdź bez zapisu
+`lvs -o vg_name,vg_uuid,lv_name,lv_uuid,lv_attr,lv_kernel_major,lv_kernel_minor`,
+`ls -l /dev/<VG>/<LV>` oraz `/sys/block/dm-*/dm/uuid`. Sam brak linku nie jest
+utratą LV. Kod używa natywnego `vgmknodes <VG>/<LV>` tylko dla już zweryfikowanego
+aktywnego LV pod guardem, po czym ponownie sprawdza jego tożsamość. Nie wybieraj
+ręcznie `/dev/dm-N`, nie formatuj istniejącego LV i nie uruchamiaj `vgmknodes`
+dla całej puli. Jeśli nazwa nadal nie istnieje, zatrzymaj procedurę.
+nie są zgodą na ponowienie zapisu. Sprawdź rzeczywisty CRI socket, UID PV/PVC,
+VG/LV, mount i bieżący witness wyłącznie odczytem; nie loguj stdout poprawnego
+odczytu konta ani argumentów natywnych poleceń. Nieznana odpowiedź, błąd
+transportu lub niewłaściwy klucz pozostają `account_host_command_failed`
+(lub `account_source_command_failed` dla źródła). W CI odtwórz
+`bash tests/integration/witness-etcd.sh --account-http-e2e` tylko na
+jednorazowym runnerze z kind i zależnościami z ci.yml. HTTP 503 przed
+dwiema próbami DATA to awaria bootstrapu, nie zaliczenie utraty ACK.
+`account_host_command_failed`: sprawdź na
+zaufanym hoście konfigurację forced command, known_hosts, scope i lokalny
+kod odmowy (stderr nie jest przekazywany publicznie). `account_pool_vg_mismatch`,
+`account_lv_filesystem_mismatch`, `account_mountpoint_or_lv_busy`: stop,
+read-only `lvs --segments -o vg_name,vg_uuid,lv_name,lv_uuid,lv_tags,lv_size,segtype,seg_count`,
+`vgs -o vg_name,vg_uuid,pv_count`, `lsblk -o NAME,MAJ:MIN,FSTYPE,UUID,MOUNTPOINTS`,
+`findmnt --mountpoint "$MOUNT"`, dokładny `kubectl get pvc -n "$TENANT" -o json`
+i PV UID; porównaj z trusted inventory. Nie wykonuj ręcznego mkfs, lvremove,
+force/lazy umount, reset Git lub usuwania markerów w razie niezgodności.
+Reprodukcja: storage-lvm CI uruchamia local-lvm-fence-real.py na jednorazowym
+loop, storage-controller-kind uruchamia account-allocator-kind.py z real
+binder i fixture hostów/witnessa; safety witness-api.py sprawdza real mTLS.
+Nie udowodniono rzeczywistego SSH między hostami, niezależnych secret stores,
+role-local age/Git wykonania, trwałej konfiguracji mount po restarcie ani
+publicznego API. Development 2026-12-07: head 4aab72bedd0cb840c4352ad26309cb11ec237d4a, CI 47791124969: 9/10 PASS przy kontroli; images w toku. Poprzedni head f3754f35706f6e17b00b92b2f6bd91281f127ea8, CI 47687099895 10/10 PASS. Host-local enrollment tworzy niezależne native X25519 age identity obok Ed25519, w istniejącym root-owned katalogu 0700 poza PVC; atomowy create bez nadpisania, prywatny plik 0600. Podpis alokacji i istniejący watermarked accountEnrollment wiążą publiczny ageRecipient; witness wymaga dwóch różnych odbiorców. Role-local bootstrap sprawdza własny klucz age i dokładną parę z enrollmentu przed zapisem, odbiorca sprawdza podpisany rekord przed publikacją refów; pre-writer target sprawdza lokalny age key. Testy real age/LVM, Git/age/mTLS i etcd PASS. Brak nowego magazynu, serwisu, stałych kopii, zmiany ceny lub kluczy E2EE użytkownika. Dawny development enrollment bez ageRecipient nie spełnia nowego kontraktu; nie resetuj rzeczywistych enrollmentów. Nadal brak pełnego hostowego wykonania Git/age na finalnych mountach, trwałego mountu, rzeczywistej instalacji SSH, niezależnego backup/rotation oraz publicznego API/routingu i AppDb removal. Żadna bramka etapu 2 nie jest zamknięta.
+
+
+**Development 2026-12-07 — zintegrowany pre-writer bootstrap na finalnych mountach:** poprzedni exact head bdefe2a3a393b5eeb3a76b99ac8f8fd40aba894a [CI 47792586297](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/47792586297) 10/10 PASS; 4aab72be CI 47791124969 9 PASS, images cancelled. Host-local Ed25519 i niezależne age X25519 w root-owned key root poza PVC, przypięte publiczne recipienty w podpisanym accountEnrollment. Nowy kod łączy istniejący allocator/enrollment, role-local bootstrap_source/target, wspólny locked_role (native binding, CRI, host lock i FD/flock), istniejący recovery_source HTTPS/mTLS i witness anchor/accountWatermark. Po enrollment brak LV blokuje zamiast tworzyć nowy; istniejący LV może zostać ponownie zamontowany bez formatowania. Sync używa tylko własnego klucza, utrzymuje blokadę podczas krótkotrwałego eksportu upload-pack; History pobiera dokładny commit i odszyfrowuje swoim kluczem. Eksport bootstrapu z RW mount jest chroniony guardem i brakiem writerów, nie jest fizycznym RO fencingiem recovery. Koordynator zamyka sesję źródła, przekazuje dwa podpisane dowody do istniejącego anchor i sprawdza aktualny podpisany watermark i bound alias; activationAllowed=false, routingAllowed=false. Retry po już zatwierdzonym anchor blokuje do czasu read-and-compare zamiast fałszywego ACK. Certyfikat hosta ma osobny scope tylko status/alias-status. Dodano regresje real loop-LVM Git/age source, real restricted OpenSSH (fixture forced command), real Git/age/mTLS z koordynatorem (fixture SSH), scope mTLS. Wyniki nowego exact-head CI nieznane przy commicie; sprawdź je. To jeszcze nie pełne E2E dwóch niezależnych hostów, produkcyjna instalacja SSH, trwały mount po restarcie, niezależne backup/rotation sekretów, hostowy pre-writer update/read, publiczne register/verify/resend/login, routing, live account operations ani usunięcie AppDb/accounts.sqlite. Żadna bramka etapu 2 nie jest zamknięta. Bez nowej stałej usługi, magazynu, kopii, płatnych zasobów ani zmiany cen.
+
+### Diagnostyka hostowego bootstrapu konta (development)
+
+W istniejącym prywatnym poleceniu account_host dodaj --bootstrap-inventory z root-owned JSON: role mają witnessPublic, configPublic, tlsCert, tlsKey, tlsCa; Sync dodatkowo configSigning, routingKey, bind oraz targetFingerprint (SHA-256 DER certyfikatu History). Ścieżki bez symlinków, root-owned katalogi bez zapisu group/other; prywatne pliki 0600, key root 0700 poza PVC. Przypnij niezależne certyfikaty hostów w witness przez --account-host-fingerprint. Nie używaj certyfikatu coordinator na hoście. Oddzielny klucz SSH każdej roli, pin known_hosts, authorized_keys z restrict,command="/usr/local/sbin/gtmd-account-host"; wrapper root-owned wywołuje wyłącznie account_host z ustalonymi ścieżkami/inventory, bez przekazywania argumentów klienta. Zweryfikuj sshd -t i brak interaktywnej powłoki, forwarding i alternatywnej komendy; nie osłabiaj innych zasad SSH. Wciąż trzeba wdrożyć i zweryfikować konfigurację na obu hostach.
+
+Koordynator: dotychczasowe argumenty --apply-development-enrollment plus --bootstrap-request-stdin --witness-public /etc/gtmd/witness.pub; stdin to zamknięty JSON technical/account z zaufanego producenta, tylko dane syntetyczne. Nie przekazuj sekretów w argv, logach lub zmiennych środowiskowych. Sync przekazuje proof i czeka na EOF; History odbiera wyłącznie proof, używa własnego age/Ed25519 i mTLS, koordynator zatwierdza anchor po zamknięciu źródła. Nie uruchamiaj writerów. account_enrolled_lv_missing / account_enrolled_binding_mismatch: porównaj podpisane accountEnrollment z native PV/PVC, VG/LV UUID i mountinfo; nie twórz zastępczego LV. account_source_command_failed: sprawdź przypięty host key, restricted command, certyfikaty, mount/CRI i timeout, nie omijaj guardów. account_already_anchored_read_required / account_bootstrap_outcome_uncertain: read-only witness status, porównaj anchor i watermark oraz oba refy; nie resetuj, nie zwalniaj aliasu. Brak gotowej obsługi ACK po już zatwierdzonej operacji. Nie myl ponownego mount na żądanie z trwałą konfiguracją po restarcie.
+
+
+**Błąd IO hosta:** `host_account_host_io_failed_<moduł>_l<linia>_<kategoria>`
+w logu prywatnego koordynatora oznacza nieudane wywołanie IO. Numer linii
+dotyczy dokładnego commitu używanego przez host; sprawdź wskazany plik w
+`server/integrity` albo `server/storage-controller` na tym commicie.
+Kategoria `enoent` wskazuje brak pliku/urządzenia, `eacces`/`eperm`
+odmowę uprawnień, `timeout`/`etimedout` przekroczony czas, `tls`
+problem TLS; nie traktuj ich jako dowodu, że wolumen jest pusty albo
+adres wolny. `unknown` wymaga kontroli wskazanego wywołania. Kod nie
+zawiera ścieżek, sekretów, treści wyjątku ani rekordu konta. Dla błędu
+w klientach Kube/witness sprawdź niezależnie dostępność, zaufany CA,
+scope i odczyt tylko z bieżącego endpointu; dla LVM/mount porównaj
+pinned PV/PVC/VG/LV oraz mountinfo zgodnie z powyższymi krokami.
+Nie naprawiaj przez zmianę zaufania, reset, formatowanie czy zwolnienie
+aliasu. CI 48253146779 nadal FAIL przed SMTP mimo targeted vgmknodes,
+więc brak linku nie jest potwierdzoną przyczyną.
+
+### Committed pre-writer account read / uncertain bootstrap ACK
+
+The existing pinned private host SSH command accepts `{"tenant":"<UUID>","alias":"<opaque alias>","action":"read"}` via the coordinator. Do not run interactively or log stdout: it contains the decrypted account and technical snapshot (not replica private keys). The coordinator compares both records and the signed watermark before returning success. `account_bound_claims_missing`, `account_read_state_changed`, `config_account_watermark_mismatch` or `account_bootstrap_retry_conflict` mean stop and inspect status, exact Git refs, native PVC/LV identity and enrolled public recipients; never recreate a missing volume, reset keys, or release an alias to retry. Reproduce in CI using `tests/integration/tenant-config.py`, `tests/integration/local-lvm-fence-real.py` and `tests/integration/account-allocator-kind.py`.
+
+
+### Private pre-writer account update
+
+The existing coordinator accepts `--update-request-stdin` with closed JSON `expectedVersion`, `previousDigest`, `technical`, `account` from the trusted process only. Do not pass snapshot data in shell arguments, write it to logs or create a third copy. A matching signed challenge permits only the same next candidate; a different request returns `config_update_retry_conflict`/`config_version_conflict`. Retry the identical request after an uncertain ACK. Inspect the signed witness status, exact refs and enrolled public recipients; stop on mismatch, do not reset Git or release the alias. This is not live writer admission or routing. Reproduce in `tests/integration/tenant-config.py`.
+
+
+### Instalacja restricted SSH na każdym hoście roli (development)
+
+Użyj istniejącego OpenSSH, nie kolejnego demona. Z zaufanego wydania
+zainstaluj katalogi `server/integrity` i `server/storage-controller` pod
+root-owned `/opt/gtmd` (bez zapisu group/other, bez symlinków). Na każdym
+hoście osobno przygotuj `/etc/gtmd/account-host` i `keys` (root:root 0700).
+Umieść tam storage.json, pool.json, bootstrap.json, authority.pem,
+kube.ca, kube.token, witness.ca, witness.crt, witness.key; prywatne
+pliki 0600. Nie kopiuj kluczy repliki drugiej roli. Bootstrap JSON
+pozostaje zgodny z poprzednią sekcją. Wygeneruj **odrębny** klucz
+transportowy coordinator dla każdego hosta i przekaż wyłącznie publiczny
+klucz, np. coordinator.pub. W zaufanej sesji root:
+
+```sh
+python3 /opt/gtmd/server/integrity/account_ssh_install.py \
+  --config-root /etc/gtmd/account-host --code-root /opt/gtmd \
+  --coordinator-public-key /etc/gtmd/account-host/coordinator.pub \
+  --kube-endpoint "$KUBE_ENDPOINT" --witness-endpoint "$WITNESS_ENDPOINT" \
+  --cri-socket /run/containerd/containerd.sock
+```
+
+Instalator zapisuje atomowo wyłącznie gtmd-account-host (0700) i
+authorized_keys (0600) w katalogu config-root. Nie edytuje sshd_config,
+nie tworzy kluczy i nie restartuje sshd. Na dedykowanym hoście, zachowując
+osobny dostęp operatora przez konto non-root + sudo, skonfiguruj istniejący
+sshd (przykład dla Match User root, sprawdź kolejność Match/Include):
+
+```text
+Match User root
+    AuthorizedKeysFile /etc/gtmd/account-host/authorized_keys
+    AuthorizedKeysCommand none
+    PermitRootLogin forced-commands-only
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    PermitTTY no
+    DisableForwarding yes
+    PermitUserEnvironment no
+    PermitUserRC no
+```
+
+Nie akceptuj dowolnych zmiennych środowiska przez AcceptEnv (tylko
+niezbędne locale). Nie umieszczaj tego samego transportowego klucza
+w innych authorized_keys, CA lub kontach. Przed przeładowaniem zachowaj
+niezależną sesję operatora i sprawdź `sshd -t` oraz
+`sshd -T -C user=root,host=COORDINATOR,addr=COORDINATOR_IP` dla każdej
+dozwolonej lokalizacji coordinator. Sprawdź dokładny AuthorizedKeysFile,
+brak alternatywnego AuthorizedKeysCommand, root forced-commands-only,
+brak forwarding/PTY i haseł. Dopiero wtedy przeładuj istniejący sshd
+zgodnie z dystrybucją. Przypnij rzeczywisty host key niezależnym kanałem
+w known_hosts coordinator. Testuj brak zdalnej komendy (np. echo),
+forwardingu i logowania obcym kluczem, potem normalną prywatną operację
+przez account_coordinator. Nie loguj snapshotu ze stdout.
+
+Rotacja **wyłącznie klucza transportowego SSH**: przygotuj nowy klucz
+coordinator i publiczny plik na właściwym hoście. Wstrzymaj operacje
+na tej roli, uruchom identyczne polecenie instalatora z nowym
+--coordinator-public-key i --previous-public-key wskazującym stary
+publiczny klucz. Zmiana jest atomowa, retry identycznej rotacji bezpieczny.
+Zmień przypiętą tożsamość coordinator dla tej jednej roli, sprawdź
+odmowę starego i poprawność nowego klucza. Nie zmieniaj jednocześnie obu
+ról. Istniejące sesje SSH nie są zamykane przez rotację pliku; przed
+wznowieniem sprawdź zakończenie sesji i rozstrzygnij niepewne ACK przez
+dotychczasowy witness/Git read-and-compare. W razie konfliktu nie
+nadpisuj wrappera ani klucza w ciemno: porównaj bezpieczne publiczne
+fingerprinty i ustal faktyczny stan. Zmiana transportu nie jest rotacją
+age, Ed25519 replica, mTLS ani globalnych sekretów; te nadal wymagają
+niezależnej ścieżki odzyskania i zweryfikowanej zmiany trust.
+
+Test: `sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/account-ssh.py`
+wyłącznie na disposable runnerze CI. Używa realnego sshd i instalatora,
+ale fixture account_host zamiast rzeczywistych dwóch niezależnych hostów.
+
+
+### Niezależna kopia i odzyskiwanie lokalnych tożsamości repliki (development)
+
+Tylko zaufany root na **tym samym** enrolled hoście, bez writerów, z
+zatwierdzonym snapshotem i dokładnym PVC/node/LV. Nie jest to procedura
+replacement ani zmiany trust. Wygeneruj dwa niezależne publiczne
+odbiorniki age dla kopii **tej roli**, nie używaj recipientów żadnej
+repliki. Prywatne recovery identities pozostają niezależnie dostępne
+po utracie hosta, nie przechowuj ich na PVC ani w coordinator. Nie
+łącz kluczy obu ról w jednym produkcyjnym procesie lub pakiecie.
+Przygotuj root-owned katalog kopii 0700 poza wolumenem i key root.
+
+W osobnej lokalnej sesji root użyj **tych samych stałych argumentów**
+account_host.py co w zainstalowanym wrapperze (inventory, pool,
+bootstrap-inventory, role-local key root, witness/kube/CRI,
+--apply-development-enrollment --prepare-development-volumes).
+Dodatkowe flagi lokalnego eksportu:
+```text
+--backup-role-identities /root/role-backup/tenant-identities.age
+--backup-recipient AGE_RECIPIENT_A --backup-recipient AGE_RECIPIENT_B
+```
+Na stdin podaj dokładnie `{"tenant":"gtm-<UUID>","alias":"e-<HMAC>"}`
+z prywatnego źródła operatora, bez action. Wrapper SSH nie przyjmuje
+dodatkowych argumentów. Nie wypisuj snapshotu ani kluczy. Eksport wymaga
+aktualnego podpisanego anchor/watermark, prawidłowych lokalnych kluczy,
+odczytu Git i braku writerów; zapisuje ciphertext bez nadpisywania.
+Przenieś wyłącznie ciphertext do dwóch niezależnych, odpowiednio
+chronionych lokalizacji. Zweryfikuj odczyt niezależnie z obu odbiorców
+w kontrolowanym środowisku testowym, bez drukowania plaintext.
+
+Odzyskiwanie brakującego klucza na tym samym enrolled hoście:
+```text
+--restore-role-identities /root/role-backup/tenant-identities.age
+--recovery-identity /root/offline-restore/role-recovery.age
+```
+Te same stałe argumenty i stdin. Recovery identity root-owned 0600,
+poza tenant PVC; udostępnij wyłącznie na czas odzyskiwania. Odtwórz
+tylko na dotychczasowym, zweryfikowanym węźle i wolumenie, nie uruchamiaj
+drugiego hosta z tym samym kluczem. Restore sprawdza binding pakietu,
+oba publiczne fingerprinty/recipienty, brak writerów, exact Git i
+signed accountWatermark; istniejących kluczy nigdy nie nadpisuje.
+Jeśli po awarii opublikowano tylko jeden klucz, retry dopisze wyłącznie
+brakujący po pełnej weryfikacji. Jeśli istnieje link/pozostałość
+staging lub klucz nie pasuje, zatrzymaj i diagnozuj w trybie read-only;
+nie usuwaj istniejących kluczy w ciemno. Po sukcesie wykonaj zwykły
+prywatny dual read-and-compare przez coordinator. Nie używaj procedury
+do aktywacji writerów, zmiany role identity lub przy utracie PVC/node.
+Nie zapewnia jeszcze backupu authority, mTLS, routing/signing/globalnych
+sekretów ani kryptograficznej rotacji kluczy; te pozostają obowiązkowe.
+
+Test: real native LVM/Git/age w `tests/integration/local-lvm-fence-real.py`
+na disposable runnerze, syntetyczny witness/druga rola. Próby obcego
+role/key, duplikacji pliku, aktywnego CRI i brakującego klucza oraz
+odzyskanie przez oba recovery recipients; nie jest to dowód niezależności
+rzeczywistych magazynów sekretów.
+
+
+### Mount po restarcie hosta — committed pre-writer (development)
+
+Nie używaj automatycznego RW fstab/automount dla tenant LV: mount
+bez bieżącego witness i natywnego bindingu mógłby ominąć fencing.
+Trwałe root-owned pool.json (slot PV UID → mount/VG UID) i istniejące
+native PV/PVC/LV tags oraz ext4 UUID są wystarczającym źródłem ścieżki.
+Opcjonalny jednorazowy boot pass `--restore-committed-mounts` w tym
+samym account_host.py, bez danych na stdin, odczytuje pinned native PV,
+pomija niescalone rezerwacje, aktywnych writerów, challenge, repair i
+handoff. Używa dokładnie tego samego read_role, guard i existing-only
+prepare_volume; nie formatuje ani nie tworzy brakującego LV. Odtwarza
+mount oraz weryfikuje signed Git/age/watermark, wypisuje tylko liczniki
+verified/skipped i activationAllowed=false. Operacja jest wyłącznie
+lokalna, niedostępna przez zainstalowany forced SSH command.
+
+Na zaufanym hoście z działającą konfiguracją poprzednich sekcji,
+przygotuj root-owned `/etc/gtmd/account-host/boot.env` (0600):
+```text
+GTM_KUBE_ENDPOINT=https://kube.example
+GTM_WITNESS_ENDPOINT=https://witness.example
+GTM_CRI_SOCKET=/run/containerd/containerd.sock
+```
+Zainstaluj **opcjonalnie**, tylko w izolowanym dev, dostarczoną jednostkę
+`infrastructure/storage-health/gtmd-account-mounts.service`:
+```sh
+install -m 0644 /opt/gtmd/infrastructure/storage-health/gtmd-account-mounts.service /etc/systemd/system/
+systemd-analyze verify /etc/systemd/system/gtmd-account-mounts.service
+systemctl daemon-reload
+systemctl start gtmd-account-mounts.service
+systemctl status gtmd-account-mounts.service
+journalctl -u gtmd-account-mounts.service --no-pager
+# Dopiero po sprawdzeniu konfiguracji i testów izolowanego hosta:
+systemctl enable gtmd-account-mounts.service
+```
+Zakłada istniejący gtmd-disk-report.service, świeży health report,
+działające Kube/CRI/witness i prawdziwą przestrzeń mountów hosta.
+Nie włączaj PrivateTmp, ProtectSystem ani innej izolacji tworzącej
+oddzielny mount namespace. To oneshot, nie resident service; nie
+ponawia operacji w pętli. Błąd blokuje kolejne operacje w tym przebiegu;
+po diagnozie uruchom ponownie. Zweryfikowany count nie jest writer
+permit. Przy braku LV, błędzie bindingu, stale health albo kluczach
+nie twórz wolumenu od nowa i nie zdejmuj fencing. Sprawdź PV/PVC/LV,
+`findmnt`, `lvs`, signed status, native CRI, klucze i read-and-compare
+w obu rolach. Zwykła późniejsza operacja SSH nadal korzysta z tej samej
+lazy remount ścieżki. Automatyczna live-writer admission po restarcie,
+rzeczywisty reboot i niezależne hosty wymagają dalszych testów.
+
+### Public auth API — Git pre-writer only (development)
+
+Do not enable on production ingress or with real customer data. Use the same
+two installed host roles, fixed static pool and private mTLS witness as
+above; no SQLite, autoscaling, paid provisioning or writer activation.
+The existing ControlPlane image includes root-owned Python coordinator tools
+in /opt/gtmd-account, OpenSSH and OpenSSL. Run the existing image on an
+isolated test network with ASPNETCORE_ENVIRONMENT=Development and
+GTM_GIT_ACCOUNT_CONFIG pointing to a trusted regular file, separate test JWT
+secret, and isolated verification SMTP/HTTPS URL (see EmailVerificationService).
+Do not reuse the preview or production JWT secret. Do not log request URLs,
+bodies, coordinator stdout or verification links, including at the ingress.
+
+Example configuration shape, with placeholders (not real credentials):
+```json
+{
+  "inventory": "/etc/gtmd/account-api/storage.json",
+  "coordinatorInventory": "/etc/gtmd/account-api/hosts.json",
+  "kubeEndpoint": "https://kube.example.test",
+  "kubeCa": "/etc/gtmd/account-api/kube-ca.pem",
+  "kubeToken": "/etc/gtmd/account-api/kube-token",
+  "witnessEndpoint": "https://witness.example.test",
+  "witnessCa": "/etc/gtmd/account-api/witness-ca.pem",
+  "aliasCert": "/etc/gtmd/account-api/alias.crt",
+  "aliasKey": "/etc/gtmd/account-api/alias.key",
+  "coordinatorCert": "/etc/gtmd/account-api/coordinator.crt",
+  "coordinatorKey": "/etc/gtmd/account-api/coordinator.key",
+  "witnessPublic": "/etc/gtmd/account-api/witness.pub",
+  "routingKey": "/etc/gtmd/account-api/routing.key",
+  "registrationEmails": ["fixture@example.test"]
+}
+```
+Use the existing storage and coordinator inventory schemas. The routing key
+must be the same raw HMAC key pinned on the Sync host, not a hex encoding
+unless both were explicitly configured with those bytes. Separate alias
+and coordinator scope keys, Kubernetes allocator token, pinned witness
+public key and independent SSH identities; do not mount either replica
+private age or Ed25519 key in ControlPlane. Files must be regular,
+non-symlink absolute paths, owned by root or the process UID, no group/other
+write permission in ancestors; private files (including config) mode 0600,
+readable by the process UID. A default projected Kubernetes Secret symlink
+does not satisfy this contract. Arrange verified regular read-only mounts
+in the isolated test setup. Do not broaden file modes or bypass trust_file.
+Use the exact existing least-privilege allocator RBAC and static admission
+policies. Allowlist max 20 synthetic addresses, ideally one for a test.
+It is a temporary fixture cost control, not a product registration rule.
+
+Expose only through isolated direct test access: /healthz returns alive;
+ /readyz intentionally 503 (pre_writer_only), so do not mark it ready in a
+live Service or bypass readiness. Use existing register, verify-email,
+resend-verification, login and /api/account endpoints with the test
+mailbox, not the private Python CLI. After a successful registration verify
+both final refs and the signed bound alias/accountWatermark version 1;
+resend or verify increments version only after two scan proofs. The
+verification email is sent after the committed snapshot, never before.
+A verified account still returns CanWrite=false and pre_writer; /api/tenant,
+billing, SMTP and admin endpoints are not mapped. No tenant activation.
+A pending allocation, version conflict, lost SSH/anchor ACK or unavailable
+witness returns HTTP 503; absence never follows from transport failure.
+Check the stable coordinator reason in ControlPlane logs (no decrypted
+snapshot); compare alias status, tenant UUID, exact current anchor and
+accountWatermark, PV/PVC/LV and both role host guards using prior sections.
+Never log the private stdin/stdout payload. Do not reset keys or refs, release
+expired alias, delete volumes or re-run registration under a new UUID on
+ambiguity. After committed registration but failed SMTP, use resend after
+the existing ten-minute cooldown. For a pending alias with enrolled trust
+and a signed bootstrap candidate, retry login or resend in the isolated
+test API; a repeated registration can finish the original signed candidate
+but returns conflict, never a new token. For a bound account with an
+interrupted update, retry lookup/login/account; the coordinator requests
+only the existing signed candidate from Sync, sends its proof to History
+and commits the same two-proof anchor before dual read. A new request's
+credentials are never used to recreate the lost candidate. A bound
+challenge may be renewed; an expired unbound alias remains blocked.
+For a bound account with no published candidate, lookup may read the OLD
+committed snapshot only after both hosts independently verify the exact
+anchored refs and watermark under the signed account challenge (renewed if
+expired). This does not acknowledge the interrupted mutation; a subsequent
+auth update can proceed using that challenge. A divergent host still blocks.
+If logs report account_resume_candidate_missing or account_api_pending_reconciliation,
+inspect existing witness challenge/enrollment and exact refs on both hosts.
+Do not reset, create an alternate UUID, extend/release the alias or manually
+publish a candidate. Missing, dirty or partially initialized bootstrap
+candidates still need a separately verified recovery procedure. No
+automatic SMTP delivery of a lost plaintext token; resend after cooldown.
+This is development-only; repeated recovery has a cost and distributed
+abuse/cost admission and real two-host HTTP/SMTP tests remain required.
+
+Reproduce contract and native bridge tests:
+```sh
+dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj
+python3 tests/integration/tenant-config.py
+```
+The second requires Git, age, OpenSSL and the existing integration fixture.
+The HTTP test uses a coordinator contract fixture, the Git/age test uses
+real Git/age/mTLS with fixture SSH/allocation, not a complete two-host HTTP
+and SMTP test. Production registration abuse/anti-enumeration, durable
+interrupted-operation reconciliation, routing, live writer admission, full
+business operations and removal of preview AppDb are still required.
+
+### Verification SMTP ACK (Development Git auth)
+
+Po zatwierdzonym register/resend wysyłka STARTTLS ponawia maksymalnie raz
+na nowym połączeniu ten sam link przy niepewnym ACK, błędzie 4xx lub
+12-sekundowym deadline próby. Nie ponawia trwałego odrzucenia ani anulowanego
+żądania. Dwie wiadomości mogą mieć identyczny token; nie jest to exactly-once.
+HTTP 503 po dwóch błędach nie oznacza, że SMTP nie przyjęło wiadomości.
+Sprawdź skrzynkę; link zachowuje ważność, a resend po 10 min tworzy nowy.
+Nie resetuj konta, aliasu, refów, hash tokena ani czasu weryfikacji. Nie loguj
+linku/tokena lub SMTP credentials. Git mode: po utracie procesu użyj resend po 10 min. Nowe tokeny są
+odtwarzalne z osobnego sekretu i zatwierdzonego snapshotu, bez przedłużenia
+ważności. Stare losowe tokeny lub tokeny po zmianie klucza są zastępowane.
+Test: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~EmailVerificationTests"`.
+Test ma również wariant z rzeczywistym TCP/STARTTLS, AUTH LOGIN i MIME DATA
+na loopback: serwer zamyka połączenie po przyjęciu DATA bez finalnego 250.
+Warianty obejmują utratę jednego i obu ACK; normalny SmtpClient, konto fixture.
+Certyfikat jednorazowy przypięty wyłącznie w teście, kontrola hosta pozostaje.
+Przy błędzie sprawdź etap EHLO/STARTTLS/AUTH/DATA i kod HTTP, bez wypisywania
+MIME, tokena, hasła lub klucza. CI nowego head oczekuje. Poprzedni 6d4db59
+CI 48049490700 10/10 PASS. Pełne E2E HTTP → dwa niezależne hosty Git/age → STARTTLS pozostaje otwarte.
+
+
+### Klucz odzyskiwania wysyłki weryfikacyjnej (Git Development)
+
+W każdej instancji ControlPlane w trybie `GTM_GIT_ACCOUNT_CONFIG` ustaw
+`GTM_VERIFICATION_TOKEN_KEY` na ten sam niezależny sekret 32 bajtów w base64.
+Wygeneruj raz przez `openssl rand -base64 32` bez zapisywania wyniku do logów,
+repozytorium lub IaC state; przenieś przez zatwierdzone niezależne secret stores.
+Nie używaj sekretu JWT, routing ani klucza użytkownika. Przy braku/błędnej
+wartości API odmawia startu. Po utracie procesu nie resetuj konta ani refów:
+po cooldown ponów resend, zweryfikuj wynik HTTP i wersję/watermark obu Git.
+Przy zmianie sekretu stary hash nadal umożliwia użycie już dostarczonego linku;
+ponowienie po cooldown zastępuje nieodtwarzalny token. Incydent kompromitacji
+wymaga odrębnej procedury unieważnienia aktywnych tokenów i rotacji; nie uznawaj
+samej zmiany klucza za unieważnienie. Nie wypisuj sekretu, tokena, hasha ani
+odszyfrowanego konta. Reproduce: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter "FullyQualifiedName~GitAccountAuthModeTests|FullyQualifiedName~AccountGitSnapshotTests"` i `python3 tests/integration/tenant-config.py`.
+
+
+### Distributed auth admission (Git Development)
+
+Before create or lookup-email the coordinator calls auth-admit through the existing alias mTLS scope. HTTP 429 means rolling budget exhausted; 503 means unavailable or uncertain, not an absent account. Inspect the signed auth-admission record with the existing read-only witness diagnostics. Limits are development ceilings, not production sizing. The direct peer may be a proxy. Reproduce with tests/integration/witness-etcd.sh, witness-api.py, tenant-config.py and GitAccountAuthModeTests. Exact-head CI pending.
+
+Development integration fix: Git upload-pack rejects a UID-1000 bare repository when the restricted root host starts it (reproduced with real local Git; explicit --git-dir rev-parse succeeded, unscoped upload-pack failed). The existing guarded source now supplies command-scoped safe.directory for only the canonical path already validated by its guard; no wildcard or global setting. ControlPlane image also guarantees a passwd/group entry for UID/GID 1000, required by native OpenSSH, without switching to root. Full integration CI remains required.
+
+
+### Development HTTP E2E: strict TLS (2026-12-09)
+
+Exact-head [CI 48349633347](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/48349633347) (`5fc1c0cb0759c4379b113f04fdc7c91d82b18e3c`): 7/10 PASS, 1 FAIL, 2 running at inspection; native LVM/restricted SSH and safety passed. Integrated HTTP fails before SMTP with `host_account_host_io_failed_witness_client_l35_tls` (zero DATA), pinpointing witness HTTPS, not LVM. Reproduced the exact fixture certificate generation with local Python 3.13/OpenSSL 3.5: strict mTLS rejects the disposable CA with X.509 verification error 92 (missing CA keyUsage); adding critical keyCertSign/cRLSign makes the actual TLS 1.3 handshake succeed. The CI fixture now explicitly generates CA constraints/keyUsage/SKI and leaf constraints/usage/SKI/AKI, and preflights every leaf with OpenSSL strict purpose and server IP checks. No change to real trust, hostname verification, TLS minimum or HTTP/SMTP assertions; this is a reproduced fixture defect, exact CI confirmation still required. No pricing, product requirements, resources or gate closure.
+
+For this fixture, `openssl verify -x509_strict -purpose sslserver -verify_ip 127.0.0.1 -CAfile ca.crt witness.crt` and the corresponding `-purpose sslclient` check diagnose missing CA/leaf extensions before starting the HTTP flow. Inspect only disposable certificates; never disable verification or log private keys.
+
+Exact-head [CI 48351017698](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/48351017698) (`e8ea5b2757899db065550e44beff6d48b8c1337a`) completed **10/10 PASS**. The storage-controller-kind job explicitly passed `account-http-e2e.py`: two real API processes, restricted SSH, separate native LVM/mount namespaces, dual Git/age, witness mTLS/quorum, actual STARTTLS with both DATA ACKs lost, real cooldown and API restart, same-link recovery, verification/login and existing-only remount following History outage. No SQLite or writers. One disposable runner/kernel, not independent cloud providers or live failover.
+
+Development pre-writer account operation (commit `e6496f78083e2018cd016a95c05ad8addf31ac8f`): authenticated `GET /api/tenant` returns Pending with no device or route, after verified dual account read. `POST /api/account/password` requires verified email, current password, bounded new password (12–1024 characters), existing distributed per-source/per-alias admission and exact dual Git version/digest CAS. The private coordinator permits only passwordHash in this operation; verification updates still cannot change it. JWTs carry a domain-separated HMAC credential stamp (no password/hash disclosure), validated against the current committed snapshot for every Git-mode authenticated route, including the password operation. Old sessions, including legacy tokens without the stamp, require login; preview mode does not enforce the stamp. No claim of cancelling requests already in flight; no user E2EE keys changed. The new session is returned only after dual ACK. Same candidate retry and recovery use the existing path. Added HTTP and native Git regression cases, including lost target ACK, unrelated-field rejection, cross-API stale JWT denial and old/new password login. New exact-head CI required. This is not live writer admission, routing publication or full account migration. No new service, permanent replica, database, paid resource, price or trust boundary; per-request authenticated dual read is retained and password change adds the existing quorum admission and dual update.
+
+Reproduction: `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter FullyQualifiedName~GitAccountAuthModeTests`, `python3 tests/integration/tenant-config.py`, and existing storage-controller-kind CI account-http-e2e.py. On 401 use current credentials to log in; on 429 respect auth admission; on 503 do not treat password change as confirmed or reset refs. Inspect safe coordinator rejection reason and signed witness version/digest and both refs using the existing read-only procedures. If an ACK was lost after commit, new credentials may work; old sessions must not authorize. Never log passwords, hashes, JWTs or decrypted snapshots.
+
+### Pre-writer account: local native History preparation (development)
+
+Development-only native History preparation: an explicit local root-only account_host --prepare-history-image sha256:<local image ID> reuses the enrolled final LVM mount and committed pre-writer account guard, requires verified email and empty main, bounds the bootstrap repository to 4 MiB and requires 32 MiB free, then runs the existing native Gitea metadata rebuild in a one-shot network-none Podman container with read-only source and dedicated temporary staging on the same History PVC. It verifies exact refs, Gitea permissions including denied reader push, clean SQLite technical metadata, original mount identities and unchanged committed account. The authoritative bare repository is untouched. No new permanent service, data replica or price change. A repeated/partial stage blocks rather than overwriting. No promotion, startup path migration, Sync checkpoint, writer admission, routing or activation is authorized. Exact-head CI 48414731061 (25db1dbacb00e48ae0c0dfb37ec80423736ca44b) completed 9/10 PASS; storage-controller-kind failed during native Gitea preparation after successful earlier HTTP phases. The original generic error did not establish the cause. The same one-shot invocation now uses explicit writable temporary HOME on its otherwise read-only container filesystem; Podman exit 125/126/127 and bounded native source-line/category diagnostics distinguish runtime and preparation failures without printing credentials or raw output. A fast real Podman empty-main regression runs before the long integrated HTTP test, using the same invocation; the original E2E assertions remain unchanged. Exact-head CI 48483761571 (ab42a7b438c9a989fdd3ed13e18b1c6813cc4458) completed 8/10 PASS: storage-controller-kind failed in the fast native History preflight at history_metadata_rebuild.py line 156 (child.send_signal(SIGTERM)); cleanup could have masked an earlier failure. The HOME change alone did not resolve it. The images job independently failed on a real HTTP pairing request with RegexMatchTimeoutException in SyncthingTenantApi.ValidId. The existing Gitea rebuild now requests native authenticated manager shutdown using its explicit isolated loopback URL and requires the actual child to exit successfully before offline Git/SQLite verification; failed-stage process cleanup cannot replace the original exception, and a bounded allowlist of errno names distinguishes native IO failures. No new privileges or network access. The existing pairing validator now checks the exact 63-character ASCII format in fixed work without regex or timeout; new unit regression covers malformed groups, separators, Unicode and trailing newline. Exact-head CI 48502940567 (071f8fca4035d5d156c32d764d8f1fb70178340b) completed 9/10 PASS: images (including pairing), .NET and the fast native Gitea preflight passed. The integrated HTTP test reached native History preparation but failed with account_history_image_or_role_invalid: the fixture reused the image variable for a loopback disk Path and passed that path instead of the pinned Podman image ID. The fixture now uses distinct history_image_id and disk_image names and validates the image ID before preflight. Existing native production validation and E2E assertions are unchanged. Re-run the exact-head storage-controller-kind job; the original earlier Gitea failure is not conclusively diagnosed and the final-volume preparation has not yet passed. No change to product requirements or cost. No gate closed, no admission or routing change, no extra service, data copy or price change. Development paired pre-writer allocation: the existing Sync host authority now signs schema 2 with livePvcUid when sync-live is allocated. The witness rejects a missing, invalid or colliding second UID in schema 2, the coordinator compares it with the native binder and the guarded host checks it again on subsequent operations. Schema 1 remains pre-writer-only for single-volume development fixtures; it cannot establish a strict Sync handoff. The actual account HTTP E2E now allocates three final PVCs and native LVs (two on the Sync host, one History), verifies signed UIDs and distinct Sync devices, and preserves every earlier assertion. Kind fixture rejects substituted live PVC; real etcd regression rejects collisions with either primary. No workload, new service, permanent replica, price or admission change. Native Sync identity and generation-bound checkpoint remain unimplemented; exact-head CI pending.
+
+Use the existing installed role-local account_host invocation with its trusted inventory, certificates, key root and CRI endpoint, adding `--prepare-history-image sha256:<local image ID>` to the command **locally as root**, not to the restricted SSH wrapper. Pass the same JSON `{"tenant":"gtm-…","alias":"…"}` on stdin. Build the existing `server/history/Dockerfile` locally and inspect the immutable image ID with `sudo podman image inspect --format '{{.Id}}' <local-tag>`; no pull during preparation. `account_history_stage_exists` means preserve and inspect the existing `.gtmd-history-bootstrap` directory on the pinned History mount, never remove it automatically. `account_history_native_preparation_failed` means inspect local Podman availability, pinned image, filesystem capacity and native Gitea diagnostics in the protected staging directory; never copy logs or credentials to public output. Confirm the original refs and current witness still agree before any subsequent operation. Candidate paths inside Gitea configuration/hooks are staging-only and must not be used as live startup state.
+
+For `account_history_podman_exit_125`, `_126` or `_127`, inspect the local installed image/runtime and entrypoint without logging arguments or credentials. For `account_history_native_l<N>_<category>`, locate line N in the exact checked-out history_metadata_rebuild.py; inspect only protected local diagnostics. The generic failure still blocks. Run the existing storage-controller-kind job / account-http-e2e.py in disposable CI; its fast preflight runs the identical Podman command on a synthetic empty Git before the HTTP scenario. Never retry by deleting a real stage or changing the witness.
+
+For `account_history_native_l<N>_io_<errno>`, inspect the exact source line and the fixed errno name; do not infer missing privileges from the old generic `_io`. Preparation uses native `gitea manager shutdown` against the isolated loopback server and requires clean process exit; failed cleanup is not successful preparation. Never relax Podman capabilities, seccomp, network isolation or mount modes to work around this error. For desktop pairing HTTP 500 in the old regex validator, reproduce `dotnet test tests/ControlPlane.Tests/ControlPlane.Tests.csproj --filter FullyQualifiedName~SyncthingTenantApiTests` and the existing images desktop E2E; malformed IDs are rejected before Syncthing access. The accepted format remains eight groups of seven ASCII base32 characters.

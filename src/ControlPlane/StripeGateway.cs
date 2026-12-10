@@ -98,6 +98,74 @@ public sealed class StripeGateway(HttpClient http, IConfiguration config)
         }, ct);
     }
 
+    // The signed event is a notification, not a current subscription snapshot.
+    // Re-read Stripe; never let delayed invoice or subscription events grant or
+    // revoke a different subscription's entitlement.
+    public async Task<StripeSubscription> SubscriptionAsync(string id, CancellationToken ct)
+    {
+        if (!ValidId(id, "sub_")) throw new InvalidOperationException("stripe_subscription_id_invalid");
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            "https://api.stripe.com/v1/subscriptions/" + Uri.EscapeDataString(id) +
+            "?expand%5B%5D=latest_invoice");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Secret);
+        using var response = await http.SendAsync(request, ct);
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException("stripe_subscription_lookup_failed");
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var root = document.RootElement;
+        var customer = String(root, "customer");
+        var status = String(root, "status");
+        var owner = String(Nested(root, "metadata"), "gtm_account_id");
+        if (String(root, "id") != id || !ValidId(customer, "cus_") || string.IsNullOrEmpty(status))
+            throw new InvalidOperationException("stripe_subscription_identity_invalid");
+        Guid? accountId = Guid.TryParse(owner, out var parsed) ? parsed : null;
+
+        string? plan = null;
+        DateTimeOffset? paidUntil = null;
+        var items = Nested(root, "items", "data");
+        // This product sells one unit of exactly one recurring configured plan.
+        // Unknown/ambiguous prices never grant entitlement.
+        if (status == "active" && items.ValueKind == JsonValueKind.Array &&
+            items.GetArrayLength() == 1 && String(Nested(root, "latest_invoice"), "status") == "paid")
+        {
+            var item = items[0];
+            var price = Nested(item, "price");
+            var priceId = String(price, "id");
+            var interval = String(Nested(price, "recurring"), "interval");
+            var amount = Nested(price, "unit_amount");
+            var quantity = Nested(item, "quantity");
+            var intervalCount = Nested(price, "recurring", "interval_count");
+            if (priceId is not null && PlanCatalog.ValidInterval(interval) &&
+                quantity.ValueKind == JsonValueKind.Number && quantity.TryGetInt32(out int units) && units == 1 &&
+                intervalCount.ValueKind == JsonValueKind.Number && intervalCount.TryGetInt32(out int count) && count == 1 &&
+                String(price, "currency") == "usd" &&
+                amount.ValueKind == JsonValueKind.Number && amount.TryGetInt32(out int cents))
+            {
+                var matches = PlanCatalog.Tiers.Values.Where(tier =>
+                {
+                    var prefix = "GTM_STRIPE_PRICE_" + tier.Id.ToUpperInvariant();
+                    var configured = config[prefix + (interval == "year" ? "_YEAR" : "_MONTH")];
+                    if (interval == "month") configured ??= config[prefix];
+                    return priceId == configured && cents == tier.PriceCents(interval!);
+                }).ToArray();
+                if (matches.Length == 1 && PeriodEnd(root) is { } end)
+                {
+                    plan = matches[0].Id;
+                    paidUntil = end;
+                }
+            }
+        }
+        // A Stripe active status without a verified paid invoice and known price
+        // is not a GTMD paid entitlement.
+        return new(id, customer!, accountId, status == "active" && plan is null ? "unverified" : status,
+            plan, paidUntil);
+    }
+
+    public static bool ValidId(string? id, string prefix) =>
+        id is not null && id.Length > prefix.Length && id.Length <= 255 &&
+        id.StartsWith(prefix, StringComparison.Ordinal) &&
+        id.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+
     public bool VerifySignature(string payload, string header, DateTimeOffset now)
     {
         string? secret = config["GTM_STRIPE_WEBHOOK_SECRET"];
@@ -157,8 +225,14 @@ public sealed class StripeGateway(HttpClient http, IConfiguration config)
         {
             var unix = Nested(item, "current_period_end");
             if (unix.ValueKind == JsonValueKind.Number && unix.TryGetInt64(out long value))
-                return DateTimeOffset.FromUnixTimeSeconds(value);
+                {
+                try { return DateTimeOffset.FromUnixTimeSeconds(value); }
+                catch (ArgumentOutOfRangeException) { return null; }
+            }
         }
         return null;
     }
 }
+
+public sealed record StripeSubscription(string Id, string CustomerId, Guid? AccountId,
+    string Status, string? Plan, DateTimeOffset? PaidUntil);
