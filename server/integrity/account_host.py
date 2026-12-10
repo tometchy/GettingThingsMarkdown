@@ -568,7 +568,7 @@ def native_history_candidate(image,source,stage,payload):
         if (isinstance(blocked,dict) and set(blocked)=={"state","reason","activationAllowed"}
                 and blocked["state"]=="blocked" and blocked["activationAllowed"] is False
                 and isinstance(blocked["reason"],str)
-                and re.fullmatch(r"account_history_native_l[1-9][0-9]{0,4}_(?:validation|git|process|timeout|io|other)",blocked["reason"])):
+                and re.fullmatch(r"account_history_native_l[1-9][0-9]{0,4}_(?:validation|git|process|timeout|io(?:_(?:eperm|eacces|enoent|erofs|eio|enospc|einval|esrch))?|other)",blocked["reason"])):
             raise RecoveryError(blocked["reason"])
         raise RecoveryError("account_history_native_preparation_failed")
     require(decode(result.stdout)=={
