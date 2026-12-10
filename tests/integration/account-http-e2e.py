@@ -271,11 +271,12 @@ def main(endpoints):
     assert run("kubectl", "config", "current-context").strip() == b"kind-gtm"
     assert set(run("kind", "get", "nodes", "--name", "gtm").decode().split()) >= {"gtm-worker","gtm-worker2"}
     os.umask(0o077)
-    image=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
-    image="sha256:"+image.removeprefix("sha256:")
+    history_image_id=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
+    history_image_id="sha256:"+history_image_id.removeprefix("sha256:")
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}",history_image_id)
     print("HTTP E2E preflight: same native Gitea preparation with synthetic empty main",flush=True)
     with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
-        native_history_preflight(image,Path(tmp))
+        native_history_preflight(history_image_id,Path(tmp))
     suffix = uuid.uuid4().hex[:8]
     with tempfile.TemporaryDirectory(prefix="gtmd-http-ci-", dir="/run") as tmp, ExitStack() as stack:
         root = Path(tmp)
@@ -353,10 +354,10 @@ def main(endpoints):
             storage["nodes"].append({"name":node_name,"uid":node["uid"],
                 "hostname":node["labels"]["kubernetes.io/hostname"],"cloud":clouds[role],
                 "disks":[{"id":disk_id,"mount":str(pool)}]})
-            image = host/"disk.img"
-            with image.open("wb") as f:
+            disk_image = host/"disk.img"
+            with disk_image.open("wb") as f:
                 f.truncate(256*1024**2)
-            loop = run("losetup","--find","--show",image).decode().strip()
+            loop = run("losetup","--find","--show",disk_image).decode().strip()
             assert re.fullmatch(r"/dev/loop\d+",loop)
             stack.callback(run,"losetup","-d",loop,check=False)
             run("lvm","pvcreate","--yes",loop)
@@ -602,7 +603,7 @@ def main(endpoints):
                   "--kube-endpoint",kc["server"],"--witness-endpoint",witness_url,
                   "--cri-socket",f"/proc/{node_pid}/root/run/containerd/containerd.sock",
                   "--replica-key-root",str(host/"keys"),"--apply-development-enrollment",
-                  "--prepare-development-volumes","--prepare-history-image",image]
+                  "--prepare-development-volumes","--prepare-history-image",history_image_id]
             for flag,name in {"inventory":"storage.json","pool-inventory":"pool.json",
                  "bootstrap-inventory":"bootstrap.json","authority-key":"authority.pem",
                  "kube-ca":"kube.ca","kube-token":"kube.token","witness-ca":"witness.ca",
