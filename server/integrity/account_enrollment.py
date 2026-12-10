@@ -53,10 +53,16 @@ def entries(w, tenant, alias, claims):
     fps.update(x["fingerprint"] for x in w.account_authorities.values())
     for role, p in claims.items():
         authority = w.account_authorities[role]
-        require(isinstance(p, dict) and set(p) == {"schema", "kind", "tenant", "alias", "role",
-                "cloud", "pvcUid", "nodeUid", "publicKeyDer", "sourceUrl", "ageRecipient", "issuedUnix",
-                "emptyBareGit", "writersAbsent"}
-                and type(p["schema"]) is int and p["schema"] == 1
+        require(isinstance(p, dict), "invalid_account_allocation")
+        # Schema 1 remains pre-writer-only for single-volume fixtures.
+        # Schema 2 Sync binds the second, distinct final PVC to the same authority.
+        paired = role == "sync" and p.get("schema") == 2
+        fields = {"schema", "kind", "tenant", "alias", "role",
+                  "cloud", "pvcUid", "nodeUid", "publicKeyDer", "sourceUrl",
+                  "ageRecipient", "issuedUnix", "emptyBareGit", "writersAbsent"}
+        require(set(p) == (fields | {"livePvcUid"} if paired else fields)
+                and type(p["schema"]) is int and p["schema"] == (2 if paired else 1)
+                and (not paired or identifier(p["livePvcUid"]))
                 and p["kind"] == "account_repo_allocation" and p["tenant"] == tenant
                 and p["alias"] == alias and p["role"] == role and p["cloud"] == authority["cloud"]
                 and p["sourceUrl"] == authority["sourceUrlTemplate"].replace("{tenant}", tenant)
@@ -72,11 +78,13 @@ def entries(w, tenant, alias, claims):
         except (ValueError, TypeError):
             require(False, "invalid_account_replica_key")
         fp = hashlib.sha256(der).hexdigest()
-        require(fp not in fps and p["pvcUid"] not in pvcs and p["nodeUid"] not in nodes
+        role_pvcs = {p["pvcUid"], p["livePvcUid"]} if paired else {p["pvcUid"]}
+        require(len(role_pvcs) == (2 if paired else 1) and not role_pvcs & pvcs
+                and fp not in fps and p["nodeUid"] not in nodes
                 and p["ageRecipient"] not in recipients,
                 "account_allocations_not_independent")
         fps.add(fp)
-        pvcs.add(p["pvcUid"])
+        pvcs.update(role_pvcs)
         nodes.add(p["nodeUid"])
         recipients.add(p["ageRecipient"])
         result[role] = {"cloud": p["cloud"], "publicKey": der, "fingerprint": fp,

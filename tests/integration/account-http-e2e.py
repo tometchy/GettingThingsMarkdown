@@ -296,9 +296,9 @@ def main(endpoints):
             ("source","serverAuth"), ("target","clientAuth"), ("smtp","serverAuth"))}
         storage = {"storageClasses":[CLASS], "nodes":[]}
         clouds = dict(zip(ROLES, ("a","b")))
-        requests = {role+"-data":64*1024**2 for role in ROLES}
+        requests = {"sync-data":64*1024**2,"sync-live":64*1024**2,"history-data":64*1024**2}
         cfg = {"storageClass":CLASS,"clouds":clouds,"requests":requests,"hosts":{}}
-        host_info, authority_cfg = {}, {}
+        host_info, authority_cfg, role_mounts = {}, {}, {}
         # The two disposable roles share one kernel/device mapper. Isolate
         # only GTMD's role lock, not native LVM's global lock directory.
         role_lock=Path("/run/lock/gtmd-lvm-fence.lock")
@@ -347,9 +347,6 @@ def main(endpoints):
             write(host/"lock",b"")
             pool = host/"pool"
             pool.mkdir(mode=0o700)
-            pv_name = "ci-http-"+role+"-"+suffix
-            mount = pool/pv_name
-            mount.mkdir(mode=0o700)
             disk_id = str(i+1)*24
             storage["nodes"].append({"name":node_name,"uid":node["uid"],
                 "hostname":node["labels"]["kubernetes.io/hostname"],"cloud":clouds[role],
@@ -365,15 +362,26 @@ def main(endpoints):
             run("lvm","vgcreate",vg,loop)
             stack.callback(run,"lvm","vgremove","-ff","--yes",vg,check=False)
             vg_uuid = run("lvm","vgs","--noheadings","-o","vg_uuid",vg).decode().strip()
-            apply({"apiVersion":"v1","kind":"PersistentVolume",
-                "metadata":{"name":pv_name,"labels":{"gtmd.io/account-pool":"true"},
-                "annotations":{"gtmd.io/node":node_name,"gtmd.io/node-uid":node["uid"],"gtmd.io/disk-id":disk_id}},
-                "spec":{"storageClassName":CLASS,"capacity":{"storage":"64Mi"},"accessModes":["ReadWriteOnce"],
-                "persistentVolumeReclaimPolicy":"Retain","local":{"path":str(mount)},
-                "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
-                    {"key":"kubernetes.io/hostname","operator":"In","values":[node["labels"]["kubernetes.io/hostname"]]}]}]}}}})
-            k("wait","--for=jsonpath={.status.phase}=Available","pv/"+pv_name,"--timeout=60s")
-            pv_uid = obj("get","pv",pv_name)["metadata"]["uid"]
+            slots, mounts = {}, []
+            # Different native LVs on the same Sync host, one History LV.
+            # Best-fit sorts equal-size PVs by name, so data precedes live.
+            for claim in (("sync-data","sync-live") if role=="sync" else ("history-data",)):
+                pv_name = "ci-http-"+claim+"-"+suffix
+                mount = pool/pv_name
+                mount.mkdir(mode=0o700)
+                mounts.append(mount)
+                apply({"apiVersion":"v1","kind":"PersistentVolume",
+                    "metadata":{"name":pv_name,"labels":{"gtmd.io/account-pool":"true"},
+                    "annotations":{"gtmd.io/node":node_name,"gtmd.io/node-uid":node["uid"],"gtmd.io/disk-id":disk_id}},
+                    "spec":{"storageClassName":CLASS,"capacity":{"storage":"64Mi"},"accessModes":["ReadWriteOnce"],
+                    "persistentVolumeReclaimPolicy":"Retain","local":{"path":str(mount)},
+                    "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                        {"key":"kubernetes.io/hostname","operator":"In","values":[node["labels"]["kubernetes.io/hostname"]]}]}]}}}})
+                k("wait","--for=jsonpath={.status.phase}=Available","pv/"+pv_name,"--timeout=60s")
+                pv_uid = obj("get","pv",pv_name)["metadata"]["uid"]
+                slots[pv_uid]={"pvName":pv_name,"mount":str(mount),"vgName":vg,"vgUuid":vg_uuid}
+            role_mounts[role]=mounts
+            mount=mounts[0]
             address = ("127.0.0.1","127.0.0.2")[i]
             # Keep the literal tenant placeholder until registration assigns a UUID.
             url = f"https://{address}:{port(address)}"+"/{tenant}/repo.git"
@@ -383,7 +391,7 @@ def main(endpoints):
             (host/"machine-id").write_text(machine+"\n")
             write(host/"pool.json",{"role":role,"machineId":machine,"nodeName":node_name,"storageClass":CLASS,
                 "clouds":clouds,"requests":requests,"sourceUrlTemplate":url,
-                "slots":{pv_uid:{"pvName":pv_name,"mount":str(mount),"vgName":vg,"vgUuid":vg_uuid}}})
+                "slots":slots})
             for name in ("ssh-host","ssh-client"):
                 run("ssh-keygen","-q","-t","ed25519","-N","","-f",host/name)
             host_info[role] = (host,mount,address,port(address),node_name,node["uid"])
@@ -413,9 +421,10 @@ def main(endpoints):
         api_dir = root/"api"
         api_dir.mkdir(mode=0o700)
         daemons = {}
-        def stop_host(p,m):
+        def stop_host(p,mounts):
             if p.poll() is None:
-                run("nsenter","--mount=/proc/"+str(p.pid)+"/ns/mnt","umount",m,check=False)
+                for m in mounts:
+                    run("nsenter","--mount=/proc/"+str(p.pid)+"/ns/mnt","umount",m,check=False)
                 p.terminate()
                 p.wait(timeout=15)
 
@@ -426,7 +435,7 @@ def main(endpoints):
                 "sh",str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             daemons[role] = daemon
-            stack.callback(stop_host,daemon,mount)
+            stack.callback(stop_host,daemon,role_mounts[role])
             eventually(lambda: listening(address,ssh_port))
         Path("/run/sshd").mkdir(exist_ok=True,mode=0o755)
         for role,(host,mount,address,ssh_port,node_name,node_uid) in host_info.items():
@@ -537,6 +546,17 @@ def main(endpoints):
             assert not account["emailVerified"] and not account["canWrite"]
             tenant = "gtm-"+uuid.UUID(account["id"]).hex
             committed(tenant,1)
+            enrollment=witness.status(tenant)["accountEnrollment"]["allocations"]
+            pvcs={claim:obj("-n",tenant,"get","pvc",claim)["metadata"]["uid"] for claim in requests}
+            assert len(set(pvcs.values()))==3
+            assert enrollment["sync"]["schema"]==2
+            assert enrollment["sync"]["pvcUid"]==pvcs["sync-data"]
+            assert enrollment["sync"]["livePvcUid"]==pvcs["sync-live"]
+            assert enrollment["history"]["pvcUid"]==pvcs["history-data"]
+            sync_devices=[run("nsenter","--mount=/proc/"+str(daemons["sync"].pid)+"/ns/mnt",
+                "findmnt","--noheadings","--output","MAJ:MIN","--mountpoint",m).strip()
+                for m in role_mounts["sync"]]
+            assert all(sync_devices) and len(set(sync_devices))==2
             http(b,"/api/auth/register",409,{**login,"password":secrets.token_hex(20),"plan":"basic"})
             http(b,"/api/auth/resend-verification",200,{"email":EMAIL})
             assert len(smtp.links)==2
@@ -568,7 +588,7 @@ def main(endpoints):
             mount = host_info["history"][1]
             pinned = witness.status(tenant)
             run("nsenter","--mount=/proc/"+str(old.pid)+"/ns/mnt","umount",mount)
-            stop_host(old,mount)
+            stop_host(old,role_mounts["history"])
             health()
             http(b,"/api/account",503,token=final["accessToken"])
             assert witness.status(tenant)==pinned

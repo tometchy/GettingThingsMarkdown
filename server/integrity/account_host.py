@@ -219,6 +219,10 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
                 "tenant":tenant, "alias":alias, "role":role, "cloud":cloud,
                 "pvcUid":volumes[primary]["pvcUid"], "nodeUid":node["uid"],
                 "sourceUrl":cfg["sourceUrl"]}.items()), "account_enrolled_binding_mismatch")
+            live = volumes.get("sync-live")
+            require(claim.get("livePvcUid") == (live["pvcUid"] if live else None)
+                    and (live is None or claim.get("schema") == 2),
+                    "account_enrolled_binding_mismatch")
         for claim, v in volumes.items():
             require(result["bindings"][claim] == {"pvcUid":v["pvcUid"], "pvUid":v["pvUid"],
                     "nodeUid":node["uid"], "cloud":cloud}, "account_host_binding_mismatch")
@@ -283,6 +287,8 @@ def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key
                    "nodeUid":node["uid"], "publicKeyDer":base64.b64encode(replica).decode(),
                    "sourceUrl":cfg["sourceUrl"], "ageRecipient":age_public, "issuedUnix":int(clock()),
                    "emptyBareGit":True, "writersAbsent":True}
+        if "sync-live" in volumes:
+            payload.update(schema=2, livePvcUid=volumes["sync-live"]["pvcUid"])
         proof = sign(payload, authority_key)
         require(check() == observed, "account_host_binding_changed")
         return proof

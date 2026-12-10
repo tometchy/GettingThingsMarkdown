@@ -257,9 +257,11 @@ def main():
                 assert t==tenant and a_value==alias
                 role=host["destination"].split("@")[1].split(".")[0]
                 calls.append(role)
-                return {"payload":{"kind":"account_repo_allocation","tenant":t,"alias":a_value,
-                    "role":role,"emptyBareGit":True,"writersAbsent":True,**b[role+"-data"]},
-                    "signature":"fixture"}
+                claim={"kind":"account_repo_allocation","tenant":t,"alias":a_value,
+                       "role":role,"emptyBareGit":True,"writersAbsent":True,**b[role+"-data"]}
+                if role=="sync":
+                    claim.update(schema=2,livePvcUid=b["sync-live"]["pvcUid"])
+                return {"payload":claim,"signature":"fixture"}
             def wrong(host,t,a_value):
                 proof=remote(host,t,a_value)
                 proof["payload"]["pvcUid"]="wrong"
@@ -268,6 +270,17 @@ def main():
                 try:
                     coordinator.enroll(api,witness,enrollment,cfg,coord_cfg,tenant,alias,remote=wrong)
                     raise AssertionError("incorrect host proof accepted")
+                except RecoveryError as exc:
+                    assert str(exc)=="account_host_proof_binding_mismatch"
+                assert enrollment.state is None and calls==["sync"]
+                calls.clear()
+                def wrong_live(host,t,a_value):
+                    proof=remote(host,t,a_value)
+                    proof["payload"]["livePvcUid"]=b["history-data"]["pvcUid"]
+                    return proof
+                try:
+                    coordinator.enroll(api,witness,enrollment,cfg,coord_cfg,tenant,alias,remote=wrong_live)
+                    raise AssertionError("incorrect live PVC proof accepted")
                 except RecoveryError as exc:
                     assert str(exc)=="account_host_proof_binding_mismatch"
                 assert enrollment.state is None and calls==["sync"]

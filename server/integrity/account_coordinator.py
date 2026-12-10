@@ -184,12 +184,17 @@ def source_session(host, request):
                 proc.wait()
 
 
-def match_claim(claim, role, tenant, alias, binding):
+def match_claim(claim, role, tenant, alias, binding, live_binding=None):
     require(isinstance(claim,dict) and claim.get("kind") == "account_repo_allocation"
             and claim.get("tenant") == tenant and claim.get("alias") == alias
             and claim.get("role") == role and claim.get("emptyBareGit") is True
             and claim.get("writersAbsent") is True
-            and all(claim.get(k) == binding[k] for k in ("cloud","nodeUid","pvcUid")),
+            and all(claim.get(k) == binding[k] for k in ("cloud","nodeUid","pvcUid"))
+            and claim.get("livePvcUid") == (live_binding["pvcUid"] if live_binding else None)
+            and (live_binding is None or (role == "sync" and claim.get("schema") == 2
+                 and live_binding["nodeUid"] == binding["nodeUid"]
+                 and live_binding["cloud"] == binding["cloud"]
+                 and live_binding["pvcUid"] != binding["pvcUid"])),
             "account_host_proof_binding_mismatch")
 
 
@@ -200,7 +205,8 @@ def existing_enrollment(status, tenant, alias, bindings=None):
             and set(e.get("allocations",{})) == set(ROLES), "account_enrollment_conflict")
     if bindings is not None:
         for role in ROLES:
-            match_claim(e["allocations"][role],role,tenant,alias,bindings[role+"-data"])
+            match_claim(e["allocations"][role],role,tenant,alias,bindings[role+"-data"],
+                        bindings.get("sync-live") if role=="sync" else None)
     require(type(status.get("generation")) is int and status["generation"] >= 0
             and status.get("writerFence") is None, "account_enrollment_not_pre_writer")
     if status["generation"] > 0:
@@ -249,7 +255,8 @@ def enroll(kube, alias_client, coordinator, storage, cfg, tenant, alias,
         proof = remote(hosts[role],tenant,alias)
         require(isinstance(proof,dict) and set(proof) == {"payload","signature"},
                 "invalid_account_host_proof")
-        match_claim(proof["payload"],role,tenant,alias,bindings[role+"-data"])
+        match_claim(proof["payload"],role,tenant,alias,bindings[role+"-data"],
+                    bindings.get("sync-live") if role=="sync" else None)
         proofs[role] = proof
     guard()
     # Existing witness verifies BOTH Ed25519 signatures against independent

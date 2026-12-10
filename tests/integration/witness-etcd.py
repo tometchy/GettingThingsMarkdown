@@ -151,7 +151,17 @@ def main():
                 "publicKeyDer":base64.b64encode(public_der(key,True)).decode(),
                 "sourceUrl":trusted[r]["sourceUrlTemplate"].replace("{tenant}",dynamic_tenant),
                 "ageRecipient":recipient,"issuedUnix":now[0],"emptyBareGit":True,"writersAbsent":True},keys[r][0])
+        sync_claim={**proofs["sync"]["payload"],"schema":2,"livePvcUid":"sync-live"}
+        proofs["sync"]=sign(sync_claim,keys["sync"][0])
         request={"action":"account-enroll","tenant":dynamic_tenant,"alias":dynamic_alias,"allocations":proofs}
+        for invalid in ("sync-data","history-data"):
+            bad={**proofs,"sync":sign({**sync_claim,"livePvcUid":invalid},keys["sync"][0])}
+            try:
+                dispatch(dw1,{**request,"allocations":bad})
+                raise AssertionError("overlapping live PVC accepted")
+            except RecoveryError as exc:
+                assert str(exc)=="account_allocations_not_independent",str(exc)
+        assert store.read(dynamic_tenant)==(None,0)
         def enroll(w):
             try:
                 return dispatch(w,request)
@@ -163,6 +173,7 @@ def main():
         assert any(outcomes)
         enrolled=store.read(dynamic_tenant)
         assert dw2.status(dynamic_tenant)["generation"]==0
+        assert dw2.status(dynamic_tenant)["accountEnrollment"]["allocations"]["sync"]["livePvcUid"]=="sync-live"
         assert dispatch(dw2,request)==next(x for x in outcomes if x is not None)
         assert store.read(dynamic_tenant)==enrolled
         assert status(dw2,dynamic_alias)["state"]=="pending"
