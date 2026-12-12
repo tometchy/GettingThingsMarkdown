@@ -5,6 +5,7 @@ RUN apk add --no-cache openssl ca-certificates git git-lfs curl bash tini age py
     mkdir -p /data/files /data/git /data/syncthing && chown -R 1000:1000 /data /home/gtm
 COPY --from=syncthing /bin/syncthing /usr/local/bin/syncthing
 COPY server/integrity/recovery_crypto.py server/integrity/writer_guard.py server/integrity/sync_identity.py server/integrity/sync_startup.py server/integrity/startup_mounts.py server/integrity/sync_checkpoint_state.py /usr/local/bin/
+COPY server/integrity/account_sync_prepare.py /usr/local/bin/
 COPY server/integrity/git_integrity.py server/integrity/physical_scrub.py server/integrity/authorized_rebuild.py server/integrity/worktree_integrity.py /usr/local/bin/
 COPY server/sync/mail-files.py server/sync/storage_budget.py server/sync/logical_history.py server/sync/identity-backup-git.py /usr/local/bin/
 COPY server/sync/entrypoint.sh server/sync/commit-loop.sh server/sync/askpass.sh \

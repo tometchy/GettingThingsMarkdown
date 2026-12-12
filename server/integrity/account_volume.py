@@ -35,7 +35,8 @@ def mount_view():
     return mount_entries(Path("/proc/self/mountinfo").read_text())
 
 
-def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
+def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
+                   allow_sync_live_owner=False):
     """Use only the trusted PV slot's exact single-PV VG, path and PVC UID.
 
     A missing LV may be created; retry finds it by exact name, tags and
@@ -47,13 +48,23 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
             "account_volume_creation_not_requested")
     pvc, vg, path = v["pvcUid"], v["vgName"], Path(v["mount"])
     name = "pvc-" + pvc
+    require(not allow_sync_live_owner or (existing_only and v["role"] == "sync"),
+            "account_live_owner_requires_enrollment")
     require(path.is_dir() and path.resolve(strict=True) == path
             and all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022
-                    for p in (path, *path.parents)), "account_mount_path_untrusted")
+                    for p in path.parents), "account_mount_path_untrusted")
+    def check_root(mounted):
+        st = path.stat()
+        # The underlying mountpoint must ALWAYS be root-owned. Only the
+        # exact enrolled live filesystem may have a worker-owned root.
+        require(not st.st_mode & 0o022 and (st.st_uid == 0 or
+                (mounted and allow_sync_live_owner and st.st_uid == st.st_gid == 1000)),
+                "account_mount_path_untrusted")
     initial_mounts = mount_view()
     reject_nested(path, initial_mounts)
     at_path = [m for m in initial_mounts if m["path"] == str(path)]
     require(len(at_path) <= 1, "account_host_mount_alias")
+    check_root(bool(at_path))
     if not at_path:
         require(not any(path.iterdir()), "account_mountpoint_not_empty")
     def inspect_vg():
@@ -162,5 +173,6 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False):
     mounted = verify_mount(path,lvm.inspect(cfg,pvc),Path("/proc/self/mountinfo").read_text())
     require(sum(m["device"] == mounted["device"] for m in mounts) == 1,
             "account_host_mount_alias")
+    check_root(True)
     guard()
     return v

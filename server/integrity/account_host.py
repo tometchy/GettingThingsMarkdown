@@ -12,6 +12,7 @@ import base64
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
+import hashlib
 import json
 import select
 import threading
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
@@ -43,12 +45,17 @@ from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
 from witness_client import Client
 from git_integrity import IntegrityError, complete_repo, refs, scan
 from history_startup import verify_database
+from sync_startup import identity_bytes
+from sync_identity import DEVICE_ID, validate_config
+from sync_checkpoint_state import verify_state
+from worktree_integrity import verify as verify_worktree
 from tenant_config import bootstrap_guard, bootstrap_trust, bootstrap_source, bootstrap_target, load, update_context, update_source, update_target
 from recovery_source import make_source, tls_context, verify_bootstrap_source
 
 # Same directories and identity as the existing tenant StatefulSets.
 REPOSITORY = {"sync": "git", "history": "git/repositories/archive/history.git"}
 UID = 1000
+SYNC_FOLDER = "notes"  # Existing ControlPlane TenantNames.FolderId.
 
 
 def runtime_empty(cri, tenant):
@@ -161,6 +168,28 @@ def prepare_repository(root, role, check):
     return path
 
 
+def check_live_root(volumes, *, bound_only):
+    """No user data or unknown paths are allowed before writer admission."""
+    root = Path(volumes["sync-live"]["mount"])
+    st = root.stat()
+    require(not st.st_mode & 0o022, "account_mount_path_untrusted")
+    if st.st_uid == 0:
+        empty_children(root, {"lost+found"})
+        if (root/"lost+found").exists() or (root/"lost+found").is_symlink():
+            empty_children(root/"lost+found", set())
+    else:
+        require(bound_only and st.st_uid == st.st_gid == UID,
+                "account_live_owner_requires_enrollment")
+        empty_children(root, {".stfolder"})
+        local_tree(root, root/".stfolder")
+        data = Path(volumes["sync-data"]["mount"])
+        home = data/"syncthing"
+        local_tree(data, home)
+        identity_bytes(home)
+    # This is a path/content guard only, never evidence of a checkpoint
+    # or permission to enroll/start a writer.
+
+
 @contextmanager
 def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
                 *, clock=time.time, prepare_volumes=False, enrolled=None, bound_only=False):
@@ -240,7 +269,8 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
             require(check_allocation() == observed and capacity() == expected_capacity,
                     "account_host_binding_changed")
         volumes[claim] = prepare_volume(lvm,v,expected_capacity,guard,
-                                       existing_only=enrolled is not None)
+                                       existing_only=enrolled is not None,
+                                       allow_sync_live_owner=claim=="sync-live" and bound_only)
 
     with ExitStack() as stack:
         fds = {}
@@ -263,12 +293,11 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
             return result
         observed = check()
         if "sync-live" in volumes:
-            root = Path(volumes["sync-live"]["mount"])
-            empty_children(root, {"lost+found"})
-            if (root/"lost+found").exists() or (root/"lost+found").is_symlink():
-                empty_children(root/"lost+found", set())
+            check_live_root(volumes, bound_only=bound_only)
         yield volumes, node, check
         check()
+        if "sync-live" in volumes:
+            check_live_root(volumes, bound_only=bound_only)
 
 
 def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key, replica_public,
@@ -547,6 +576,112 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         require(fingerprint(replica,True)==roles[role]["fingerprint"]
                 and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
         return read_current(age)
+
+
+def native_sync_candidate(image, home, files):
+    """One native receiver in an isolated container, with NO Git or host keys."""
+    result = subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
+        "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
+        "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
+        "--env=HOME=/tmp","--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
+        "--timeout=180",
+        "--mount","type=bind,src="+str(home)+",dst=/data/syncthing,rw",
+        "--mount","type=bind,src="+str(files)+",dst=/data/files,rw",
+        "--entrypoint","python3",image,"-B","/usr/local/bin/account_sync_prepare.py"],
+        stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+        timeout=210,check=False,
+        env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
+    if result.returncode:
+        if result.returncode in (125,126,127):
+            raise RecoveryError("account_sync_podman_exit_"+str(result.returncode))
+        try:
+            blocked=decode(result.stdout)
+        except RecoveryError:
+            blocked=None
+        if (isinstance(blocked,dict) and set(blocked)=={"state","reason","activationAllowed"}
+                and blocked["state"]=="blocked" and blocked["activationAllowed"] is False
+                and blocked["reason"] in {"account_sync_native_generate","account_sync_native_config",
+                    "account_sync_native_scan","account_sync_native_shutdown","account_sync_native_checkpoint"}):
+            raise RecoveryError(blocked["reason"])
+        raise RecoveryError("account_sync_native_preparation_failed")
+    value=decode(result.stdout)
+    require(isinstance(value,dict) and set(value)=={"state","deviceId","folderId",
+            "identitySha256","checkpoint","activationAllowed"}
+            and value["state"]=="account_sync_native_stopped"
+            and value["activationAllowed"] is False and value["folderId"]==SYNC_FOLDER
+            and isinstance(value["deviceId"],str) and DEVICE_ID.fullmatch(value["deviceId"]),
+            "account_sync_native_preparation_failed")
+    return value
+
+
+def prepare_sync_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
+                      config_public,witness_public,image):
+    """Create the initial native Sync state on the two enrolled final PVCs.
+
+    Do not stage a Git ref, commit an anchor, publish a route or enroll a
+    writer here. A failed/partial initialization must never regenerate a
+    native identity. The next handoff must independently seal the state.
+    """
+    tenant,role=cfg["tenant"],cfg["role"]
+    require(role=="sync" and re.fullmatch(r"sha256:[0-9a-f]{64}",image),
+            "account_sync_image_or_role_invalid")
+    require(set(cfg["volumes"])=={"sync-data","sync-live"},
+            "account_sync_pair_required")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public) as (roles,read_current,check):
+        replica=existing_identity(key_root,tenant,".pem")
+        age=existing_identity(key_root,tenant,".age")
+        require(fingerprint(replica,True)==roles[role]["fingerprint"]
+                and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+        record=read_current(age)
+        require(record["account"]["emailVerifiedUnix"] is not None,"account_sync_email_unverified")
+        data=Path(cfg["volumes"]["sync-data"]["mount"])
+        files=Path(cfg["volumes"]["sync-live"]["mount"])
+        repo=data/REPOSITORY[role]
+        home=data/"syncthing"
+        manifest=refs(repo)
+        require(not git(repo,"ls-tree","-r",manifest["refs/heads/main"]),
+                "account_sync_requires_empty_main")
+        require(not home.exists() and not home.is_symlink() and files.stat().st_uid==0,
+                "account_sync_stage_exists")
+        for root in (data,files):
+            free=os.statvfs(root)
+            require(free.f_bavail*free.f_frsize>=32*1024*1024,
+                    "account_sync_insufficient_space")
+        check()
+        # The guard holds the exact mounted LV FDs and has verified absence
+        # of workloads. Remove only the empty ext4-created directory; never
+        # erase an unexpected file or change the underlying mountpoint.
+        lost=files/"lost+found"
+        if lost.exists():
+            empty_children(lost,set())
+            lost.rmdir()
+        empty_children(files,set())
+        home.mkdir(mode=0o700)
+        os.chown(home,UID,UID)
+        os.chmod(files,0o700)
+        os.chown(files,UID,UID)
+        check()
+        result=native_sync_candidate(image,home,files)
+        check()
+        local_tree(data,home)
+        empty_children(files,{".stfolder"})
+        local_tree(files,files/".stfolder")
+        values=identity_bytes(home)
+        require({n:hashlib.sha256(v).hexdigest() for n,v in values.items()}==result["identitySha256"],
+                "account_sync_identity_changed")
+        try:
+            validate_config(values["config.xml"],result)
+        except (ET.ParseError,UnicodeError):
+            raise RecoveryError("account_sync_invalid_native_config") from None
+        verify_state(home,files,result["checkpoint"],120)
+        require(verify_worktree(repo,files,manifest["refs/heads/main"],120,sync_marker=True)["files"]==0,
+                "account_sync_requires_empty_main")
+        for root in (data,files):
+            command(["sync","-f",str(root)], operation="account_sync_fsync")
+        check()
+        require(read_current(age)==record and refs(repo)==manifest,"account_sync_snapshot_changed")
+        return {**result,"state":"account_sync_candidate_prepared","version":record["version"],
+                "recordDigest":digest(record),"refsDigest":digest(manifest)}
 
 
 def native_history_candidate(image,source,stage,payload):
@@ -922,6 +1057,7 @@ def main():
     identity_operation.add_argument("--restore-role-identities")
     identity_operation.add_argument("--restore-committed-mounts",action="store_true")
     identity_operation.add_argument("--prepare-history-image",help="Local root-only preparation using an already installed immutable Podman image ID")
+    identity_operation.add_argument("--prepare-sync-image",help="Local root-only paired Sync preparation using an installed immutable image ID")
     p.add_argument("--backup-recipient",action="append",default=[])
     p.add_argument("--recovery-identity")
     p.add_argument("--prepare-development-volumes", action="store_true")
@@ -936,7 +1072,7 @@ def main():
                       or (a.restore_role_identities and a.recovery_identity and not a.backup_recipient)))
                 or (identity_operation is None and not a.backup_recipient and not a.recovery_identity),
                 "account_identity_backup_mode_invalid")
-        require(not (a.restore_committed_mounts or a.prepare_history_image) or (a.pool_inventory and a.bootstrap_inventory),
+        require(not (a.restore_committed_mounts or a.prepare_history_image or a.prepare_sync_image) or (a.pool_inventory and a.bootstrap_inventory),
                 "account_boot_requires_pool")
         if a.pool_inventory:
             require(not os.environ.get("SSH_ORIGINAL_COMMAND"),"account_ssh_command_not_allowed")
@@ -952,7 +1088,7 @@ def main():
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
-                if identity_operation or a.prepare_history_image:
+                if identity_operation or a.prepare_history_image or a.prepare_sync_image:
                     require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
                     # Only a local operator can select these CLI flags. The SSH
                     # installer fixes argv and cannot invoke identity export/restore.
@@ -994,9 +1130,10 @@ def main():
                                   bound_only=request.get("action") in ("read","update-source","update-target"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
-                    if a.prepare_history_image:
-                        result=prepare_history_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,
-                            transport["configPublic"],transport["witnessPublic"],a.prepare_history_image)
+                    if a.prepare_history_image or a.prepare_sync_image:
+                        prepare,image=(prepare_history_role,a.prepare_history_image) if a.prepare_history_image else (prepare_sync_role,a.prepare_sync_image)
+                        result=prepare(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,
+                            transport["configPublic"],transport["witnessPublic"],image)
                         print(json.dumps(result,separators=(",",":")))
                         return 0
                     if identity_operation:

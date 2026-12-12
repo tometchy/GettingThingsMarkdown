@@ -35,10 +35,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
 from account_enrollment import authorities
 from account_ssh_install import install
-from account_host import REPOSITORY, native_history_candidate
+from account_host import REPOSITORY, native_history_candidate, native_sync_candidate
 from git_integrity import refs, scan
 from history_startup import verify_database
-from recovery_crypto import RecoveryError
+from recovery_crypto import RecoveryError, digest
 from recovery_witness import Witness, account_watermark
 from witness_api import make_server, tls_context
 from witness_etcd import EtcdStore
@@ -274,9 +274,20 @@ def main(endpoints):
     history_image_id=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
     history_image_id="sha256:"+history_image_id.removeprefix("sha256:")
     assert re.fullmatch(r"sha256:[0-9a-f]{64}",history_image_id)
+    sync_image_id=run("podman","image","inspect","--format","{{.Id}}","gtm/sync:account-e2e").decode().strip()
+    sync_image_id="sha256:"+sync_image_id.removeprefix("sha256:")
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image_id)
     print("HTTP E2E preflight: same native Gitea preparation with synthetic empty main",flush=True)
     with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
         native_history_preflight(history_image_id,Path(tmp))
+    print("HTTP E2E preflight: same native Sync preparation on empty directories",flush=True)
+    with tempfile.TemporaryDirectory(prefix="gtmd-sync-preflight-",dir="/run") as tmp:
+        home,files=Path(tmp)/"home",Path(tmp)/"files"
+        for path in (home,files):
+            path.mkdir(mode=0o700)
+            os.chown(path,1000,1000)
+        prepared=native_sync_candidate(sync_image_id,home,files)
+        assert prepared["state"]=="account_sync_native_stopped" and not prepared["activationAllowed"]
     suffix = uuid.uuid4().hex[:8]
     with tempfile.TemporaryDirectory(prefix="gtmd-http-ci-", dir="/run") as tmp, ExitStack() as stack:
         root = Path(tmp)
@@ -615,28 +626,52 @@ def main(endpoints):
             print("HTTP E2E: prepare native Gitea on final History volume",flush=True)
             health()
             pinned=witness.status(tenant)
-            host,mount,_,_,node_name,_=host_info["history"]
-            node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",node_name))
-            args=["nsenter","--mount=/proc/"+str(daemons["history"].pid)+"/ns/mnt",
-                  "/usr/bin/env","PYTHONPATH="+str(code/"server/integrity")+":"+str(code/"server/storage-controller"),
-                  "/usr/bin/python3","-B",str(code/"server/integrity/account_host.py"),
-                  "--kube-endpoint",kc["server"],"--witness-endpoint",witness_url,
-                  "--cri-socket",f"/proc/{node_pid}/root/run/containerd/containerd.sock",
-                  "--replica-key-root",str(host/"keys"),"--apply-development-enrollment",
-                  "--prepare-development-volumes","--prepare-history-image",history_image_id]
-            for flag,name in {"inventory":"storage.json","pool-inventory":"pool.json",
-                 "bootstrap-inventory":"bootstrap.json","authority-key":"authority.pem",
-                 "kube-ca":"kube.ca","kube-token":"kube.token","witness-ca":"witness.ca",
-                 "witness-cert":"witness.crt","witness-key":"witness.key"}.items():
-                args.extend(["--"+flag,str(host/name)])
             request=json.dumps({"tenant":tenant,"alias":pinned["accountBootstrapAlias"]}).encode()+b"\n"
-            def prepare_history():
+            def prepare_role(role,image):
+                host,mount,_,_,node_name,_=host_info[role]
+                node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",node_name))
+                args=["nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
+                      "/usr/bin/env","PYTHONPATH="+str(code/"server/integrity")+":"+str(code/"server/storage-controller"),
+                      "/usr/bin/python3","-B",str(code/"server/integrity/account_host.py"),
+                      "--kube-endpoint",kc["server"],"--witness-endpoint",witness_url,
+                      "--cri-socket",f"/proc/{node_pid}/root/run/containerd/containerd.sock",
+                      "--replica-key-root",str(host/"keys"),"--apply-development-enrollment",
+                      "--prepare-development-volumes","--prepare-"+role+"-image",image]
+                for flag,name in {"inventory":"storage.json","pool-inventory":"pool.json",
+                     "bootstrap-inventory":"bootstrap.json","authority-key":"authority.pem",
+                     "kube-ca":"kube.ca","kube-token":"kube.token","witness-ca":"witness.ca",
+                     "witness-cert":"witness.crt","witness-key":"witness.key"}.items():
+                    args.extend(["--"+flag,str(host/name)])
                 return json.loads(run(*args,data=request,timeout=300,check=False))
-            prepared=prepare_history()
+            prepared=prepare_role("history",history_image_id)
             assert prepared.get("state")=="account_history_candidate_prepared",prepared.get("reason")
             assert prepared["version"]==4 and not prepared["activationAllowed"]
             assert prepared["recordDigest"]==account_watermark(pinned["accountWatermark"],witness_pub,tenant)["recordDigest"]
-            assert prepare_history().get("reason")=="account_history_stage_exists"
+            assert prepare_role("history",history_image_id).get("reason")=="account_history_stage_exists"
+            print("HTTP E2E: prepare native Syncthing on two final Sync volumes",flush=True)
+            health()
+            prepared=prepare_role("sync",sync_image_id)
+            assert prepared.get("state")=="account_sync_candidate_prepared",prepared.get("reason")
+            assert prepared["version"]==4 and prepared["folderId"]=="notes" and not prepared["activationAllowed"]
+            assert prepared["recordDigest"]==account_watermark(pinned["accountWatermark"],witness_pub,tenant)["recordDigest"]
+            assert prepared["refsDigest"]==digest(pinned["refs"])
+            assert re.fullmatch(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}",prepared["deviceId"])
+            assert prepared["checkpoint"]["engineVersion"]=="v2.1.7"
+            assert prepare_role("sync",sync_image_id).get("reason")=="account_sync_stage_exists"
+            ns=["nsenter","--mount=/proc/"+str(daemons["sync"].pid)+"/ns/mnt"]
+            live=role_mounts["sync"][1]
+            assert run(*ns,"stat","-c","%u:%g",live).strip()==b"1000:1000"
+            # Inject an unexpected synthetic file only in the disposable
+            # fixture. No guard is allowed to accept it as native state.
+            unexpected=live/"unexpected-test-file"
+            run(*ns,"touch",unexpected)
+            assert prepare_role("sync",sync_image_id).get("reason")=="account_volume_not_empty"
+            run(*ns,"rm",unexpected)
+            run(*ns,"umount",live)
+            assert run(*ns,"stat","-c","%u:%g",live).strip()==b"0:0"
+            health()
+            assert http(b,"/api/account",200,token=changed["accessToken"])==view
+            assert run(*ns,"stat","-c","%u:%g",live).strip()==b"1000:1000"
             assert witness.status(tenant)==pinned
             committed(tenant,4)
             assert http(a,"/api/account",200,token=changed["accessToken"])==view
