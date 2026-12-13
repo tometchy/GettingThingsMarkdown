@@ -629,7 +629,7 @@ def main(endpoints):
             health()
             pinned=witness.status(tenant)
             request=json.dumps({"tenant":tenant,"alias":pinned["accountBootstrapAlias"]}).encode()+b"\n"
-            def prepare_role(role,image):
+            def prepare_role(role,image,*,promote=False,payload=None):
                 host,mount,_,_,node_name,_=host_info[role]
                 node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",node_name))
                 args=["nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
@@ -638,18 +638,23 @@ def main(endpoints):
                       "--kube-endpoint",kc["server"],"--witness-endpoint",witness_url,
                       "--cri-socket",f"/proc/{node_pid}/root/run/containerd/containerd.sock",
                       "--replica-key-root",str(host/"keys"),"--apply-development-enrollment",
-                      "--prepare-development-volumes","--prepare-"+role+"-image",image]
+                      "--prepare-development-volumes",("--promote-history-image" if promote else "--prepare-"+role+"-image"),image]
                 for flag,name in {"inventory":"storage.json","pool-inventory":"pool.json",
                      "bootstrap-inventory":"bootstrap.json","authority-key":"authority.pem",
                      "kube-ca":"kube.ca","kube-token":"kube.token","witness-ca":"witness.ca",
                      "witness-cert":"witness.crt","witness-key":"witness.key"}.items():
                     args.extend(["--"+flag,str(host/name)])
-                return json.loads(run(*args,data=request,timeout=300,check=False))
+                return json.loads(run(*args,data=request if payload is None else payload,timeout=300,check=False))
             prepared=prepare_role("history",history_image_id)
             assert prepared.get("state")=="account_history_candidate_prepared",prepared.get("reason")
             assert prepared["version"]==4 and not prepared["activationAllowed"]
             assert prepared["recordDigest"]==account_watermark(pinned["accountWatermark"],witness_pub,tenant)["recordDigest"]
             assert prepare_role("history",history_image_id).get("reason")=="account_history_stage_exists"
+            def promote_history(generation):
+                payload=json.dumps({"tenant":tenant,"alias":pinned["accountBootstrapAlias"],
+                    "action":"checkpoint-read","generation":generation,"engineVersion":"v2.1.7"}).encode()+b"\n"
+                return prepare_role("history",history_image_id,promote=True,payload=payload)
+            assert promote_history(4).get("reason")=="checkpoint_generation_conflict"
             print("HTTP E2E: prepare native Syncthing on two final Sync volumes",flush=True)
             health()
             prepared=prepare_role("sync",sync_image_id)
@@ -717,7 +722,39 @@ def main(endpoints):
                                  check=False,timeout=420))
             assert retry==result,retry.get("reason")
             assert witness.status(tenant)==sealed
+            print("HTTP E2E: promote checkpoint-bound native History metadata on final volume",flush=True)
+            history_ns=["nsenter","--mount=/proc/"+str(daemons["history"].pid)+"/ns/mnt"]
+            history_root=Path(host_info["history"][1])
+            history_repo=history_root/REPOSITORY["history"]
+            history_stage=history_root/".gtmd-history-bootstrap"
+            def history_identity():
+                return run(*history_ns,"stat","-c","%d:%i",history_repo).strip()
+            original=history_identity()
+            original_config=run(*history_ns,"cat",history_repo/"config")
+            assert run(*history_ns,"git","--git-dir",history_stage/"history"/REPOSITORY["history"],
+                       "rev-parse","refs/heads/gtm-tenant").decode().strip()==pinned["refs"]["refs/heads/gtm-tenant"]
+            assert promote_history(4).get("reason")=="checkpoint_generation_conflict"
+            health()
+            promoted=promote_history(5)
+            assert promoted.get("state")=="account_history_metadata_promoted",promoted.get("reason")
+            assert promoted["generation"]==5 and promoted["refsDigest"]==digest(sealed["refs"])
+            assert promoted["recordDigest"]==result["recordDigest"] and promoted["checkpoint"]==result["checkpoint"]
+            assert promoted["activationAllowed"] is False
+            assert history_identity()==original and run(*history_ns,"cat",history_repo/"config")==original_config
+            run(*history_ns,"test","!","-e",history_stage)
+            run(*history_ns,"test","!","-e",history_root/"app.ini")
+            assert run(*history_ns,"stat","-c","%u:%g",history_root).strip()==b"1000:1000"
+            hook=run(*history_ns,"cat",history_repo/"hooks/pre-receive.d/gitea")
+            assert b"/etc/gitea/app.ini" in hook and b"/stage/" not in hook and b"127.0.0.1" not in hook
+            assert promote_history(5)==promoted
+            assert witness.status(tenant)==sealed
+            committed(tenant,4,5)
+            run(*history_ns,"umount",history_root)
+            assert run(*history_ns,"stat","-c","%u:%g",history_root).strip()==b"0:0"
+            health()
             assert http(b,"/api/account",200,token=changed["accessToken"])==view
+            assert run(*history_ns,"stat","-c","%u:%g",history_root).strip()==b"1000:1000"
+            assert history_identity()==original and witness.status(tenant)==sealed
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")

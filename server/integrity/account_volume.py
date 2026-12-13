@@ -36,7 +36,7 @@ def mount_view():
 
 
 def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
-                   allow_sync_live_owner=False):
+                   allow_sync_live_owner=False, allow_history_owner=False):
     """Use only the trusted PV slot's exact single-PV VG, path and PVC UID.
 
     A missing LV may be created; retry finds it by exact name, tags and
@@ -50,15 +50,19 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
     name = "pvc-" + pvc
     require(not allow_sync_live_owner or (existing_only and v["role"] == "sync"),
             "account_live_owner_requires_enrollment")
+    require(not allow_history_owner or (existing_only and v["role"] == "history"),
+            "account_history_owner_requires_enrollment")
     require(path.is_dir() and path.resolve(strict=True) == path
             and all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022
                     for p in path.parents), "account_mount_path_untrusted")
     def check_root(mounted):
         st = path.stat()
         # The underlying mountpoint must ALWAYS be root-owned. Only the
-        # exact enrolled live filesystem may have a worker-owned root.
+        # exact enrolled live or promoted History filesystem may have a
+        # worker-owned root; the host checks native layout after binding.
         require(not st.st_mode & 0o022 and (st.st_uid == 0 or
-                (mounted and allow_sync_live_owner and st.st_uid == st.st_gid == 1000)),
+                (mounted and (allow_sync_live_owner or allow_history_owner)
+                 and st.st_uid == st.st_gid == 1000)),
                 "account_mount_path_untrusted")
     initial_mounts = mount_view()
     reject_nested(path, initial_mounts)

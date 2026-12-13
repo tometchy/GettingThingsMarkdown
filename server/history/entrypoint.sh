@@ -36,6 +36,21 @@ if ! $GITEA admin user list | grep -Eq '[[:space:]]sync[[:space:]]'; then
     --password "$GTM_GITEA_SYNC_PASSWORD" --must-change-password=false
 fi
 
+REPO="/var/lib/gitea/git/repositories/archive/history.git"
+protect_repository() {
+  git --git-dir="$REPO" config receive.denyNonFastForwards true
+  git --git-dir="$REPO" config receive.denyDeletes true
+  git --git-dir="$REPO" config receive.fsckObjects true
+  git --git-dir="$REPO" config transfer.fsckObjects true
+}
+
+if [ "$STRICT" = required ]; then
+  # The runtime configuration, not the isolated rebuild app.ini, is
+  # authoritative. Apply native hooks and receive guards before serving.
+  $GITEA admin regenerate hooks
+  protect_repository
+fi
+
 $GITEA web &
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true' INT TERM EXIT
@@ -68,12 +83,8 @@ $CURL --user "archive:$GTM_GITEA_ADMIN_PASSWORD" -X PUT \
 
 # A's Git credential only has write access as a collaborator, not repository
 # ownership. Reject force pushes and branch deletion even before protection API.
-REPO="/var/lib/gitea/git/repositories/archive/history.git"
 if [ -d "$REPO" ]; then
-  git --git-dir="$REPO" config receive.denyNonFastForwards true
-  git --git-dir="$REPO" config receive.denyDeletes true
-  git --git-dir="$REPO" config receive.fsckObjects true
-  git --git-dir="$REPO" config transfer.fsckObjects true
+  protect_repository
 fi
 
 if [ "${GTM_WORM_BACKUP_ENABLED:-false}" = "true" ]; then

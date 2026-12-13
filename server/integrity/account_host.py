@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import json
 import select
+import shutil
 import threading
 import os
 import re
@@ -45,6 +46,7 @@ from startup_mounts import fd_mount_id, local_tree, mount_entries, trusted_file
 from witness_client import Client
 from git_integrity import IntegrityError, complete_repo, refs, scan
 from history_startup import verify_database
+from history_metadata_rebuild import verify_runtime_hooks
 from sync_startup import identity_bytes
 from sync_identity import DEVICE_ID, validate_config
 from sync_checkpoint_state import verify_state
@@ -190,6 +192,28 @@ def check_live_root(volumes, *, bound_only):
     # or permission to enroll/start a writer.
 
 
+def check_history_root(root, *, bound_only):
+    """Only a completed pre-writer promotion may have a worker-owned root."""
+    st=root.stat()
+    if st.st_uid==0:
+        return
+    require(bound_only and st.st_uid==st.st_gid==UID and not st.st_mode&0o022,
+            "account_history_root_owner_invalid")
+    empty_children(root,{"git","data","custom","lost+found"})
+    for name,allowed in (("data",{"gitea.db"}),("custom",set())):
+        path=root/name
+        local_tree(root,path)
+        empty_children(path,allowed)
+        require(path.stat().st_uid==path.stat().st_gid==UID,
+                "account_history_metadata_owner_invalid")
+    db=root/"data"/"gitea.db"
+    s=db.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink==1
+            and s.st_uid==s.st_gid==UID and not s.st_mode&0o022,
+            "account_history_metadata_owner_invalid")
+    verify_runtime_hooks(root/REPOSITORY["history"])
+
+
 @contextmanager
 def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
                 *, clock=time.time, prepare_volumes=False, enrolled=None, bound_only=False):
@@ -270,7 +294,8 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
                     "account_host_binding_changed")
         volumes[claim] = prepare_volume(lvm,v,expected_capacity,guard,
                                        existing_only=enrolled is not None,
-                                       allow_sync_live_owner=claim=="sync-live" and bound_only)
+                                       allow_sync_live_owner=claim=="sync-live" and bound_only,
+                                       allow_history_owner=claim=="history-data" and bound_only)
 
     with ExitStack() as stack:
         fds = {}
@@ -292,12 +317,15 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
                         "account_host_mount_alias")
             return result
         observed = check()
-        if "sync-live" in volumes:
-            check_live_root(volumes, bound_only=bound_only)
+        def check_pre_writer_layout():
+            if "sync-live" in volumes:
+                check_live_root(volumes, bound_only=bound_only)
+            if role=="history":
+                check_history_root(Path(volumes[primary]["mount"]),bound_only=bound_only)
+        check_pre_writer_layout()
         yield volumes, node, check
         check()
-        if "sync-live" in volumes:
-            check_live_root(volumes, bound_only=bound_only)
+        check_pre_writer_layout()
 
 
 def enroll_role(kube, witness, storage, cfg, lvm, cri, machine_id, authority_key, replica_public,
@@ -600,8 +628,11 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
 
 
 def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
-                         config_public,witness_public,sync_image,*,clock=time.time):
-    """Read the exact committed initial checkpoint; never stage or regenerate."""
+                         config_public,witness_public,sync_image,*,clock=time.time,history_image=None):
+    """Exact checkpoint read; optional promotion is an explicit LOCAL operation only."""
+    require(history_image is None or (cfg["role"]=="history"
+            and re.fullmatch(r"sha256:[0-9a-f]{64}",history_image)),
+            "account_history_image_or_role_invalid")
     from sync_checkpoint import read_at_anchor, initial_summary
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
     require(set(request)=={"tenant","alias","action","generation","engineVersion"}
@@ -641,8 +672,15 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
         check()
         require(current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)==(anchor,snap),
                 "checkpoint_state_changed")
-        return {"generation":snap["generation"],"refsDigest":digest(snap["refs"]),
+        result={"generation":snap["generation"],"refsDigest":digest(snap["refs"]),
                 "recordDigest":digest(account),"checkpoint":summary,"activationAllowed":False}
+        if history_image is not None:
+            promote_history_candidate(history_image,root,repo,snap["refs"],
+                                      account,age,read_current,check)
+            require(current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)==(anchor,snap),
+                    "checkpoint_state_changed")
+            result["state"]="account_history_metadata_promoted"
+        return result
 
 
 def native_sync_candidate(image, home, files, *, verify_only=False):
@@ -753,17 +791,18 @@ def prepare_sync_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
                 "recordDigest":digest(record),"refsDigest":digest(manifest)}
 
 
-def native_history_candidate(image,source,stage,payload):
+def native_history_candidate(image,source,stage,payload,*,refresh=False):
     """Run the same one-shot native preparation; expose only bounded reason codes."""
     result=subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
         "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
         "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
         "--env=HOME=/tmp","--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
         "--timeout=240","--interactive",
+        *(["--tmpfs=/etc/gitea:rw,nosuid,nodev,size=8m,mode=0700,uid=1000,gid=1000"] if refresh else []),
         "--mount","type=bind,src="+str(source)+",dst=/source.git,ro",
-        "--mount","type=bind,src="+str(stage)+",dst=/stage,rw",
+        "--mount","type=bind,src="+str(stage)+",dst="+("/var/lib/gitea" if refresh else "/stage")+",rw",
         "--entrypoint","python3",image,"-B","/usr/local/bin/history_metadata_rebuild.py",
-        "--prepare-account-candidate"],input=canonical(payload),stdout=subprocess.PIPE,
+        "--refresh-account-candidate" if refresh else "--prepare-account-candidate"],input=canonical(payload),stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,timeout=270,check=False,
         env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
     if result.returncode:
@@ -782,8 +821,71 @@ def native_history_candidate(image,source,stage,payload):
             raise RecoveryError(blocked["reason"])
         raise RecoveryError("account_history_native_preparation_failed")
     require(decode(result.stdout)=={
-        "state":"history_metadata_rebuilt_isolated","refs":len(payload["manifest"]),"activationAllowed":False},
+        "state":"history_metadata_refreshed_runtime" if refresh else "history_metadata_rebuilt_isolated",
+        "refs":len(payload["manifest"]),"activationAllowed":False},
         "account_history_native_preparation_failed")
+
+
+def promote_history_candidate(image,root,source,manifest,record,age,read_current,check):
+    """Install only native metadata and hooks; never replace the enrolled Git."""
+    stage=root/".gtmd-history-bootstrap"
+    candidate=stage/"history"
+    if root.stat().st_uid==UID:
+        # Completion is read back, not a second promotion or authorization.
+        check_history_root(root,bound_only=True)
+        verify_database(root)
+        scan(source,manifest,120)
+        require(read_current(age)==record,"account_history_snapshot_changed")
+        check()
+        return
+    require(root.stat().st_uid==0,"account_history_root_owner_invalid")
+    empty_children(root,{"git","lost+found",".gtmd-history-bootstrap"})
+    local_tree(root,stage)
+    verify_database(candidate)
+    require(not (source/"hooks").exists() and not (source/"hooks").is_symlink(),
+            "account_history_promotion_target_exists")
+    def identity(p):
+        s=p.stat()
+        return [s.st_dev,s.st_ino]
+    payload={"manifest":manifest,"passwords":record["technical"]["historyPasswords"],
+             "sourceIdentity":identity(source),"stageIdentity":identity(candidate)}
+    check()
+    native_history_candidate(image,source,candidate,payload,refresh=True)
+    check()
+    require(identity(source)==payload["sourceIdentity"] and identity(candidate)==payload["stageIdentity"],
+            "account_history_mount_changed")
+    local_tree(root,stage)
+    verify_database(candidate)
+    verify_runtime_hooks(candidate/REPOSITORY["history"])
+    require(refs(source)==manifest and read_current(age)==record,
+            "account_history_snapshot_changed")
+    check()
+    # Do not import disposable configuration, secret keys, log, Git
+    # config, object store or loopback URL. Keep the original Git inode.
+    # An interrupted install before the last owner change fails closed.
+    for name in ("data","custom"):
+        path=root/name
+        path.mkdir(mode=0o700)
+        os.chown(path,UID,UID)
+    (candidate/"data"/"gitea.db").rename(root/"data"/"gitea.db")
+    (candidate/REPOSITORY["history"]/"hooks").rename(source/"hooks")
+    check_repository(root,source)
+    verify_database(root)
+    verify_runtime_hooks(source)
+    scan(source,manifest,120)
+    require(identity(source)==payload["sourceIdentity"] and read_current(age)==record,
+            "account_history_snapshot_changed")
+    check()
+    command(["sync","-f",str(root)],operation="account_history_fsync")
+    # Only the verified disposable stage is removed; all authoritative
+    # Git objects and refs stay in place. No third permanent Git copy.
+    shutil.rmtree(stage)
+    check()
+    os.chown(root,UID,UID)
+    os.chmod(root,0o750)
+    command(["sync","-f",str(root)],operation="account_history_fsync")
+    check_history_root(root,bound_only=True)
+    check()
 
 
 def prepare_history_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
@@ -811,6 +913,8 @@ def prepare_history_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
         require(free.f_bavail*free.f_frsize>=32*1024*1024,"account_history_insufficient_space")
         stage=root/".gtmd-history-bootstrap"
         require(not stage.exists() and not stage.is_symlink(),"account_history_stage_exists")
+        empty_children(root,{"git","lost+found"})
+        require(root.stat().st_uid==0,"account_history_root_owner_invalid")
         check()
         stage.mkdir(mode=0o700)
         os.chown(stage,UID,UID)
@@ -1130,6 +1234,7 @@ def main():
     identity_operation.add_argument("--restore-committed-mounts",action="store_true")
     identity_operation.add_argument("--prepare-history-image",help="Local root-only preparation using an already installed immutable Podman image ID")
     identity_operation.add_argument("--prepare-sync-image",help="Local root-only paired Sync preparation using an installed immutable image ID")
+    identity_operation.add_argument("--promote-history-image",help="Local root-only checkpoint-bound promotion using an installed immutable image ID")
     p.add_argument("--backup-recipient",action="append",default=[])
     p.add_argument("--recovery-identity")
     p.add_argument("--prepare-development-volumes", action="store_true")
@@ -1144,7 +1249,7 @@ def main():
                       or (a.restore_role_identities and a.recovery_identity and not a.backup_recipient)))
                 or (identity_operation is None and not a.backup_recipient and not a.recovery_identity),
                 "account_identity_backup_mode_invalid")
-        require(not (a.restore_committed_mounts or a.prepare_history_image or a.prepare_sync_image) or (a.pool_inventory and a.bootstrap_inventory),
+        require(not (a.restore_committed_mounts or a.prepare_history_image or a.prepare_sync_image or a.promote_history_image) or (a.pool_inventory and a.bootstrap_inventory),
                 "account_boot_requires_pool")
         if a.pool_inventory:
             require(not os.environ.get("SSH_ORIGINAL_COMMAND"),"account_ssh_command_not_allowed")
@@ -1160,6 +1265,9 @@ def main():
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
+                if a.promote_history_image:
+                    require(request.get("action")=="checkpoint-read",
+                            "account_history_promotion_requires_checkpoint")
                 if identity_operation or a.prepare_history_image or a.prepare_sync_image:
                     require(set(request)=={"tenant","alias"},"invalid_account_identity_backup_request")
                     # Only a local operator can select these CLI flags. The SSH
@@ -1217,7 +1325,8 @@ def main():
                         return 0
                     if request["action"]=="checkpoint-read":
                         result=read_checkpoint_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
-                            transport["configPublic"],transport["witnessPublic"],transport.get("syncImage"))
+                            transport["configPublic"],transport["witnessPublic"],transport.get("syncImage"),
+                            history_image=a.promote_history_image)
                         print(json.dumps(result,separators=(",",":")),flush=True)
                         return 0
                     if request["action"]=="read":
