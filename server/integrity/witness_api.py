@@ -57,6 +57,9 @@ def dispatch(witness, data):
     if operation == "challenge" and "alias" in data:
         expected = expected | {"alias"}
         require(data["alias"] is not None, "invalid_account_alias")
+    if operation == "challenge" and "purpose" in data:
+        expected = expected | {"purpose"}
+        require(data["purpose"] == "account_sync_checkpoint", "invalid_challenge_purpose")
     if operation == "plan-repair" and "targetLivePvcUid" in data:
         expected = expected | {"targetLivePvcUid"}
         require(data["targetLivePvcUid"] is not None, "invalid_live_repair_target")
@@ -134,7 +137,7 @@ def dispatch(witness, data):
         return finalize(witness,tenant,data["challenge"],data["sync"],data["history"],
                         apply=True,expected_refs_digest=expected)
     if operation == "challenge":
-        args = {"alias": data["alias"]} if "alias" in data else {}
+        args = {k: data[k] for k in ("alias", "purpose") if k in data}
         return witness.challenge(tenant, data["kind"], data["targetRole"], data["targetPvcUid"], **args)
     if operation == "anchor":
         return witness.anchor(tenant, data["sync"], data["history"])

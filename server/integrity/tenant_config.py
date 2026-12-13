@@ -431,11 +431,11 @@ def replicate_candidate(source, target, api, witness_public, tenant, config_publ
                              config_public, target_key, timeout)
 
 
-def update_context(api, witness_public, challenge, tenant, clock):
+def update_context(api, witness_public, challenge, tenant, clock, *, purpose="account_pre_enrollment"):
     """Reuse the committed anchor, permitting only the exact signed update challenge."""
     def snapshot():
         return current(api,witness_public,tenant,include_account_watermark=True,
-                       account_challenge=challenge,clock=clock)
+                       account_challenge=challenge,clock=clock,account_purpose=purpose)
     anchor,snap=snapshot()
     ch=verify(challenge,witness_public)
     roles=bootstrap_trust(api.call({"action":"status","tenant":tenant}),ch)

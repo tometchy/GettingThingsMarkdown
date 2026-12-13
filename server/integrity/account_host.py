@@ -356,7 +356,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target"))
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target"))
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -469,7 +469,7 @@ def check_repository(root, repo, *, publish_owner=False):
 @contextmanager
 def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
                    config_public,witness_public,*,config_signing=None,routing_key=None,
-                   clock=time.time,prepare_volumes=True):
+                   clock=time.time,prepare_volumes=True,sync_image=None):
     """Stage/receive on the actual enrolled final mount, under the shared guard.
 
     No caller-controlled path or recipient. Only this role's existing private
@@ -478,16 +478,21 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
     fields={"tenant","alias","action","challenge"}
     updating=request.get("action") in ("update-source","update-target")
-    prefix="update" if updating else "bootstrap"
+    checkpointing=request.get("action") in ("checkpoint-source","checkpoint-target")
+    prefix="checkpoint" if checkpointing else ("update" if updating else "bootstrap")
     resume=request.get("resume") is True
     source_fields=({"resume"} if resume else {"technical","account"}) | (
         {"expectedVersion","previousDigest"} if updating else set())
+    if checkpointing:
+        fields.add("engineVersion")
+        source_fields=set()
     require((not resume or role=="sync") and request.get("tenant")==tenant and request.get("alias")==alias
             and request.get("action")==prefix+("-source" if role=="sync" else "-target")
             and set(request)==fields|(source_fields if role=="sync" else {"sourceProof"}),
             "invalid_account_bootstrap_request")
-    if updating:
-        ch,_,_,roles,guard=update_context(witness,witness_public,request["challenge"],tenant,clock)
+    if updating or checkpointing:
+        ch,_,_,roles,guard=update_context(witness,witness_public,request["challenge"],tenant,clock,
+            purpose="account_sync_checkpoint" if checkpointing else "account_pre_enrollment")
         def enrolled():
             guard()
             return witness.call({"action":"status","tenant":tenant})
@@ -500,12 +505,28 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
     require(fingerprint(replica,True)==roles[role]["fingerprint"]
             and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
     with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
-                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=updating) as (volumes,_,check):
+                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=updating or checkpointing) as (volumes,_,check):
         root=Path(volumes[role+"-data"]["mount"])
         repo=root/REPOSITORY[role]
         check_repository(root,repo)
         check()
-        if updating and role=="sync":
+        if checkpointing:
+            from sync_checkpoint import initial_source, initial_target
+            version=request["engineVersion"]
+            require(isinstance(version,str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version),
+                    "checkpoint_engine_version_invalid")
+            if role=="sync":
+                require(set(volumes)=={"sync-data","sync-live"} and isinstance(sync_image,str)
+                        and re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image),"checkpoint_requires_paired_enrollment")
+                home=root/"syncthing"
+                files=Path(volumes["sync-live"]["mount"])
+                native=native_sync_candidate(sync_image,home,files,verify_only=True)
+                proof=initial_source(repo,witness,witness_public,request["challenge"],tenant,
+                    config_public,age,replica,version,home,files,native,check,clock=clock)
+            else:
+                proof=initial_target(repo,witness,witness_public,request["challenge"],tenant,
+                    config_public,age,replica,version,request["sourceProof"],check,clock=clock)
+        elif updating and role=="sync":
             proof=update_source(repo,witness,witness_public,request["challenge"],tenant,config_public,
                 config_signing,age,replica,request["expectedVersion"],request["previousDigest"],
                 request.get("technical"),request.get("account"),clock=clock,resume=resume)
@@ -578,16 +599,18 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         return read_current(age)
 
 
-def native_sync_candidate(image, home, files):
+def native_sync_candidate(image, home, files, *, verify_only=False):
     """One native receiver in an isolated container, with NO Git or host keys."""
+    mode="ro" if verify_only else "rw"
     result = subprocess.run(["/usr/bin/podman","run","--rm","--pull=never",
         "--network=none","--read-only","--image-volume=ignore","--cap-drop=ALL",
         "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
         "--env=HOME=/tmp","--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
         "--timeout=180",
-        "--mount","type=bind,src="+str(home)+",dst=/data/syncthing,rw",
-        "--mount","type=bind,src="+str(files)+",dst=/data/files,rw",
-        "--entrypoint","python3",image,"-B","/usr/local/bin/account_sync_prepare.py"],
+        "--mount","type=bind,src="+str(home)+",dst=/data/syncthing,"+mode,
+        "--mount","type=bind,src="+str(files)+",dst=/data/files,"+mode,
+        "--entrypoint","python3",image,"-B","/usr/local/bin/account_sync_prepare.py",
+        *(["--verify"] if verify_only else [])],
         stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
         timeout=210,check=False,
         env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LC_ALL":"C"})
@@ -607,7 +630,7 @@ def native_sync_candidate(image, home, files):
     value=decode(result.stdout)
     require(isinstance(value,dict) and set(value)=={"state","deviceId","folderId",
             "identitySha256","checkpoint","activationAllowed"}
-            and value["state"]=="account_sync_native_stopped"
+            and value["state"]==("account_sync_native_verified" if verify_only else "account_sync_native_stopped")
             and value["activationAllowed"] is False and value["folderId"]==SYNC_FOLDER
             and isinstance(value["deviceId"],str) and DEVICE_ID.fullmatch(value["deviceId"]),
             "account_sync_native_preparation_failed")
@@ -959,7 +982,10 @@ def host_file(value, *, private=False):
 def bootstrap_transport(value,role,volumes):
     common={"witnessPublic","configPublic","tlsCert","tlsKey","tlsCa"}
     source={"configSigning","routingKey","bind","targetFingerprint"}
-    require(isinstance(value,dict) and set(value)==common|(source if role=="sync" else set()),
+    expected=common|(source if role=="sync" else set())
+    require(isinstance(value,dict) and (set(value)==expected or
+            (role=="sync" and set(value)==expected|{"syncImage"}
+             and isinstance(value["syncImage"],str) and re.fullmatch(r"sha256:[0-9a-f]{64}",value["syncImage"]))),
             "invalid_account_bootstrap_inventory")
     for field in common|({"configSigning","routingKey"} if role=="sync" else set()):
         p=host_file(value[field],private=field in ("tlsKey","configSigning","routingKey"))
@@ -972,7 +998,7 @@ def serve_bootstrap(repo, proof, check, cfg, witness, request, transport):
     # This is the existing upload-pack only server, on the exclusively locked
     # final RW mount (no other writers/admission), not a new resident service.
     # Check the host and witness again for each request and before its final ACK.
-    if request["action"]=="update-source":
+    if request["action"] in ("update-source","checkpoint-source"):
         # update_source already verified the exact candidate under this same lock.
         check()
         path,expected=repo,proof["payload"]["refs"]
@@ -1084,7 +1110,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1127,7 +1153,7 @@ def main():
             if request:
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1156,7 +1182,7 @@ def main():
                                           GIT_SSL_KEY=transport["tlsKey"])
                     with bootstrap_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
                             transport["configPublic"],transport["witnessPublic"],
-                            config_signing=transport.get("configSigning"),
+                            config_signing=transport.get("configSigning"),sync_image=transport.get("syncImage"),
                             routing_key=read(transport["routingKey"]) if cfg["role"]=="sync" else None) as (proof,repo,check):
                         if cfg["role"]=="sync":
                             serve_bootstrap(repo,proof,check,cfg,witness,request,transport)

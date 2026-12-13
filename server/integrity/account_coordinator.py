@@ -428,6 +428,40 @@ def update(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_ver
 
 
 
+def seal_sync_checkpoint(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_generation,
+                         version,*,clock=time.time,open_source=source_session,receive=call_host_request):
+    """Commit a stopped initial checkpoint using existing independent role transports."""
+    require(type(expected_generation) is int and expected_generation>0 and isinstance(version,str)
+            and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version),"invalid_checkpoint_request")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    existing_enrollment(status,tenant,alias)
+    require(status["generation"]==expected_generation,"checkpoint_generation_conflict")
+    watermark=status["accountWatermark"]
+    hosts=enrolled_hosts(status,cfg)
+    challenge=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
+        "targetRole":None,"targetPvcUid":None,"alias":alias,"purpose":"account_sync_checkpoint"})
+    ch=verify(challenge,witness_public)
+    require(ch.get("purpose")=="account_sync_checkpoint" and ch.get("tenant")==tenant
+            and ch.get("alias")==alias and ch.get("generation")==expected_generation
+            and ch.get("anchorDigest")==status["anchorDigest"] and ch.get("previousRefs")==status["refs"]
+            and ch["issuedUnix"]<=clock()<ch["expiresUnix"],"checkpoint_challenge_mismatch")
+    base={"tenant":tenant,"alias":alias,"challenge":challenge,"engineVersion":version}
+    with open_source(hosts["sync"],{**base,"action":"checkpoint-source"}) as first:
+        second=receive(hosts["history"],{**base,"action":"checkpoint-target","sourceProof":first})
+    anchor=coordinator.call({"action":"anchor","tenant":tenant,"sync":first,"history":second})
+    committed=current(coordinator,witness_public,tenant,include_account_watermark=True)
+    final=coordinator.call({"action":"status","tenant":tenant})
+    require(verify(anchor,witness_public)==committed[0] and final["anchor"]==anchor
+            and committed[1]["generation"]==expected_generation+1
+            and committed[1]["refs"]==first["payload"]["refs"]
+            and final["accountWatermark"]==watermark and final.get("writerFence") is None,
+            "checkpoint_anchor_outcome_uncertain")
+    read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,receive=receive,clock=clock)
+    return {"tenant":tenant,"state":"account_sync_checkpoint_anchored",
+            "generation":expected_generation+1,"checkpoint":first["payload"]["syncCheckpoint"],
+            "activationAllowed":False}
+
+
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
     """Finish only a signed candidate already on Sync; never allocate or mint credentials."""
     enrollment=existing_enrollment(state,tenant,alias)
@@ -692,6 +726,7 @@ def main():
                    help="Read closed technical/account JSON from stdin; no secret CLI arguments")
     operation.add_argument("--update-request-stdin",action="store_true",
                    help="Private expectedVersion/previousDigest/technical/account JSON from stdin")
+    operation.add_argument("--seal-sync-checkpoint",action="store_true")
     p.add_argument("--witness-public")
     a = p.parse_args()
     try:
@@ -719,6 +754,14 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
+        elif a.seal_sync_checkpoint:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"expectedGeneration","engineVersion"},
+                    "invalid_checkpoint_request")
+            result=seal_sync_checkpoint(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                                        request["expectedGeneration"],request["engineVersion"])
         else:
             result=enroll(*args)
         print(json.dumps(result,separators=(",",":")))

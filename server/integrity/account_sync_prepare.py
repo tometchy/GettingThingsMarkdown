@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -25,11 +26,33 @@ FOLDER = "notes"  # Existing ControlPlane TenantNames.FolderId.
 GUI = "http://127.0.0.1:8384"
 
 
+def verified_state(device, state):
+    cfg={"deviceId":device,"folderId":FOLDER}
+    require({p.name for p in FILES.iterdir()}=={".stfolder"},"unexpected_native_files")
+    values=identity_bytes(HOME)
+    validate_config(values["config.xml"],cfg)
+    verify_device(HOME,cfg)
+    _,checkpoint=capture_archive(HOME,FILES,engine_version(),time.monotonic()+30)
+    print(json.dumps({"state":state,**cfg,
+        "identitySha256":{n:hashlib.sha256(v).hexdigest() for n,v in values.items()},
+        "checkpoint":checkpoint,"activationAllowed":False}),flush=True)
+    return 0
+
+
 def main():
     os.umask(0o077)
     phase="generate"
     child=None
     try:
+        if sys.argv[1:]==["--verify"]:
+            phase="checkpoint"
+            raw=identity_bytes(HOME)["config.xml"]
+            xml=raw.decode("utf-8")
+            require("<!DOCTYPE" not in xml.upper() and "<!ENTITY" not in xml.upper(),"unsupported_identity_xml")
+            devices=ET.fromstring(xml).findall("device")
+            require(len(devices)==1 and DEVICE_ID.fullmatch(devices[0].get("id","")),"invalid_device_id")
+            return verified_state(devices[0].get("id"),"account_sync_native_verified")
+        require(not sys.argv[1:],"invalid_arguments")
         # Both directories were prepared empty by the trusted host; never
         # let generate replace an existing identity or initialize user data.
         require(not any(HOME.iterdir()) and not any(FILES.iterdir()), "not_empty")
@@ -87,15 +110,7 @@ def main():
         require(child.wait(timeout=30)==0,"native_shutdown_failed")
         child=None
         phase="checkpoint"
-        require({p.name for p in FILES.iterdir()}=={".stfolder"},"unexpected_native_files")
-        values=identity_bytes(HOME)
-        validate_config(values["config.xml"],cfg)
-        verify_device(HOME,cfg)
-        _,checkpoint=capture_archive(HOME,FILES,engine_version(),time.monotonic()+30)
-        print(json.dumps({"state":"account_sync_native_stopped",**cfg,
-            "identitySha256":{n:hashlib.sha256(v).hexdigest() for n,v in values.items()},
-            "checkpoint":checkpoint,"activationAllowed":False}),flush=True)
-        return 0
+        return verified_state(device,"account_sync_native_stopped")
     except Exception:
         # Fixed phase only; never output native logs, XML or key material.
         print(json.dumps({"state":"blocked","reason":"account_sync_native_"+phase,

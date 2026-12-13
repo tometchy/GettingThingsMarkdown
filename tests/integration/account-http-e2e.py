@@ -288,6 +288,8 @@ def main(endpoints):
             os.chown(path,1000,1000)
         prepared=native_sync_candidate(sync_image_id,home,files)
         assert prepared["state"]=="account_sync_native_stopped" and not prepared["activationAllowed"]
+        verified=native_sync_candidate(sync_image_id,home,files,verify_only=True)
+        assert verified=={**prepared,"state":"account_sync_native_verified"}
     suffix = uuid.uuid4().hex[:8]
     with tempfile.TemporaryDirectory(prefix="gtmd-http-ci-", dir="/run") as tmp, ExitStack() as stack:
         root = Path(tmp)
@@ -461,7 +463,7 @@ def main(endpoints):
                          "tlsKey":certs["source" if role=="sync" else "target"][1]}
             if role=="sync":
                 transport.update(configSigning=config_key,routingKey=routing_path,bind=address,
-                                 targetFingerprint=certs["target"][2])
+                                 targetFingerprint=certs["target"][2],syncImage=sync_image_id)
             write(host/"bootstrap.json",transport)
             node_pid = run("docker","inspect","-f","{{.State.Pid}}",node_name).decode().strip()
             cri = f"/proc/{int(node_pid)}/root/run/containerd/containerd.sock"
@@ -528,10 +530,10 @@ def main(endpoints):
                 apply({"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"gtm-storage-reports",
                     "name":n["name"],"annotations":{"gtmd.io/node-uid":n["uid"]}},
                     "data":{"report.json":json.dumps(report)}})
-        def committed(tenant,version):
+        def committed(tenant,version,generation=None):
             state = witness.status(tenant)
             assert account_watermark(state["accountWatermark"],witness_pub,tenant)["version"] == version
-            assert state["generation"] == version and not state.get("challenge")
+            assert state["generation"] == (generation if generation is not None else version) and not state.get("challenge")
             refs = []
             for role,daemon in daemons.items():
                 repo = host_info[role][1]/REPOSITORY[role]
@@ -675,6 +677,31 @@ def main(endpoints):
             assert witness.status(tenant)==pinned
             committed(tenant,4)
             assert http(a,"/api/account",200,token=changed["accessToken"])==view
+            print("HTTP E2E: seal initial stopped Sync checkpoint in both final Git repositories",flush=True)
+            health()
+            seal_args=["docker","exec","-i",containers[0],"python3","-B",
+                "/opt/gtmd-account/account_coordinator.py",
+                "--tenant",tenant,"--alias",pinned["accountBootstrapAlias"],
+                "--inventory","/config/inventory.json","--coordinator-inventory","/config/coordinator.json",
+                "--kube-endpoint",kc["server"],"--kube-ca","/config/kube.ca","--kube-token","/config/kube.token",
+                "--witness-endpoint",witness_url,"--witness-ca","/config/ca.crt",
+                "--alias-cert","/config/alias.crt","--alias-key","/config/alias.key",
+                "--coordinator-cert","/config/coordinator.crt","--coordinator-key","/config/coordinator.key",
+                "--apply-development-enrollment","--witness-public","/config/witness.pub","--seal-sync-checkpoint"]
+            result=json.loads(run(*seal_args,data=json.dumps({"expectedGeneration":4,"engineVersion":"v2.1.7"}).encode(),
+                                  check=False,timeout=420))
+            assert result.get("state")=="account_sync_checkpoint_anchored",result.get("reason")
+            assert result["generation"]==5 and result["activationAllowed"] is False
+            assert result["checkpoint"]["deviceId"]==prepared["deviceId"]
+            assert result["checkpoint"]["identitySha256"]==prepared["identitySha256"]
+            assert all(result["checkpoint"][k]==v for k,v in prepared["checkpoint"].items())
+            sealed=witness.status(tenant)
+            assert sealed["accountWatermark"]==pinned["accountWatermark"]
+            assert sealed["refs"]["refs/heads/gtm-tenant"]!=pinned["refs"]["refs/heads/gtm-tenant"]
+            assert all(sealed["refs"][k]==v for k,v in pinned["refs"].items() if k!="refs/heads/gtm-tenant")
+            assert sealed.get("writerFence") is None
+            committed(tenant,4,5)
+            assert http(b,"/api/account",200,token=changed["accessToken"])==view
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")

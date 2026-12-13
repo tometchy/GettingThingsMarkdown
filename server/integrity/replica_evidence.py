@@ -16,7 +16,7 @@ from recovery_witness import refmap, require, ROLES
 
 
 def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, cloud,
-           clock=time.time, timeout=86400, *, config_public=None, age_key=None):
+           clock=time.time, timeout=86400, *, config_public=None, age_key=None, checkpoint_version=None):
     ch = verify(challenge_envelope, witness_public)
     require(ch["tenant"] == tenant and role in ROLES and ch["kind"] in ("anchor", "repair")
             and ch["issuedUnix"] <= clock() < ch["expiresUnix"], "invalid_challenge")
@@ -45,9 +45,13 @@ def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, 
     scan(repo, current, remaining())
     require((config_public is None) == (age_key is None), "account_attestation_requires_both_keys")
     account = None
+    checkpoint = None
+    require((checkpoint_version is not None)==(ch.get("purpose")=="account_sync_checkpoint"),
+            "checkpoint_attestation_purpose_mismatch")
+    require(checkpoint_version is None or config_public is not None,"checkpoint_requires_account_keys")
     if config_public is not None:
         purpose = ch.get("purpose")
-        require(purpose in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment"),
+        require(purpose in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment", "account_sync_checkpoint"),
                 "account_attestation_requires_frozen_or_unenrolled_anchor")
         from tenant_config import read_record, parents, TENANT, BLOB, bootstrap_record
         prospective = {"generation": ch["generation"] + 1, "previousDigest": ch["anchorDigest"]}
@@ -68,6 +72,13 @@ def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, 
                         "account_attestation_candidate_invalid")
             account = {"version": record["version"], "recordDigest": digest(record),
                        "previousConfig": record["previousConfig"], "generation": record["generation"]}
+        if purpose == "account_sync_checkpoint":
+            require(account is not None and record.get("routingAlias")==ch["alias"]
+                    and record["generation"]<=ch["generation"]
+                    and record["account"]["emailVerifiedUnix"] is not None,
+                    "checkpoint_account_not_verified")
+            from sync_checkpoint import initial_candidate
+            checkpoint=initial_candidate(repo,ch,current,tenant,checkpoint_version,age_key)
         require(refs(repo, min(60, remaining())) == current, "account_attestation_refs_changed")
     verified = int(clock())
     require(verified < ch["expiresUnix"], "attestation_timeout")
@@ -76,6 +87,8 @@ def attest(repo, challenge_envelope, witness_public, replica_key, tenant, role, 
                "verifiedUnix": verified, "appendOnlyVerified": True}
     if config_public is not None:
         payload["accountConfig"] = account
+    if checkpoint is not None:
+        payload["syncCheckpoint"]=checkpoint
     return sign(payload, replica_key)
 
 

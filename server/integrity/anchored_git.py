@@ -58,7 +58,7 @@ def git(repo, *args, data=None, index=None, worktree=None):
 
 
 def current(api, public, tenant, *, include_account_watermark=False,
-            account_challenge=None, clock=time.time):
+            account_challenge=None, clock=time.time, account_purpose="account_pre_enrollment"):
     require(isinstance(tenant, str) and TENANT_ID.fullmatch(tenant), "invalid_recovery_tenant")
     state = api.call({"action": "status", "tenant": tenant})
     require(isinstance(state, dict) and isinstance(state.get("retentionDigest"), str),
@@ -73,7 +73,8 @@ def current(api, public, tenant, *, include_account_watermark=False,
         check_alias(state["accountBootstrapAlias"])
         if account_challenge is not None:
             ch = verify(account_challenge, public)
-            require(ch.get("kind") == "anchor" and ch.get("purpose") == "account_pre_enrollment"
+            require(ch.get("kind") == "anchor" and account_purpose in ("account_pre_enrollment", "account_sync_checkpoint")
+                    and ch.get("purpose") == account_purpose
                     and ch.get("tenant") == tenant and ch.get("alias") == state["accountBootstrapAlias"]
                     and ch.get("generation") == state["generation"]
                     and ch.get("previousRefs") == state["refs"] and ch.get("anchorDigest") == state["anchorDigest"]

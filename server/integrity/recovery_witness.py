@@ -60,8 +60,10 @@ def verify_scan_evidence(challenge, tenant, role, entry, envelope, now):
     data = verify(envelope, entry["publicKey"])
     fields = {"schema", "kind", "tenant", "role", "cloud",
               "challengeDigest", "refs", "verifiedUnix", "appendOnlyVerified"}
-    if challenge.get("purpose") in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment") and isinstance(data, dict) and "accountConfig" in data:
+    if challenge.get("purpose") in ("frozen_final_anchor", "account_bootstrap", "account_pre_enrollment", "account_sync_checkpoint") and isinstance(data, dict) and "accountConfig" in data:
         fields.add("accountConfig")
+    if challenge.get("purpose") == "account_sync_checkpoint":
+        fields.update({"accountConfig", "syncCheckpoint"})
     require(isinstance(data, dict) and set(data) == fields, "invalid_evidence_schema")
     require(data["schema"] == 1 and data["kind"] == "replica_scan" and data["tenant"] == tenant
             and data["role"] == role and data["cloud"] == entry["cloud"]
@@ -70,6 +72,21 @@ def verify_scan_evidence(challenge, tenant, role, entry, envelope, now):
             and now - data["verifiedUnix"] <= EVIDENCE_MAX_AGE,
             "evidence_time_invalid")
     require(data["appendOnlyVerified"] is True, "append_only_not_verified")
+    if challenge.get("purpose") == "account_sync_checkpoint":
+        checkpoint = data["syncCheckpoint"]
+        require(isinstance(checkpoint, dict) and set(checkpoint) ==
+                {"engineVersion", "payloadSha256", "homeDigest", "markerDigest", "filesDigest",
+                 "identitySha256", "deviceId", "folderId"}, "invalid_checkpoint_evidence")
+        hashes = checkpoint["identitySha256"]
+        require(isinstance(hashes, dict) and set(hashes) == {"config.xml", "cert.pem", "key.pem"}
+                and all(isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v)
+                        for v in [*hashes.values(), *(checkpoint[k] for k in
+                            ("payloadSha256", "homeDigest", "markerDigest", "filesDigest"))])
+                and isinstance(checkpoint["engineVersion"], str)
+                and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", checkpoint["engineVersion"])
+                and isinstance(checkpoint["deviceId"], str)
+                and re.fullmatch(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}", checkpoint["deviceId"])
+                and checkpoint["folderId"] == "notes", "invalid_checkpoint_evidence")
     return refmap(data["refs"])
 
 def account_watermark(envelope, key, tenant, *, private=False):
@@ -303,7 +320,7 @@ class Witness:
             raise RecoveryError("witness_state_missing")
         return self.read_state(path, tenant)
 
-    def challenge(self, tenant, kind, target_role=None, target_pvc=None, *, alias=None):
+    def challenge(self, tenant, kind, target_role=None, target_pvc=None, *, alias=None, purpose=None):
         with self.transaction(tenant) as s:
             now = self.now()
             require(kind in ("anchor", "repair"), "invalid_challenge_kind")
@@ -311,12 +328,20 @@ class Witness:
             # Exact account retries recover the original challenge; never
             # replace an active challenge or prolong the alias deadline.
             enrollment = s.get("accountEnrollment")
+            require(purpose in (None, "account_sync_checkpoint"), "invalid_challenge_purpose")
+            if purpose is not None:
+                allocation = (enrollment or {}).get("allocations", {}).get("sync", {})
+                require(kind == "anchor" and alias is not None and s["generation"] > 0
+                        and s.get("writerFence") is None and allocation.get("schema") == 2
+                        and allocation.get("livePvcUid"), "checkpoint_requires_paired_enrollment")
             if enrollment is not None and s.get("writerFence") is None:
                 require(kind == "anchor" and alias == enrollment["alias"],
                         "account_enrollment_requires_alias_challenge")
             if active is not None and active["expiresUnix"] > now and alias is not None:
                 require(kind == "anchor" and target_role is None and target_pvc is None
-                        and active.get("alias") == alias and s.get("writerFence") is None,
+                        and active.get("alias") == alias and s.get("writerFence") is None
+                        and active.get("purpose") == (purpose or ("account_bootstrap" if s["generation"] == 0
+                                                                  else "account_pre_enrollment")),
                         "challenge_already_active")
                 from account_alias import status
                 reservation = status(self, alias)
@@ -351,7 +376,7 @@ class Witness:
                 else:
                     require(s.get("accountBootstrapAlias") == alias and reservation["state"] == "bound",
                             "account_bootstrap_alias_not_bound")
-                    challenge.update(purpose="account_pre_enrollment", alias=alias)
+                    challenge.update(purpose=purpose or "account_pre_enrollment", alias=alias)
             else:
                 require(s.get("accountBootstrapAlias") is None or s.get("writerFence") is not None,
                         "account_pre_enrollment_requires_alias_challenge")
@@ -389,6 +414,28 @@ class Witness:
                 else:
                     require(s.get("accountBootstrapAlias") == ch["alias"],
                             "account_bootstrap_alias_not_bound")
+                advance_account_watermark(self, s, a, sync["payload"], history["payload"])
+            elif purpose == "account_sync_checkpoint":
+                from account_alias import status
+                reservation = status(self, ch["alias"])
+                require(s.get("writerFence") is None and s.get("accountBootstrapAlias") == ch["alias"]
+                        and reservation.get("tenant") == tenant and reservation["state"] == "bound",
+                        "account_reservation_or_enrollment_changed")
+                old = s["refs"]
+                tenant_ref = "refs/heads/gtm-tenant"
+                require(set(a) == set(old) and a[tenant_ref] != old[tenant_ref]
+                        and all(a[k] == old[k] for k in old if k != tenant_ref),
+                        "checkpoint_candidate_refs_invalid")
+                require(sync["payload"]["syncCheckpoint"] == history["payload"]["syncCheckpoint"],
+                        "checkpoint_attestations_disagree")
+                prior = account_watermark(s.get("accountWatermark"), self.key, tenant, private=True)
+                proof = sync["payload"]["accountConfig"]
+                require(prior is not None and isinstance(proof, dict)
+                        and proof.get("version") == prior["version"]
+                        and proof.get("recordDigest") == prior["recordDigest"]
+                        and type(proof.get("generation")) is int
+                        and 0 < proof["generation"] <= s["generation"],
+                        "checkpoint_account_watermark_changed")
                 advance_account_watermark(self, s, a, sync["payload"], history["payload"])
             else:
                 require(s.get("accountWatermark") is None
