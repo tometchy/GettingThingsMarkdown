@@ -178,3 +178,6 @@ Verification SMTP retry reuses the already committed token and native transport,
 Git-mode verification recovery reuses existing signed account fields, with a separate 32-byte shared infrastructure secret and no additional database, queue or service. Same valid link can be resent after cooldown without extending expiry; budget unchanged (at most two SMTP attempts per eligible request), independent key-store deployment, rotation and production abuse measurements remain open.
 
 Distributed auth admission adds one bounded signed coordination record (up to 60 entries) and one quorum CAS before each eligible anonymous create/email lookup. Measure witness throughput and ingress fairness before commercial release. No permanent service, extra business store or price change.
+
+
+Initial paired Sync checkpoint sealing reuses the enrolled final LVs and both existing Git replicas with a bounded in-memory encrypted native archive, short-lived native read-only check and existing SSH/mTLS transfer. Include duplicated encrypted checkpoint bytes, capture/readback CPU/RAM, Git history growth and retry time in measured cost and retention accounting before commercial admission. No new permanent service, third data copy, paid resource or plan-price change.

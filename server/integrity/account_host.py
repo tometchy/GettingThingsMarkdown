@@ -356,7 +356,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target"))
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read"))
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -597,6 +597,52 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         require(fingerprint(replica,True)==roles[role]["fingerprint"]
                 and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
         return read_current(age)
+
+
+def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+                         config_public,witness_public,sync_image,*,clock=time.time):
+    """Read the exact committed initial checkpoint; never stage or regenerate."""
+    from sync_checkpoint import read_at_anchor, initial_summary
+    tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
+    require(set(request)=={"tenant","alias","action","generation","engineVersion"}
+            and request["tenant"]==tenant and request["alias"]==alias
+            and request["action"]=="checkpoint-read"
+            and type(request["generation"]) is int and request["generation"]>1
+            and isinstance(request["engineVersion"],str)
+            and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",request["engineVersion"]),
+            "invalid_checkpoint_read_request")
+    with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
+                        clock=clock) as (roles,read_current,check):
+        replica=existing_identity(key_root,tenant,".pem")
+        age=existing_identity(key_root,tenant,".age")
+        require(fingerprint(replica,True)==roles[role]["fingerprint"]
+                and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+        account=read_current(age)
+        anchor,snap=current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)
+        require(snap["generation"]==request["generation"] and account["generation"]<snap["generation"]
+                and account["account"]["emailVerifiedUnix"] is not None
+                and digest(account)==snap["accountWatermark"]["recordDigest"],
+                "checkpoint_generation_conflict")
+        root=Path(cfg["volumes"][role+"-data"]["mount"])
+        repo=root/REPOSITORY[role]
+        require(not git(repo,"ls-tree","-r",snap["refs"]["refs/heads/main"]),
+                "account_sync_requires_empty_main")
+        payload=read_at_anchor(repo,anchor,snap["refs"],tenant,request["engineVersion"],age)
+        summary=initial_summary(payload,request["engineVersion"])
+        if role=="sync":
+            require(set(cfg["volumes"])=={"sync-data","sync-live"} and isinstance(sync_image,str)
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image),"checkpoint_requires_paired_enrollment")
+            home=root/"syncthing"
+            files=Path(cfg["volumes"]["sync-live"]["mount"])
+            native=native_sync_candidate(sync_image,home,files,verify_only=True)
+            require(all(summary[k]==native[k] for k in ("deviceId","folderId","identitySha256"))
+                    and all(summary[k]==v for k,v in native["checkpoint"].items()),
+                    "checkpoint_native_identity_changed")
+        check()
+        require(current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)==(anchor,snap),
+                "checkpoint_state_changed")
+        return {"generation":snap["generation"],"refsDigest":digest(snap["refs"]),
+                "recordDigest":digest(account),"checkpoint":summary,"activationAllowed":False}
 
 
 def native_sync_candidate(image, home, files, *, verify_only=False):
@@ -1110,7 +1156,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1153,7 +1199,7 @@ def main():
             if request:
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1168,6 +1214,11 @@ def main():
                             identity_operation,recipients=a.backup_recipient,
                             recovery_identity=a.recovery_identity)
                         print(json.dumps({"state":result,"activationAllowed":False}))
+                        return 0
+                    if request["action"]=="checkpoint-read":
+                        result=read_checkpoint_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
+                            transport["configPublic"],transport["witnessPublic"],transport.get("syncImage"))
+                        print(json.dumps(result,separators=(",",":")),flush=True)
                         return 0
                     if request["action"]=="read":
                         record=read_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,

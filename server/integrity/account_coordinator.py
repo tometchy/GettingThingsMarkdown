@@ -92,6 +92,13 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     git_fetch_failed git_for-each-ref_failed manifest_mismatch recovery_refs_not_current_anchor
     account_source_session_not_closed account_enrollment_changed account_enrolled_binding_mismatch
     account_read_watermark_mismatch account_pre_enrollment_not_current
+    checkpoint_requires_paired_enrollment invalid_checkpoint_read_request checkpoint_generation_conflict
+    checkpoint_candidate_refs_invalid checkpoint_candidate_commit_invalid checkpoint_retry_conflict
+    checkpoint_attestations_disagree checkpoint_account_watermark_changed checkpoint_account_not_verified
+    checkpoint_engine_version_mismatch checkpoint_native_identity_changed checkpoint_source_changed
+    checkpoint_target_diverged checkpoint_anchor_manifest_mismatch checkpoint_binding_mismatch
+    checkpoint_state_changed checkpoint_attestation_purpose_mismatch checkpoint_requires_account_keys
+    account_sync_native_checkpoint account_sync_native_preparation_failed account_sync_requires_empty_main
     account_host_native_cri_failed account_host_native_lvm_failed account_host_native_failed
     account_host_io_failed account_host_timeout account_host_invalid_value
     kubernetes_http_401 kubernetes_http_403 kubernetes_http_404 kubernetes_http_409
@@ -435,9 +442,29 @@ def seal_sync_checkpoint(alias_client,coordinator,cfg,tenant,alias,witness_publi
             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version),"invalid_checkpoint_request")
     status=coordinator.call({"action":"status","tenant":tenant})
     existing_enrollment(status,tenant,alias)
-    require(status["generation"]==expected_generation,"checkpoint_generation_conflict")
     watermark=status["accountWatermark"]
     hosts=enrolled_hosts(status,cfg)
+    def confirmed_checkpoint():
+        before=coordinator.call({"action":"status","tenant":tenant})
+        require(before["generation"]==expected_generation+1 and before["accountWatermark"]==watermark,
+                "checkpoint_anchor_outcome_uncertain")
+        anchored=current(coordinator,witness_public,tenant,include_account_watermark=True,clock=clock)
+        request={"tenant":tenant,"alias":alias,"action":"checkpoint-read",
+                 "generation":expected_generation+1,"engineVersion":version}
+        results=[receive(hosts[role],request) for role in ROLES]
+        require(results[0]==results[1] and results[0]["generation"]==anchored[1]["generation"]
+                and results[0]["refsDigest"]==digest(anchored[1]["refs"])
+                and results[0]["recordDigest"]==anchored[1]["accountWatermark"]["recordDigest"]
+                and results[0]["activationAllowed"] is False
+                and coordinator.call({"action":"status","tenant":tenant})==before,
+                "checkpoint_anchor_outcome_uncertain")
+        read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,receive=receive,clock=clock)
+        return {"tenant":tenant,"state":"account_sync_checkpoint_anchored",
+                "generation":expected_generation+1,"checkpoint":results[0]["checkpoint"],
+                "activationAllowed":False}
+    if status["generation"]==expected_generation+1:
+        return confirmed_checkpoint()
+    require(status["generation"]==expected_generation,"checkpoint_generation_conflict")
     challenge=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
         "targetRole":None,"targetPvcUid":None,"alias":alias,"purpose":"account_sync_checkpoint"})
     ch=verify(challenge,witness_public)
@@ -456,10 +483,9 @@ def seal_sync_checkpoint(alias_client,coordinator,cfg,tenant,alias,witness_publi
             and committed[1]["refs"]==first["payload"]["refs"]
             and final["accountWatermark"]==watermark and final.get("writerFence") is None,
             "checkpoint_anchor_outcome_uncertain")
-    read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,receive=receive,clock=clock)
-    return {"tenant":tenant,"state":"account_sync_checkpoint_anchored",
-            "generation":expected_generation+1,"checkpoint":first["payload"]["syncCheckpoint"],
-            "activationAllowed":False}
+    result=confirmed_checkpoint()
+    require(result["checkpoint"]==first["payload"]["syncCheckpoint"],"checkpoint_anchor_outcome_uncertain")
+    return result
 
 
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):

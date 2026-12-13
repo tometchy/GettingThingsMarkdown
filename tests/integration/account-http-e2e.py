@@ -679,6 +679,17 @@ def main(endpoints):
             assert http(a,"/api/account",200,token=changed["accessToken"])==view
             print("HTTP E2E: seal initial stopped Sync checkpoint in both final Git repositories",flush=True)
             health()
+            checkpoint_challenge=witness.challenge(tenant,"anchor",alias=pinned["accountBootstrapAlias"],
+                                                   purpose="account_sync_checkpoint")
+            assert checkpoint_challenge["payload"]["purpose"]=="account_sync_checkpoint"
+            pending=witness.status(tenant)
+            try:
+                witness.challenge(tenant,"anchor",alias=pinned["accountBootstrapAlias"])
+            except RecoveryError as exc:
+                assert str(exc)=="challenge_already_active"
+            else:
+                raise AssertionError("ordinary account challenge replaced checkpoint challenge")
+            assert witness.status(tenant)==pending
             seal_args=["docker","exec","-i",containers[0],"python3","-B",
                 "/opt/gtmd-account/account_coordinator.py",
                 "--tenant",tenant,"--alias",pinned["accountBootstrapAlias"],
@@ -701,6 +712,11 @@ def main(endpoints):
             assert all(sealed["refs"][k]==v for k,v in pinned["refs"].items() if k!="refs/heads/gtm-tenant")
             assert sealed.get("writerFence") is None
             committed(tenant,4,5)
+            health()
+            retry=json.loads(run(*seal_args,data=json.dumps({"expectedGeneration":4,"engineVersion":"v2.1.7"}).encode(),
+                                 check=False,timeout=420))
+            assert retry==result,retry.get("reason")
+            assert witness.status(tenant)==sealed
             assert http(b,"/api/account",200,token=changed["accessToken"])==view
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
