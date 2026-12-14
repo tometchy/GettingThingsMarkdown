@@ -754,7 +754,11 @@ def main(endpoints):
             promoted=promote_history(5)
             assert promoted.get("state")=="account_history_metadata_promoted",promoted.get("reason")
             assert promoted["generation"]==5 and promoted["refsDigest"]==digest(sealed["refs"])
-            assert promoted["recordDigest"]==result["recordDigest"] and promoted["checkpoint"]==result["checkpoint"]
+            # The seal CLI returns the checkpoint, not the account digest.
+            # Compare the promoted native readback with the independently signed
+            # watermark, whose exact envelope was already checked unchanged.
+            assert promoted["recordDigest"]==account_watermark(sealed["accountWatermark"],witness_pub,tenant)["recordDigest"]
+            assert promoted["checkpoint"]==result["checkpoint"]
             assert promoted["activationAllowed"] is False
             assert history_identity()==original and run(*history_ns,"cat",history_repo/"config")==original_config
             run(*history_ns,"test","!","-e",history_stage)

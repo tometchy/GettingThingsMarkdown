@@ -142,12 +142,16 @@ class Tests(unittest.TestCase):
     def initial(self):
         return rec.build(self.kube,self.w,self.public,self.cfg,None,"node",self.root,
                          self.cfg["machineId"],self.lvm,self.mountinfo,
-                         age_key=self.root/"fixture-age",engine_version=self.version)
+                         age_key=self.root/"fixture-age",engine_version=self.version,initial_account=True)
 
     def test_initial_checkpoint_derives_same_identity_as_recovery(self):
         old=self.build()
         self.initial_account_status()
         self.assertEqual(self.initial(),old)
+        # JSON null in the recovery identity file must not opt into initial mode.
+        self.expected=None
+        with self.assertRaisesRegex(RecoveryError,"invalid_expected_sync_identity"):
+            self.build()
 
     def test_initial_mode_cannot_replace_recovery_identity(self):
         with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
@@ -165,6 +169,15 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
             self.initial()
         self.initial_account_status()
+        allocation=self.status["accountEnrollment"]["allocations"]["sync"]
+        allocation["pvcUid"],allocation["livePvcUid"]=self.live,self.data
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_claim_mapping_mismatch"):
+            self.initial()
+        self.initial_account_status()
+        self.status["challenge"]={"purpose":"account_pre_enrollment"}
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
+            self.initial()
+        self.status["challenge"]=None
         self.status["accountWatermark"]=None
         with self.assertRaisesRegex(RecoveryError,"startup_initial_account_watermark_missing"):
             self.initial()

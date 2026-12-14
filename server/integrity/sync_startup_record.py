@@ -30,7 +30,7 @@ from kube_client import Kube, ApiError
 from witness_client import Client
 
 
-def current(api, public, cfg, *, initial_account=False):
+def current(api, public, cfg, *, initial_account=False, claims=None):
     s=api.call({"action":"status","tenant":cfg["tenant"]})
     f=s.get("writerFence")
     require(f and f["phase"]=="open" and f["writers"][cfg["role"]]==cfg["identity"]
@@ -50,6 +50,9 @@ def current(api, public, cfg, *, initial_account=False):
                 and allocation.get("nodeUid")==cfg["identity"]["nodeUid"]
                 and {allocation.get("pvcUid"),allocation.get("livePvcUid")}==set(cfg["identity"]["pvcUids"]),
                 "startup_initial_account_enrollment_mismatch")
+        if claims is not None:
+            require(claims=={"data":allocation["pvcUid"],"files":allocation["livePvcUid"]},
+                    "startup_initial_account_claim_mapping_mismatch")
         require(account_watermark(s.get("accountWatermark"),public,cfg["tenant"]) is not None,
                 "startup_initial_account_watermark_missing")
     anchor=verify(s["anchor"],public)
@@ -60,17 +63,16 @@ def current(api, public, cfg, *, initial_account=False):
 
 
 def build(kube, witness, public, cfg, expected, node, root, machine, lvm,
-          mountinfo="/proc/self/mountinfo", *, age_key, engine_version):
+          mountinfo="/proc/self/mountinfo", *, age_key, engine_version, initial_account=False):
     cfg=lvm_configuration(cfg)
     require(cfg["role"]=="sync" and machine==cfg["machineId"]
             and len(cfg["identity"]["pvcUids"])==2, "startup_host_or_role_mismatch")
     # The existing recovery path still requires its independently recorded
     # expected identity. Initial account publication may instead derive the
     # identity from the exact anchored, decrypted empty native checkpoint.
-    require(expected is None or (isinstance(expected,dict)
-            and set(expected)=={"deviceId","folderId","identitySha256"}),
+    require((initial_account and expected is None) or (not initial_account
+            and isinstance(expected,dict) and set(expected)=={"deviceId","folderId","identitySha256"}),
             "invalid_expected_sync_identity")
-    initial_account=expected is None
     epoch,envelope,anchor=current(witness,public,cfg,initial_account=initial_account)
     def sample():
         paths=bound_mounts(kube,cfg,node,root)
@@ -99,7 +101,7 @@ def build(kube, witness, public, cfg, expected, node, root, machine, lvm,
     scan(data/"git",manifest,120)
     payload=read_at_anchor(data/"git",anchor,manifest,cfg["tenant"],engine_version,age_key)
     if initial_account:
-        require(not git(data/"git","ls-tree","-r",manifest["refs/heads/main"],capture=True),
+        require(not git(data/"git","ls-tree","-r",manifest["refs/heads/main"],capture=True,timeout=120),
                 "startup_initial_account_main_not_empty")
         summary=initial_summary(payload,engine_version)
         expected={k:summary[k] for k in ("deviceId","folderId","identitySha256")}
@@ -115,7 +117,7 @@ def build(kube, witness, public, cfg, expected, node, root, machine, lvm,
             ==expected["identitySha256"],"startup_checkpoint_identity_mismatch")
     validate_config(values["config.xml"],expected)
     require(first==sample(),"startup_binding_changed")
-    require(current(witness,public,cfg,initial_account=initial_account)==(epoch,envelope,anchor),
+    require(current(witness,public,cfg,initial_account=initial_account,claims=ids)==(epoch,envelope,anchor),
             "startup_anchor_or_epoch_changed")
     mounts={kind: observation["device"] for kind,observation in observations.items()}
     return configuration({"schema":1,"tenant":cfg["tenant"],"role":"sync",
@@ -221,7 +223,8 @@ def main():
               a.witness_public,decode(read(a.inventory)))
         tail=(a.node_name,a.mount_root,Path("/etc/machine-id").read_text().strip(),Lvm())
         result=(build(*args,decode(read(a.expected_identity)) if a.expected_identity else None,*tail,
-                      age_key=a.checkpoint_age_key,engine_version=a.checkpoint_engine_version) if a.role=="sync"
+                      age_key=a.checkpoint_age_key,engine_version=a.checkpoint_engine_version,
+                      initial_account=a.initial_account_checkpoint) if a.role=="sync"
                 else build_history(*args,*tail))
         if a.apply_development_publish:
             publish(a.permit_directory,result)
