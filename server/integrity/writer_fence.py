@@ -5,12 +5,98 @@ actually stopped. The independent replica keys must attest stop/isolation.
 No activation or replacement writer enrollment is implemented here.
 """
 import secrets
+import re
 from recovery_crypto import sign, verify, digest
 from recovery_witness import require, identifier, ROLES
 
 PERMIT_TTL = 60
 CLOCK_SKEW = 5
 STOP_EVIDENCE_TTL = 600
+
+
+def account_handoff_base(s, key, *, private=False):
+    """The existing signed anchor, enrollment and account watermark must agree."""
+    from recovery_witness import account_watermark
+    enrollment=s.get("accountEnrollment")
+    alias=s.get("accountBootstrapAlias")
+    require(isinstance(enrollment,dict) and isinstance(alias,str)
+            and enrollment.get("alias")==alias and set(enrollment.get("allocations",{}))==set(ROLES)
+            and s["generation"]>0, "account_handoff_enrollment_missing")
+    claims=enrollment["allocations"]
+    require(claims["sync"].get("schema")==2
+            and identifier(claims["sync"].get("livePvcUid"))
+            and len({claims["sync"]["pvcUid"],claims["sync"]["livePvcUid"],claims["history"]["pvcUid"]})==3
+            and claims["sync"]["nodeUid"]!=claims["history"]["nodeUid"],
+            "account_handoff_requires_paired_enrollment")
+    anchor=verify(s["anchor"],key,private=private)
+    require(anchor.get("schema")==1 and anchor.get("kind")=="generation"
+            and anchor.get("tenant")==s["tenant"] and anchor.get("generation")==s["generation"]
+            and anchor.get("refsDigest")==digest(s["refs"]) and digest(anchor)==s["anchorDigest"],
+            "account_handoff_anchor_mismatch")
+    require(account_watermark(s.get("accountWatermark"),key,s["tenant"],private=private) is not None,
+            "account_handoff_watermark_missing")
+    return {"tenant":s["tenant"],"alias":alias,"generation":s["generation"],
+            "anchorDigest":s["anchorDigest"],"refsDigest":anchor["refsDigest"],
+            "accountWatermarkDigest":digest(s["accountWatermark"]),
+            "enrollmentDigest":digest(enrollment),"trustDigest":s["trustDigest"]}
+
+
+def account_handoff_binding(s, key, *, private=False):
+    base=account_handoff_base(s,key,private=private)
+    require(s.get("accountCheckpoint") is not None,"account_handoff_checkpoint_missing")
+    checkpoint=verify(s["accountCheckpoint"],key,private=private)
+    require(isinstance(checkpoint,dict) and isinstance(checkpoint.get("checkpointDigest"),str)
+            and re.fullmatch(r"[a-f0-9]{64}",checkpoint["checkpointDigest"])
+            and checkpoint=={"schema":1,"kind":"account_sync_checkpoint_anchor",**base,
+                            "checkpointDigest":checkpoint["checkpointDigest"]},
+            "account_handoff_checkpoint_mismatch")
+    return {**base,"checkpointDigest":checkpoint["checkpointDigest"]}
+
+
+def account_handoff_receipt(s, key, *, private=False):
+    binding=account_handoff_binding(s,key,private=private)
+    data=verify(s["accountHandoff"],key,private=private)
+    require(isinstance(data,dict) and isinstance(data.get("proofs"),dict)
+            and set(data["proofs"])==set(ROLES)
+            and data=={"schema":1,"kind":"account_handoff_ready",**binding,
+                       "proofs":data["proofs"],"activationAllowed":False},
+            "account_handoff_receipt_mismatch")
+    return data
+
+
+def prepare_account_handoff(w, tenant, proofs):
+    """Commit two stopped native role proofs; no workload or permit authority."""
+    from account_alias import store_for,status
+    store_for(w)
+    require(isinstance(proofs,dict) and set(proofs)==set(ROLES),"account_handoff_proof_pair")
+    with w.transaction(tenant) as s:
+        require(s.get("writerFence") is None and s["repair"] is None
+                and s["challenge"] is None and s.get("providerHandoff") is None,
+                "account_handoff_not_stopped")
+        binding=account_handoff_binding(s,w.key,private=True)
+        reservation=status(w,binding["alias"])
+        require(reservation.get("tenant")==tenant and reservation.get("state")=="bound"
+                and reservation.get("routingAllowed") is False,"account_handoff_alias_not_bound")
+        roles=w.trust(tenant,s)
+        now=w.now()
+        committed=verify(s["anchor"],w.key,private=True)["committedUnix"]
+        for role in ROLES:
+            data=verify(proofs[role],roles[role]["publicKey"])
+            expected={"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,
+                      "allocationDigest":digest(s["accountEnrollment"]["allocations"][role]),
+                      "nativeReady":True}
+            require(isinstance(data,dict) and type(data.get("verifiedUnix")) is int
+                    and data=={**expected,"verifiedUnix":data["verifiedUnix"]}
+                    and data["nativeReady"] is True and type(data["schema"]) is int
+                    and max(committed,now-STOP_EVIDENCE_TTL)<=data["verifiedUnix"]<=now+CLOCK_SKEW,
+                    "account_handoff_role_proof_mismatch_or_stale")
+        if s.get("accountHandoff") is not None:
+            account_handoff_receipt(s,w.key,private=True)
+            return s["accountHandoff"]
+        receipt=sign({"schema":1,"kind":"account_handoff_ready",**binding,
+                      "proofs":proofs,"activationAllowed":False},w.key)
+        s["accountHandoff"]=receipt
+        return receipt
 
 
 def state(s):

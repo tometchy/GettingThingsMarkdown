@@ -67,6 +67,9 @@ def host_command(host):
 # fixed diagnostic codes, never arbitrary remote text, paths or stdout.
 # These are private operational errors; the public HTTP outcome stays 503.
 HOST_DIAGNOSTIC_CODES = frozenset("""
+    account_history_not_promoted account_handoff_checkpoint_missing account_handoff_checkpoint_mismatch
+    account_handoff_enrollment_missing account_handoff_requires_paired_enrollment
+    account_handoff_anchor_mismatch account_handoff_watermark_missing account_handoff_read_only
     invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
     invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
     insecure_host_lock account_host_identity_mismatch account_host_node_mismatch
@@ -488,6 +491,36 @@ def seal_sync_checkpoint(alias_client,coordinator,cfg,tenant,alias,witness_publi
     return result
 
 
+def prepare_writer_handoff(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_generation,
+                           version,*,clock=time.time,receive=call_host_request):
+    """Existing private transport; two independent role keys, no admission."""
+    from writer_fence import account_handoff_binding,account_handoff_receipt
+    require(type(expected_generation) is int and expected_generation>1 and isinstance(version,str)
+            and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version),"invalid_checkpoint_request")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    existing_enrollment(status,tenant,alias)
+    binding=account_handoff_binding(status,witness_public)
+    require(binding["generation"]==expected_generation and status["challenge"] is None
+            and status["repair"] is None,"account_handoff_not_stopped")
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    hosts=enrolled_hosts(status,cfg)
+    request={"tenant":tenant,"alias":alias,"action":"handoff-ready",
+             "generation":expected_generation,"engineVersion":version}
+    proofs={role:receive(hosts[role],request) for role in ROLES}
+    require(coordinator.call({"action":"status","tenant":tenant})==status,
+            "account_handoff_state_changed")
+    receipt=coordinator.call({"action":"account-handoff-ready","tenant":tenant,"proofs":proofs})
+    confirmed=coordinator.call({"action":"status","tenant":tenant})
+    require(confirmed.get("accountHandoff")==receipt and confirmed.get("writerFence") is None
+            and account_handoff_binding(confirmed,witness_public)==binding,
+            "account_handoff_outcome_uncertain")
+    value=account_handoff_receipt(confirmed,witness_public)
+    require(status.get("accountHandoff")==receipt or value["proofs"]==proofs,
+            "account_handoff_outcome_uncertain")
+    return {"state":"account_handoff_ready","tenant":tenant,"generation":expected_generation,
+            "receipt":receipt,"activationAllowed":False}
+
+
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
     """Finish only a signed candidate already on Sync; never allocate or mint credentials."""
     enrollment=existing_enrollment(state,tenant,alias)
@@ -753,6 +786,7 @@ def main():
     operation.add_argument("--update-request-stdin",action="store_true",
                    help="Private expectedVersion/previousDigest/technical/account JSON from stdin")
     operation.add_argument("--seal-sync-checkpoint",action="store_true")
+    operation.add_argument("--prepare-writer-handoff",action="store_true")
     p.add_argument("--witness-public")
     a = p.parse_args()
     try:
@@ -780,14 +814,15 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
-        elif a.seal_sync_checkpoint:
+        elif a.seal_sync_checkpoint or a.prepare_writer_handoff:
             import sys
             trust_file(a.witness_public)
             request=decode(sys.stdin.buffer.read(MAX+1))
             require(isinstance(request,dict) and set(request)=={"expectedGeneration","engineVersion"},
                     "invalid_checkpoint_request")
-            result=seal_sync_checkpoint(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
-                                        request["expectedGeneration"],request["engineVersion"])
+            operation=seal_sync_checkpoint if a.seal_sync_checkpoint else prepare_writer_handoff
+            result=operation(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                             request["expectedGeneration"],request["engineVersion"])
         else:
             result=enroll(*args)
         print(json.dumps(result,separators=(",",":")))

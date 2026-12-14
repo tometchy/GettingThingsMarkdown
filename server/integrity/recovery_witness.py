@@ -228,6 +228,12 @@ class Witness:
             require(anchor['generation'] == state['generation'] and anchor['tenant'] == tenant
                     and anchor['refsDigest'] == digest(state['refs'])
                     and digest(anchor) == state['anchorDigest'], 'invalid_anchor')
+        if state.get("accountCheckpoint") is not None:
+            from writer_fence import account_handoff_binding
+            account_handoff_binding(state,self.key,private=True)
+        if state.get("accountHandoff") is not None:
+            from writer_fence import account_handoff_receipt
+            account_handoff_receipt(state,self.key,private=True)
         return state
 
     def read_state(self, path, tenant):
@@ -324,6 +330,8 @@ class Witness:
         with self.transaction(tenant) as s:
             now = self.now()
             require(kind in ("anchor", "repair"), "invalid_challenge_kind")
+            require(s.get("accountHandoff") is None,
+                    "account_handoff_pending_writer_admission")
             active = s["challenge"]
             # Exact account retries recover the original challenge; never
             # replace an active challenge or prolong the alias deadline.
@@ -452,6 +460,13 @@ class Witness:
                       "previousDigest": s["anchorDigest"], "refsDigest": digest(a), "committedUnix": self.now()}
             s.update(generation=generation, refs=a, anchorDigest=digest(record), challenge=None)
             s["anchor"] = sign(record, self.key)
+            if purpose=="account_sync_checkpoint":
+                from writer_fence import account_handoff_base
+                s["accountCheckpoint"]=sign({"schema":1,"kind":"account_sync_checkpoint_anchor",
+                    **account_handoff_base(s,self.key,private=True),
+                    "checkpointDigest":digest(sync["payload"]["syncCheckpoint"])},self.key)
+            else:
+                s.pop("accountCheckpoint",None)
             return s["anchor"]
 
     def start_repair(self, tenant, evidence):

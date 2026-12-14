@@ -38,7 +38,7 @@ def dispatch(witness, data):
     tenant = data["tenant"]
     operation = data.get("action")
     base = {"tenant", "action"}
-    fields = {"account-enroll": {"alias", "allocations"}, "status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
+    fields = {"account-enroll": {"alias", "allocations"}, "account-handoff-ready": {"proofs"}, "status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
               "anchor": {"sync", "history"},
               "frozen-anchor-challenge": set(),
               "frozen-anchor-commit": {"challenge","sync","history","expectedRefsDigest"},
@@ -67,6 +67,9 @@ def dispatch(witness, data):
     if operation == "account-enroll":
         from account_enrollment import enroll
         return enroll(witness, tenant, data["alias"], data["allocations"])
+    if operation == "account-handoff-ready":
+        from writer_fence import prepare_account_handoff
+        return prepare_account_handoff(witness,tenant,data["proofs"])
     if operation in RETENTION_ACTIONS:
         from retention_protection import open_intent,cancel_intent,intent_status,extend_incident,HOLD_ID,PATH_DIGEST
         if operation=="retention-incident-extend":
@@ -125,7 +128,8 @@ def dispatch(witness, data):
                 "accountBootstrapAlias": s.get("accountBootstrapAlias"),
                 "accountEnrollment": s.get("accountEnrollment"),
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
-                "providerHandoff": s.get("providerHandoff"), "activationAllowed": False}
+                "providerHandoff": s.get("providerHandoff"), "activationAllowed": False,
+                **{k:s[k] for k in ("accountCheckpoint","accountHandoff") if k in s}}
     if operation == "frozen-anchor-challenge":
         from frozen_anchor import challenge
         return challenge(witness,tenant)

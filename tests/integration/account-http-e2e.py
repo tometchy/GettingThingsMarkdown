@@ -39,7 +39,7 @@ from account_host import REPOSITORY, native_history_candidate, native_sync_candi
 from git_integrity import refs, scan
 from history_startup import verify_database
 from history_metadata_rebuild import verify_runtime_hooks
-from recovery_crypto import RecoveryError, digest
+from recovery_crypto import RecoveryError, digest, verify
 from recovery_witness import Witness, account_watermark
 from witness_api import make_server, tls_context
 from witness_etcd import EtcdStore
@@ -738,6 +738,17 @@ def main(endpoints):
                                  check=False,timeout=420))
             assert retry==result,retry.get("reason")
             assert witness.status(tenant)==sealed
+            checkpoint=verify(sealed["accountCheckpoint"],witness_pub)
+            assert checkpoint["checkpointDigest"]==digest(result["checkpoint"])
+            assert checkpoint["anchorDigest"]==sealed["anchorDigest"]
+            assert checkpoint["enrollmentDigest"]==digest(sealed["accountEnrollment"])
+            handoff_args=[*seal_args[:-1],"--prepare-writer-handoff"]
+            def handoff():
+                return json.loads(run(*handoff_args,data=json.dumps({"expectedGeneration":5,
+                    "engineVersion":"v2.1.7"}).encode(),check=False,timeout=420))
+            health()
+            assert handoff().get("reason")=="host_account_history_not_promoted"
+            assert witness.status(tenant)==sealed
             print("HTTP E2E: promote checkpoint-bound native History metadata on final volume",flush=True)
             history_ns=["nsenter","--mount=/proc/"+str(daemons["history"].pid)+"/ns/mnt"]
             history_root=Path(host_info["history"][1])
@@ -775,6 +786,41 @@ def main(endpoints):
             assert http(b,"/api/account",200,token=changed["accessToken"])==view
             assert run(*history_ns,"stat","-c","%u:%g",history_root).strip()==b"1000:1000"
             assert history_identity()==original and witness.status(tenant)==sealed
+            print("HTTP E2E: verify both native roles and commit exact signed handoff",flush=True)
+            health()
+            ready=handoff()
+            assert ready.get("state")=="account_handoff_ready",ready.get("reason")
+            assert ready["activationAllowed"] is False
+            joined=witness.status(tenant)
+            assert joined["accountHandoff"]==ready["receipt"] and joined.get("writerFence") is None
+            assert joined["anchor"]==sealed["anchor"] and joined["accountWatermark"]==sealed["accountWatermark"]
+            assert joined["accountCheckpoint"]==sealed["accountCheckpoint"]
+            receipt=verify(ready["receipt"],witness_pub)
+            for role in ROLES:
+                proof=verify(receipt["proofs"][role],witness.trust(tenant)[role]["publicKey"])
+                assert proof["role"]==role and proof["nativeReady"] is True
+                assert proof["checkpointDigest"]==checkpoint["checkpointDigest"]
+                assert proof["allocationDigest"]==digest(joined["accountEnrollment"]["allocations"][role])
+                assert proof["anchorDigest"]==joined["anchorDigest"]
+            from writer_fence import prepare_account_handoff
+            for invalid in ({}, {"sync":receipt["proofs"]["history"],"history":receipt["proofs"]["sync"]}):
+                try:
+                    prepare_account_handoff(witness,tenant,invalid)
+                except RecoveryError:
+                    pass
+                else:
+                    raise AssertionError("invalid native handoff proof pair accepted")
+                assert witness.status(tenant)==joined
+            health()
+            assert handoff()==ready
+            assert witness.status(tenant)==joined
+            try:
+                witness.challenge(tenant,"anchor",alias=pinned["accountBootstrapAlias"])
+            except RecoveryError as exc:
+                assert str(exc)=="account_handoff_pending_writer_admission"
+            else:
+                raise AssertionError("ordinary account update reopened admitted handoff")
+            assert witness.status(tenant)==joined
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
