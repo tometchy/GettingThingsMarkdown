@@ -77,6 +77,51 @@ acceptance, not a count of mechanisms. Do not waive security requirements
 or fabricate evidence to meet the PR count. Explain necessary exceptions to
 the owner rather than silently fragmenting the plan.
 
+## Outcome-driven sessions and progress reporting (owner decision, 2026-12-14)
+
+A session is a delivery unit, not a report or a single technical primitive.
+After verifying the exact current branch, CI and acceptance gates, select the
+highest-impact incomplete user/operator workflow on the critical path. State
+the end-to-end success condition, implement the connected code paths, run
+positive and relevant failure/retry tests, and integrate the largest coherent
+safe increment feasible in that session. Continue into the next unblocked
+part if capacity remains. Do not stop merely because one helper, test,
+commit, CI run or documentation update is complete.
+
+- Start from the functional acceptance gap, not an open-ended hardening list.
+  Reuse existing mechanisms; add a security/infrastructure primitive only
+  when tied to an explicit mandatory guarantee or concrete failure and
+  wire it into its caller and end-to-end test in the same increment where
+  feasible. No invented gates or speculative architecture.
+- Group related fixes, implementation and tests before pushing. Use fast
+  focused checks before long native E2E; avoid repeated cancellations of
+  valuable CI by trivial pushes. Inspect real logs and fix the root cause;
+  do not weaken assertions. Run independent unblocked work while CI is
+  pending if safe; do not pretend to run tasks after a session ends.
+- If blocked, record the exact failing command, evidence, remaining
+  acceptance condition and next action; switch to another unblocked
+  mandatory workflow when possible. A genuine safety boundary, tool limit,
+  or unavailable owner authorization is a valid blocker, not a reason to
+  silently waive a requirement.
+- Keep routine documentation edits proportional. Maintain current evidence
+  in acceptance and a compact current checkpoint in SESSION-HANDOFF;
+  avoid spending most of a session rewriting past status or creating
+  competing plans. Preserve mandatory documentation and ADR rules above.
+- At the end of **every implementation session**, report the approximate
+  completion percentage of the current delivery milestone (including sessions
+  that only diagnose or fix CI), previous estimate, delta and reason, with
+  the rubric in [MVP-DELIVERY.md](docs/MVP-DELIVERY.md). Distinguish progress
+  from CI pass rate, completed gates, time remaining and context usage.
+  Estimate honestly, permit decreases on new evidence, and never inflate
+  for commits or isolated tests. Give the exact CI/head, delivered functional
+  outcome, remaining critical blockers and next integrated goal. Record
+  the same estimate and evidence in SESSION-HANDOFF before ending.
+- A milestone is complete only after its mandatory acceptance gates pass,
+  the PR is merged and exact post-merge main CI and functionality are
+  verified. If post-merge CI fails, repair it before calling the milestone
+  finished; no new milestone while unresolved. Never report 100% before
+  that verification. Keep the mandatory copy-ready continuation prompt.
+
 ## Session handoff (owner workflow reminder, 2026-12-01)
 
 The copy-ready continuation instructions and latest session checkpoint live in

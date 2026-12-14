@@ -29,9 +29,22 @@ Sprawdź aktualny main, wszystkie otwarte PR-y, ich dokładne head SHA, konflikt
 - ProvisioningDb/tenants.sqlite removed; status projected from Kubernetes/Syncthing/Gitea. AppDb/accounts.sqlite and legacy backup remain preview-only. Stripe signed notifications current subscription/invoice validation, retry without ACK (preview SQLite). SMTP exact dual ref ACK and retry, limits 200 envelopes/512 MiB/100/day plus reserve, no production cleanup/fencing/watermark. Preserve existing native recovery/fencing/retention mechanisms and all ADRs. Strict Sync requires distinct data/live PVs, no third permanent full copy.
 - Bloker: account_allocator.yaml still denies all workload admission, writer_fence.enroll rejects dynamic account, committed_role requires no writer; receipt is readiness only, not authorization. Need verified admission with exact workload spec, actor, pod UID/PVC/node binding and fresh native evidence; retain global restrictions, publish both strict startup records before any permit, consume/close handoff atomically so subsequent ordinary operations cannot be blocked indefinitely. Do not use account_pre_enrollment as handoff or bypass permits. Full live routing/sync and all remaining stage-2 gates open. No merge, paid resources or new PR.
 
+### Szacunkowy postęp etapu 2 — 40% (pierwszy pomiar, 2026-12-14)
+
+Według stałej metody MVP-DELIVERY.md (5 bramek po 20%, oceny 0/25/50/75/100):
+- Git-only config/routing/koordynacja/DB: 50% — native dual Git i publiczne pre-writer auth, brakuje admission, live operations, routing i usunięcia AppDb.
+- Selective quota/retencja/purge: 50% — odrębne PVC, retention intent i offline dual Git primitives; brak pełnego native selective quota oraz live dual purge.
+- SMTP/billing/admin: 50% — Git mail ledger, native SMTP verification/retry, Stripe preview; brak kompletnego docelowego live Git-only przepływu i dowodów sandbox/cleanup.
+- Independent domains/HA/failover/storage: 25% — realne native LVM/recovery staging i witness; brak pełnej live aktywacji i niezależnych domen, failover i pomiarów.
+- IAM/observability/secrets/security/runbook/cost: 25% — częściowe testy bezpieczeństwa i recovery role keys; brak kompletnego operacyjnego odbioru i kosztów.
+
+Średnia 40%, wszystkie 5 bramek formalnie otwarte (0/5); poprzedni wynik nie był liczony tą metodą, delta n/d. To przybliżony stopień realizacji, nie prognoza czasu. Nie podnoś wyniku za samą aktualizację dokumentacji. Kolejna sesja ma zaktualizować oceny według dowodów i podać zmianę w p.p. Zawsze raportuj procent na końcu sesji.
+
+Ostatni zweryfikowany head: 1baf5b17dc07b5bf35355eec844324df8846947b, [CI 49309448714](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/49309448714) **10/10 PASS**, w tym native storage-controller-kind, safety, images i rootless-preview. To zastępuje status CI pending dla signed pre-writer handoff readiness i freshness fix powyżej. Następny commit organizacyjny zmienia wyłącznie dokumentację, dlatego nie wpisuje własnego nieznanego SHA; sprawdź realny head. Brak zmian funkcjonalnych, architektury, wymagań i ceny.
+
 ## 3. Następne priorytety
 
-1. Verify main/head/open PR and exact-head CI including actual native handoff E2E and real quorum expiry/refresh fixture. Fix concrete regressions before admission. Do not claim new tests passed before CI.
+1. Verify main/head/open PR and exact-head CI. CI 49309448714 is green for the last implementation head; do not repeat already verified pre-writer work absent a concrete regression. Move directly to the integrated functional goal in item 2; fix actual regressions, not speculative hardening.
 2. Complete verified bootstrap-to-writer handoff using existing native startup/fencing: solve pod UID vs admission by admitting only verified guarded workloads, independent fresh host evidence at actual admission, exact original PVC/node and pod identities, publish strict startup records for both roles before permits, atomically consume/close handoff. No broad policy unlock, no account_pre_enrollment bypass, no admission or permit based solely on a receipt. Test real end-to-end enrollment, permit, routing and synchronization from registration, including wrong workload, stale/changed evidence, interrupted ACK, restart, retry and no third permanent copy.
 3. Dokończ live account operations, AppDb/accounts.sqlite and legacy backup removal, selective quota, retention/purge/reauth/cancel/hold, SMTP cleanup/antyspam, billing/Stripe/admin, storage/autoscale, independent secret recovery and actual failover/replacement/cutover/scrub, IAM/observability/runbook. Independent providers need independent evidence; no paid resources. Close all MVP-DELIVERY gates only on actual tests.
 4. Continue this SAME PR. Merge only after all acceptance criteria and exact-head green CI, confirm post-merge green CI on main and working functionality. Update this handoff and provide full copy-ready prompt if continuation is needed.
@@ -62,6 +75,19 @@ Każdy PR powinien wyjaśnić: co uproszczono lub dlaczego uproszczenie byłoby 
 - Nie przedstawiaj eksperymentów, symulacji ani rozpoczętych testów jako ukończonej funkcjonalności produkcyjnej.
 - Nie pytaj o zgodę na każdy kolejny drobny krok. Implementuj możliwie duży sensowny zakres w ramach jednej sesji, a na końcu przedstaw konkretne podsumowanie faktycznie wykonanej pracy, stan CI i ograniczenia.
 
+### Kontrakt sesji nastawionej na rezultat
+
+Stosuj sekcję Outcome-driven sessions and progress reporting w AGENTS.md.
+Najpierw wybierz rzeczywistą ścieżkę end-to-end i jej warunek sukcesu.
+Implementuj połączone elementy aż do działającej funkcji lub rzeczywistego
+blokera; nie kończ sesji na kolejnym izolowanym mechanizmie lub raporcie.
+Grupuj powiązane zmiany i testy, wykorzystuj niezależne zadania podczas CI,
+nie anuluj długich testów drobnymi pushami. Bez osłabiania gwarancji.
+Przy blokadzie dokumentuj dowód i kontynuuj inne możliwe zadanie z bramek.
+Na końcu każdej sesji podaj aktualny i poprzedni przybliżony procent etapu,
+delta w p.p., oceny bramek, konkretny rezultat, CI i blokery; zaktualizuj
+sekcję 2 przed zakończeniem. 100% dopiero po merge i zweryfikowanym main.
+
 ## 7. Długość sesji i dalsza kontynuacja
 
 Pilnuj długości kontekstu. Jeżeli masz wiarygodny licznik, alarmuj już przy około 50%. Jeżeli nie masz licznika, nie wymyślaj procentów. Proaktywnie wybieraj moment na zmianę sesji po sensownym przyroście implementacji.
@@ -78,7 +104,7 @@ https://github.com/tometchy/GettingThingsMarkdown
 
 Przeczytaj w całości AGENTS.md oraz docs/SESSION-HANDOFF.md i wykonuj wszystkie zawarte w nich instrukcje. Sprawdź również otwarte PR-y, ponieważ najnowsza wersja dokumentu może znajdować się jeszcze w niescalonym PR-ze.
 
-Pracuj bezpośrednio w repozytorium. Kontynuuj implementację zgodnie z aktualnym stanem prac i wszystkimi zapisanymi zasadami.
+Pracuj bezpośrednio w repozytorium. Wybierz najwyższy priorytet funkcjonalny z aktualnego handoff i doprowadź go do działającej ścieżki end-to-end z testami. Nie kończ na pojedynczym mechanizmie ani analizie; wykonaj dalsze możliwe prace w tym samym PR. Zachowaj wszystkie wymagania bezpieczeństwa i bramki. Na końcu każdej sesji podaj przybliżony procent ukończenia aktualnego etapu według MVP-DELIVERY.md, poprzedni wynik, zmianę, dowody i blokery. Zapisz ocenę w SESSION-HANDOFF. Etap zamyka dopiero merge i zielone CI oraz działanie na main.
 
 Pilnuj długości kontekstu. Przed przejściem do kolejnej sesji zaktualizuj docs/SESSION-HANDOFF.md. Zawsze, gdy rekomendujesz rozpoczęcie nowej sesji, w tej samej odpowiedzi podaj kompletny prompt gotowy do skopiowania, umożliwiający płynną kontynuację prac z zachowaniem wszystkich dotychczasowych ustaleń.
 ```

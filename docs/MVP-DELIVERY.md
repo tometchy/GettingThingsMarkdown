@@ -55,6 +55,28 @@ przed wait konkretnego poda. Wszystkie asercje fencing pozostają bez zmian.
 Finalne CI po tej poprawce zaliczone.
 
 
+### Raportowanie postępu etapów (od 2026-12-14)
+
+Szacuj realizację **aktualnego etapu**, nie procent całego MVP, czas pracy
+ani procent zielonych checków. Dla każdej głównej bramki danego etapu stosuj
+równą wagę (w etapie 2 po 20%). Ocena bramki: 0% brak realizacji; 25% działające
+i przetestowane istotne elementy, ale brak zintegrowanej ścieżki; 50% znaczące
+części ścieżki działają i mają dowody testowe, lecz brakuje kluczowego
+połączenia lub pełnej funkcji; 75% kompletna ścieżka funkcjonalna działa
+w wymaganym środowisku testowym, ale pozostają obowiązkowe dowody awarii,
+bezpieczeństwa, operacji lub odbioru; 100% wszystkie obowiązkowe kryteria
+tej bramki potwierdzone. Nie przyznawaj punktów za sam plan ani podwójnie za
+ten sam postęp w różnych bramkach. W razie wątpliwości użyj niższej oceny.
+
+Wynik = średnia ocen bramek, zaokrąglona do 5 punktów procentowych.
+To heurystyka postępu, nie prognoza nakładu pracy; nie zmienia checkboxów
+ani warunków akceptacji. Przed scaleniem i potwierdzonym zielonym CI oraz
+działaniem na main maksymalnie 95%. Zawsze podawaj poprzedni wynik,
+aktualny wynik, zmianę w p.p., podstawę dowodową oraz największe blokery;
+zapisuj aktualne oceny per bramka w SESSION-HANDOFF, zastępując stare.
+Wynik może spaść po wykryciu regresji lub brakujących dowodów. Nie zmieniaj
+wag/metody w trakcie etapu dla uzyskania korzystniejszego wyniku.
+
 ## Etap 2 — pełny backend MVP
 
 - [ ] Git-only tenant config, routing, unikalność i koordynacja, bez
@@ -155,3 +177,6 @@ Development 2026-12-13 — exact-head d64672f0a467ded217f8affc156edc7099fe47b8 [
 Exact-head CI 49274356047 (`92d6c1c97d53ef4be55b2b2cf34df5a5a7f0e2a7`) completed 10/10 PASS, including the corrected actual HTTP/final-volume History promotion E2E, rootless-preview and safety. This supersedes the earlier unfinished result; one runner/kernel, not independent providers.
 
 Development — signed pre-writer handoff readiness: the existing checkpoint anchor CAS now commits signed accountCheckpoint with the common independently attested summary digest, current generation/anchor, refs, accountWatermark, trust and complete dynamic allocation. The private coordinator obtains two original replica-key proofs via restricted SSH after guarded final-volume native checks (Sync stopped state on both volumes; promoted History layout, clean SQLite, hooks, exact Git and independent checkpoint/account decrypt). The same watermarked witness CAS commits accountHandoff, blocks ordinary challenges, and returns activationAllowed=false. Exact retries retain a fresh receipt; once either original proof expires after 600 seconds, both current signed proofs must pass freshness and binding checks, and neither observation nor witness time may regress beyond clock skew. Refresh uses the same CAS without modifying the anchor or watermark. A receipt is never admission or permit authority. No workload, writer enrollment, routing, new service/store, permanent replica, requirements or price change. New native HTTP and synthetic-time real quorum tests require exact-head CI. The handoff must still be consumed/closed safely in the verified workload admission transition; do not activate or merge this partial implementation.
+
+
+Exact-head CI 49309448714 (`1baf5b17dc07b5bf35355eec844324df8846947b`) completed **10/10 PASS**, including storage-controller-kind, safety, images and rootless-preview. Signed pre-writer handoff readiness and freshness regression now have exact-head CI evidence. The test environment is not proof of two independent providers, actual writer admission, live routing or completion of any stage-2 gate. No production guarantee or acceptance checkbox changes.
