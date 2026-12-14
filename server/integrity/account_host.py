@@ -798,7 +798,9 @@ def native_history_candidate(image,source,stage,payload,*,refresh=False):
         "--security-opt=no-new-privileges","--user=1000:1000","--workdir=/",
         "--env=HOME=/tmp","--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777","--log-driver=none",
         "--timeout=240","--interactive",
-        *(["--tmpfs=/etc/gitea:rw,nosuid,nodev,size=8m,mode=0700,uid=1000,gid=1000"] if refresh else []),
+        # Podman 5.7 rejects uid/gid tmpfs options. Only UID 1000 runs in
+        # this isolated container; app.ini is created with mode 0600.
+        *(["--tmpfs=/etc/gitea:rw,nosuid,nodev,noexec,size=8m,mode=1777,notmpcopyup"] if refresh else []),
         "--mount","type=bind,src="+str(source)+",dst=/source.git,ro",
         "--mount","type=bind,src="+str(stage)+",dst="+("/var/lib/gitea" if refresh else "/stage")+",rw",
         "--entrypoint","python3",image,"-B","/usr/local/bin/history_metadata_rebuild.py",

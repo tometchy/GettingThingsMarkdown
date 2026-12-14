@@ -38,6 +38,7 @@ from account_ssh_install import install
 from account_host import REPOSITORY, native_history_candidate, native_sync_candidate
 from git_integrity import refs, scan
 from history_startup import verify_database
+from history_metadata_rebuild import verify_runtime_hooks
 from recovery_crypto import RecoveryError, digest
 from recovery_witness import Witness, account_watermark
 from witness_api import make_server, tls_context
@@ -264,6 +265,21 @@ def native_history_preflight(image,root):
     scan(candidate/REPOSITORY["history"],manifest,120)
     verify_database(candidate)
     assert refs(source)==manifest
+    # Exercise the exact refresh invocation before the long account flow.
+    # Only the staged tenant ref may fast-forward; main/vault/mail stay put.
+    advanced=run("git","--git-dir",source,"-c","user.name=CI","-c","user.email=ci@example.invalid",
+                 "commit-tree",tree,"-p",oid,data=b"synthetic checkpoint candidate\n").decode().strip()
+    run("git","--git-dir",source,"update-ref","refs/heads/gtm-tenant",advanced,oid)
+    for path in (source,*source.rglob("*")):
+        os.chown(path,1000,1000)
+    updated={**manifest,"refs/heads/gtm-tenant":advanced}
+    assert refs(source)==updated
+    native_history_candidate(image,source,candidate,{**payload,"manifest":updated,
+                             "stageIdentity":identity(candidate)},refresh=True)
+    scan(candidate/REPOSITORY["history"],updated,120)
+    verify_database(candidate)
+    verify_runtime_hooks(candidate/REPOSITORY["history"])
+    assert refs(source)==updated
 
 
 def main(endpoints):
@@ -277,7 +293,7 @@ def main(endpoints):
     sync_image_id=run("podman","image","inspect","--format","{{.Id}}","gtm/sync:account-e2e").decode().strip()
     sync_image_id="sha256:"+sync_image_id.removeprefix("sha256:")
     assert re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image_id)
-    print("HTTP E2E preflight: same native Gitea preparation with synthetic empty main",flush=True)
+    print("HTTP E2E preflight: same native Gitea preparation and refresh with synthetic refs",flush=True)
     with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
         native_history_preflight(history_image_id,Path(tmp))
     print("HTTP E2E preflight: same native Sync preparation on empty directories",flush=True)
