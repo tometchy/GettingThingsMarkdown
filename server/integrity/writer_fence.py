@@ -64,6 +64,23 @@ def account_handoff_receipt(s, key, *, private=False):
     return data
 
 
+def account_handoff_proof_times(s, binding, roles, proofs):
+    """Verify both role signatures and bindings, independently of wall time."""
+    require(isinstance(proofs,dict) and set(proofs)==set(ROLES),"account_handoff_proof_pair")
+    times={}
+    for role in ROLES:
+        data=verify(proofs[role],roles[role]["publicKey"])
+        expected={"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,
+                  "allocationDigest":digest(s["accountEnrollment"]["allocations"][role]),
+                  "nativeReady":True}
+        require(isinstance(data,dict) and type(data.get("verifiedUnix")) is int
+                and data=={**expected,"verifiedUnix":data["verifiedUnix"]}
+                and data["nativeReady"] is True and type(data["schema"]) is int,
+                "account_handoff_role_proof_mismatch_or_stale")
+        times[role]=data["verifiedUnix"]
+    return times
+
+
 def prepare_account_handoff(w, tenant, proofs):
     """Commit two stopped native role proofs; no workload or permit authority."""
     from account_alias import store_for,status
@@ -80,19 +97,24 @@ def prepare_account_handoff(w, tenant, proofs):
         roles=w.trust(tenant,s)
         now=w.now()
         committed=verify(s["anchor"],w.key,private=True)["committedUnix"]
-        for role in ROLES:
-            data=verify(proofs[role],roles[role]["publicKey"])
-            expected={"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,
-                      "allocationDigest":digest(s["accountEnrollment"]["allocations"][role]),
-                      "nativeReady":True}
-            require(isinstance(data,dict) and type(data.get("verifiedUnix")) is int
-                    and data=={**expected,"verifiedUnix":data["verifiedUnix"]}
-                    and data["nativeReady"] is True and type(data["schema"]) is int
-                    and max(committed,now-STOP_EVIDENCE_TTL)<=data["verifiedUnix"]<=now+CLOCK_SKEW,
-                    "account_handoff_role_proof_mismatch_or_stale")
+        times=account_handoff_proof_times(s,binding,roles,proofs)
+        def fresh(observed):
+            return all(max(committed,now-STOP_EVIDENCE_TTL)<=t<=now+CLOCK_SKEW
+                       for t in observed.values())
+        require(fresh(times),"account_handoff_role_proof_mismatch_or_stale")
         if s.get("accountHandoff") is not None:
-            account_handoff_receipt(s,w.key,private=True)
-            return s["accountHandoff"]
+            prior=account_handoff_receipt(s,w.key,private=True)
+            previous=account_handoff_proof_times(s,binding,roles,prior["proofs"])
+            # Preserve exact lost-ACK retry while BOTH stored proofs are fresh.
+            # An expired receipt is not a successful fresh review. Refresh
+            # only with a new pair bound to the same anchor and allocation,
+            # and never allow the witness clock or either observation to regress.
+            require(all(committed<=t<=now+CLOCK_SKEW for t in previous.values()),
+                    "account_handoff_clock_rollback")
+            if fresh(previous):
+                return s["accountHandoff"]
+            require(all(times[r]>=previous[r] for r in ROLES),
+                    "account_handoff_observation_rollback")
         receipt=sign({"schema":1,"kind":"account_handoff_ready",**binding,
                       "proofs":proofs,"activationAllowed":False},w.key)
         s["accountHandoff"]=receipt

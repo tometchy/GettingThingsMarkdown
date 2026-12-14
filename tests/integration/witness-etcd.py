@@ -341,6 +341,80 @@ def main():
         assert store.read(dynamic_tenant)==enrolled
         assert dispatch(dw2,request)["generation"]==0
         print("PASS: dynamic account trust quorum genesis, concurrent retry, restart and minority refusal")
+        # Separate synthetic-time proof fixture using the actual dynamic
+        # enrollment, replica keys and real watermarked quorum. No claim
+        # of native stopped-state proof here; the HTTP E2E covers that.
+        from recovery_crypto import digest, verify
+        from recovery_witness import REQUIRED
+        saved_now=now[0]
+        now[0]=sync_claim["issuedUnix"]
+        manifest={r:"1"*40 for r in REQUIRED}
+        manifest["refs/heads/gtm-tenant"]="2"*40
+        account={"version":1,"recordDigest":"a"*64,"previousConfig":None,"generation":1}
+        def anchor_pair(purpose=None, checkpoint=None):
+            envelope=dw1.challenge(dynamic_tenant,"anchor",alias=dynamic_alias,purpose=purpose)
+            ch=verify(envelope,keys["witness"][1])
+            evidence={}
+            for role in ("sync","history"):
+                data={"schema":1,"kind":"replica_scan","tenant":dynamic_tenant,"role":role,
+                      "cloud":role,"challengeDigest":digest(ch),"refs":manifest,
+                      "verifiedUnix":now[0],"appendOnlyVerified":True,"accountConfig":account}
+                if checkpoint is not None:
+                    data["syncCheckpoint"]=checkpoint
+                evidence[role]=sign(data,root/(role+"-tenant.key"))
+            return dw1.anchor(dynamic_tenant,evidence["sync"],evidence["history"])
+        anchor_pair()
+        now[0]+=1
+        manifest["refs/heads/gtm-tenant"]="3"*40
+        checkpoint={"engineVersion":"v2.1.7","payloadSha256":"b"*64,"homeDigest":"c"*64,
+                    "markerDigest":"d"*64,"filesDigest":"e"*64,
+                    "identitySha256":{n:"f"*64 for n in ("config.xml","cert.pem","key.pem")},
+                    "deviceId":"-".join(["AAAAAAA"]*8),"folderId":"notes"}
+        anchor_pair("account_sync_checkpoint",checkpoint)
+        sealed=dw2.status(dynamic_tenant)
+        binding=writer_fence.account_handoff_binding(sealed,keys["witness"][1])
+        assert binding["checkpointDigest"]==digest(checkpoint)
+        def handoff_proofs(at):
+            return {role:sign({"schema":1,"kind":"account_handoff_role_ready",**binding,
+                "role":role,"allocationDigest":digest(sealed["accountEnrollment"]["allocations"][role]),
+                "nativeReady":True,"verifiedUnix":at},root/(role+"-tenant.key"))
+                for role in ("sync","history")}
+        first_pair=handoff_proofs(now[0])
+        first=writer_fence.prepare_account_handoff(dw1,dynamic_tenant,first_pair)
+        before_refresh=store.read(dynamic_tenant)
+        now[0]+=1
+        assert writer_fence.prepare_account_handoff(dw2,dynamic_tenant,handoff_proofs(now[0]))==first
+        assert store.read(dynamic_tenant)==before_refresh
+        now[0]+=writer_fence.STOP_EVIDENCE_TTL
+        for rejected in (first_pair,handoff_proofs(now[0]+writer_fence.CLOCK_SKEW+1)):
+            try:
+                writer_fence.prepare_account_handoff(dw2,dynamic_tenant,rejected)
+            except RecoveryError as exc:
+                assert str(exc)=="account_handoff_role_proof_mismatch_or_stale",str(exc)
+            else:
+                raise AssertionError("stale or future handoff proof accepted")
+            assert store.read(dynamic_tenant)==before_refresh
+        refreshed_pair=handoff_proofs(now[0])
+        refreshed=writer_fence.prepare_account_handoff(dw2,dynamic_tenant,refreshed_pair)
+        assert refreshed!=first
+        assert verify(refreshed,keys["witness"][1])["proofs"]==refreshed_pair
+        confirmed=dw1.status(dynamic_tenant)
+        assert confirmed["accountHandoff"]==refreshed and confirmed.get("writerFence") is None
+        assert confirmed["anchor"]==sealed["anchor"] and confirmed["accountWatermark"]==sealed["accountWatermark"]
+        after_refresh=store.read(dynamic_tenant)
+        assert after_refresh[1]>before_refresh[1]
+        assert writer_fence.prepare_account_handoff(dw1,dynamic_tenant,refreshed_pair)==refreshed
+        assert store.read(dynamic_tenant)==after_refresh
+        now[0]-=writer_fence.CLOCK_SKEW+1
+        try:
+            writer_fence.prepare_account_handoff(dw1,dynamic_tenant,handoff_proofs(now[0]))
+        except RecoveryError as exc:
+            assert str(exc)=="account_handoff_clock_rollback",str(exc)
+        else:
+            raise AssertionError("backward witness clock accepted")
+        assert store.read(dynamic_tenant)==after_refresh
+        now[0]=saved_now
+        print("PASS: account handoff exact retry, expired receipt refresh, signed stale/future proof and clock rollback rejection on real quorum")
         print("PASS: watermarked alias reservation race, retry, expiry without reuse, substitution and minority refusal")
         print("PASS: real three-member etcd CAS, concurrent witnesses, minority refuses reads/writes, recovery preserves signed state")
         # Independent directory is outside the disposable etcd cluster.
