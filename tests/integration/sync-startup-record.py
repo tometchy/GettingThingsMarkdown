@@ -1,5 +1,6 @@
 """Host startup record tests: real Git and signed witness generation, simulated bindings."""
 import copy
+import hashlib
 import io
 import json
 import os
@@ -48,8 +49,13 @@ class Tests(unittest.TestCase):
         self.home=self.paths[self.data]/"syncthing"
         self.home.mkdir()
         (self.home/"index-v2").mkdir()
-        for name in ("config.xml","cert.pem","key.pem"):
+        self.device="AAAAAAA-"*7+"AAAAAAA"
+        (self.home/"config.xml").write_text(
+            '<configuration><folder id="notes" type="receiveencrypted" path="/data/files"/>'
+            '<device id="'+self.device+'"/></configuration>')
+        for name in ("cert.pem","key.pem"):
             (self.home/name).write_bytes(b"synthetic identity")
+        (self.home/"key.pem").chmod(0o600)
         for name in ("main.db","folder.0001-fixture.db"):
             with sqlite3.connect(self.home/"index-v2"/name) as db:
                 db.execute("CREATE TABLE fixture (id INTEGER PRIMARY KEY)")
@@ -63,8 +69,9 @@ class Tests(unittest.TestCase):
                   "volumes":{u:{"vgName":"gtmd-test","vgUuid":"ABCDEF-1234-5678-9abc-def0-1234-ABCDEF",
                                "lvUuid":"FEDCBA-4321-8765-cba9-0fed-4321-FEDCB"+("A" if u==self.data else "B")}
                              for u in self.paths}}
-        self.expected={"deviceId":"AAAAAAA-"*7+"AAAAAAA","folderId":"folder",
-                       "identitySha256":{n:"a"*64 for n in ("config.xml","cert.pem","key.pem")}}
+        self.expected={"deviceId":self.device,"folderId":"notes",
+                       "identitySha256":{n:hashlib.sha256((self.home/n).read_bytes()).hexdigest()
+                                         for n in ("config.xml","cert.pem","key.pem")}}
         self.key,self.public=self.root/"key",self.root/"public"
         subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(self.key)],check=True)
         subprocess.run(["openssl","pkey","-in",str(self.key),"-pubout","-out",str(self.public)],check=True)
@@ -121,6 +128,56 @@ class Tests(unittest.TestCase):
         old={k:v for k,v in record.items() if k!="checkpoint"}
         with self.assertRaisesRegex(RecoveryError,"invalid_startup_inventory"):
             configuration(old)
+
+    def initial_account_status(self):
+        alias="e-"+"a"*52
+        self.status["accountBootstrapAlias"]=alias
+        self.status["accountEnrollment"]={"alias":alias,"allocations":{"sync":{
+            "schema":2,"tenant":self.cfg["tenant"],"role":"sync","alias":alias,
+            "nodeUid":self.cfg["identity"]["nodeUid"],"pvcUid":self.data,"livePvcUid":self.live}}}
+        self.status["writerFence"]["leases"]={}
+        self.status["accountWatermark"]=sign({"schema":1,"kind":"account_config_watermark",
+            "tenant":self.cfg["tenant"],"version":1,"recordDigest":"a"*64},self.key)
+
+    def initial(self):
+        return rec.build(self.kube,self.w,self.public,self.cfg,None,"node",self.root,
+                         self.cfg["machineId"],self.lvm,self.mountinfo,
+                         age_key=self.root/"fixture-age",engine_version=self.version)
+
+    def test_initial_checkpoint_derives_same_identity_as_recovery(self):
+        old=self.build()
+        self.initial_account_status()
+        self.assertEqual(self.initial(),old)
+
+    def test_initial_mode_cannot_replace_recovery_identity(self):
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
+            self.initial()
+        self.initial_account_status()
+        self.status["writerFence"]["epoch"]=2
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
+            self.initial()
+        self.status["writerFence"]["epoch"]=1
+        self.status["writerFence"]["leases"]={"sync":{"sequence":1}}
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
+            self.initial()
+        self.status["writerFence"]["leases"]={}
+        self.status["accountEnrollment"]["allocations"]["sync"]["livePvcUid"]=uid()
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_enrollment_mismatch"):
+            self.initial()
+        self.initial_account_status()
+        self.status["accountWatermark"]=None
+        with self.assertRaisesRegex(RecoveryError,"startup_initial_account_watermark_missing"):
+            self.initial()
+
+    def test_recovery_identity_must_match_verified_checkpoint(self):
+        self.expected["identitySha256"]["key.pem"]="0"*64
+        with self.assertRaisesRegex(RecoveryError,"startup_checkpoint_identity_mismatch"):
+            self.build()
+        self.expected["identitySha256"]["key.pem"]=hashlib.sha256(
+            (self.home/"key.pem").read_bytes()).hexdigest()
+        self.expected["deviceId"]="BBBBBBB-"*7+"BBBBBBB"
+        with self.assertRaisesRegex(RecoveryError,"device_id_not_in_config"):
+            self.build()
 
     def test_frozen_or_stale_manifest_rejected(self):
         self.status["writerFence"]["phase"]="freezing"
