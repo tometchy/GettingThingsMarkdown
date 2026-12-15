@@ -821,6 +821,43 @@ def main(endpoints):
             else:
                 raise AssertionError("ordinary account update reopened admitted handoff")
             assert witness.status(tenant)==joined
+            close_args=[*seal_args[:-1],"--close-writer-handoff"]
+            def cancel(receipt_digest):
+                return json.loads(run(*close_args,data=json.dumps({"expectedGeneration":5,
+                    "engineVersion":"v2.1.7","receiptDigest":receipt_digest}).encode(),check=False,timeout=420))
+            health()
+            assert cancel("0"*64).get("reason")=="account_handoff_close_conflict"
+            assert witness.status(tenant)==joined
+            closed=cancel(digest(ready["receipt"]))
+            assert closed.get("state")=="account_handoff_closed",closed.get("reason")
+            assert closed["activationAllowed"] is False
+            closed_state=witness.status(tenant)
+            assert closed_state.get("accountHandoff") is None and closed_state.get("writerFence") is None
+            assert closed_state["accountHandoffClosed"]==closed["receipt"]
+            for field in ("anchor","accountWatermark","accountCheckpoint","refs","accountEnrollment"):
+                assert closed_state[field]==joined[field]
+            assert verify(closed["receipt"],witness_pub)["receiptDigest"]==digest(ready["receipt"])
+            assert cancel(digest(ready["receipt"]))==closed
+            assert witness.status(tenant)==closed_state
+            try:
+                prepare_account_handoff(witness,tenant,receipt["proofs"])
+            except RecoveryError:
+                pass
+            else:
+                raise AssertionError("cancelled handoff replayed")
+            assert witness.status(tenant)==closed_state
+            health()
+            assert http(b,"/api/account",200,token=changed["accessToken"])==view
+            after_cancel_password=secrets.token_hex(20)
+            updated=http(a,"/api/account/password",200,{"currentPassword":new_password,
+                "newPassword":after_cancel_password},token=changed["accessToken"])
+            assert updated["account"]==view
+            committed(tenant,5,6)
+            advanced=witness.status(tenant)
+            assert advanced.get("accountHandoffClosed") is None and advanced.get("accountCheckpoint") is None
+            assert advanced.get("writerFence") is None
+            http(b,"/api/account",401,token=changed["accessToken"])
+            assert http(b,"/api/account",200,token=updated["accessToken"])==view
             assert not obj("-n",tenant,"get","pods")["items"]
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")

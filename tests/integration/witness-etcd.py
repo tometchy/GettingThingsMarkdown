@@ -413,7 +413,56 @@ def main():
         else:
             raise AssertionError("backward witness clock accepted")
         assert store.read(dynamic_tenant)==after_refresh
+        now[0]+=writer_fence.CLOCK_SKEW+1
+        def close_proofs(receipt,at):
+            return {role:sign({"schema":1,"kind":"account_handoff_role_closed",**binding,
+                "role":role,"allocationDigest":digest(sealed["accountEnrollment"]["allocations"][role]),
+                "nativeReady":True,"receiptDigest":digest(receipt),"verifiedUnix":at},
+                root/(role+"-tenant.key")) for role in ("sync","history")}
+        def close(receipt,proofs):
+            return writer_fence.close_account_handoff(dw2,dynamic_tenant,digest(receipt),proofs)
+        fresh_close=close_proofs(refreshed,now[0])
+        for receipt,proofs in ((first,close_proofs(first,now[0])),
+                               (refreshed,refreshed_pair),
+                               (refreshed,{"sync":fresh_close["history"],"history":fresh_close["sync"]}),
+                               (refreshed,close_proofs(refreshed,now[0]-writer_fence.STOP_EVIDENCE_TTL-1))):
+            try:
+                close(receipt,proofs)
+            except RecoveryError:
+                pass
+            else:
+                raise AssertionError("invalid handoff cancellation accepted")
+            assert store.read(dynamic_tenant)==after_refresh
+        closed=close(refreshed,fresh_close)
+        after_close=store.read(dynamic_tenant)
+        assert after_close[1]>after_refresh[1]
+        assert dw1.status(dynamic_tenant)["accountHandoffClosed"]==closed
+        assert dw1.status(dynamic_tenant).get("accountHandoff") is None
+        assert close(refreshed,fresh_close)==closed
+        assert store.read(dynamic_tenant)==after_close
+        for rejected in (refreshed_pair,handoff_proofs(now[0]+writer_fence.CLOCK_SKEW)):
+            try:
+                writer_fence.prepare_account_handoff(dw1,dynamic_tenant,rejected)
+            except RecoveryError as exc:
+                assert str(exc)=="account_handoff_proof_before_close",str(exc)
+            else:
+                raise AssertionError("closed handoff replayed")
+            assert store.read(dynamic_tenant)==after_close
+        now[0]+=writer_fence.CLOCK_SKEW+1
+        reopened=writer_fence.prepare_account_handoff(dw1,dynamic_tenant,handoff_proofs(now[0]))
+        assert reopened!=refreshed
+        after_reopen=store.read(dynamic_tenant)
+        try:
+            close(refreshed,fresh_close)
+        except RecoveryError:
+            pass
+        else:
+            raise AssertionError("old cancellation removed new receipt")
+        assert store.read(dynamic_tenant)==after_reopen
+        close(reopened,close_proofs(reopened,now[0]))
+        assert dw1.challenge(dynamic_tenant,"anchor",alias=dynamic_alias)["payload"]["purpose"]=="account_pre_enrollment"
         now[0]=saved_now
+        print("PASS: account handoff cancellation, exact retry, old proof rejection, new receipt and ordinary challenge")
         print("PASS: account handoff exact retry, expired receipt refresh, signed stale/future proof and clock rollback rejection on real quorum")
         print("PASS: watermarked alias reservation race, retry, expiry without reuse, substitution and minority refusal")
         print("PASS: real three-member etcd CAS, concurrent witnesses, minority refuses reads/writes, recovery preserves signed state")

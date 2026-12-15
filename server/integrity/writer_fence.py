@@ -64,7 +64,7 @@ def account_handoff_receipt(s, key, *, private=False):
     return data
 
 
-def account_handoff_proof_times(s, binding, roles, proofs):
+def account_handoff_proof_times(s, binding, roles, proofs, *, receipt_digest=None):
     """Verify both role signatures and bindings, independently of wall time."""
     require(isinstance(proofs,dict) and set(proofs)==set(ROLES),"account_handoff_proof_pair")
     times={}
@@ -73,6 +73,8 @@ def account_handoff_proof_times(s, binding, roles, proofs):
         expected={"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,
                   "allocationDigest":digest(s["accountEnrollment"]["allocations"][role]),
                   "nativeReady":True}
+        if receipt_digest is not None:
+            expected.update(kind="account_handoff_role_closed",receiptDigest=receipt_digest)
         require(isinstance(data,dict) and type(data.get("verifiedUnix")) is int
                 and data=={**expected,"verifiedUnix":data["verifiedUnix"]}
                 and data["nativeReady"] is True and type(data["schema"]) is int,
@@ -102,6 +104,11 @@ def prepare_account_handoff(w, tenant, proofs):
             return all(max(committed,now-STOP_EVIDENCE_TTL)<=t<=now+CLOCK_SKEW
                        for t in observed.values())
         require(fresh(times),"account_handoff_role_proof_mismatch_or_stale")
+        if s.get("accountHandoffClosed") is not None:
+            closed=account_handoff_closed(s,w.key,private=True)
+            require(now>=closed["closedUnix"],"account_handoff_clock_rollback")
+            require(all(t>closed["closedUnix"]+CLOCK_SKEW for t in times.values()),
+                    "account_handoff_proof_before_close")
         if s.get("accountHandoff") is not None:
             prior=account_handoff_receipt(s,w.key,private=True)
             previous=account_handoff_proof_times(s,binding,roles,prior["proofs"])
@@ -119,6 +126,61 @@ def prepare_account_handoff(w, tenant, proofs):
                       "proofs":proofs,"activationAllowed":False},w.key)
         s["accountHandoff"]=receipt
         return receipt
+
+
+def account_handoff_closed(s,key,*,private=False):
+    binding=account_handoff_binding(s,key,private=private)
+    data=verify(s["accountHandoffClosed"],key,private=private)
+    require(isinstance(data,dict) and all(isinstance(data.get(k),str)
+                and re.fullmatch(r"[a-f0-9]{64}",data[k]) for k in ("receiptDigest","proofsDigest"))
+            and type(data.get("closedUnix")) is int
+            and data["closedUnix"]>=verify(s["anchor"],key,private=private)["committedUnix"]
+            and data=={"schema":1,"kind":"account_handoff_closed",**binding,
+                       "receiptDigest":data["receiptDigest"],"proofsDigest":data["proofsDigest"],
+                       "closedUnix":data["closedUnix"],"activationAllowed":False},
+            "account_handoff_closed_mismatch")
+    return data
+
+
+def close_account_handoff(w,tenant,receipt_digest,proofs):
+    """Cancel only pre-admission readiness. Never authorize a writer."""
+    from account_alias import store_for,status
+    store_for(w)
+    require(isinstance(receipt_digest,str) and re.fullmatch(r"[a-f0-9]{64}",receipt_digest),
+            "account_handoff_close_conflict")
+    with w.transaction(tenant) as s:
+        require(s.get("writerFence") is None and s["repair"] is None
+                and s["challenge"] is None and s.get("providerHandoff") is None,
+                "account_handoff_not_stopped")
+        binding=account_handoff_binding(s,w.key,private=True)
+        reservation=status(w,binding["alias"])
+        require(reservation.get("tenant")==tenant and reservation.get("state")=="bound"
+                and reservation.get("routingAllowed") is False,"account_handoff_alias_not_bound")
+        roles=w.trust(tenant,s)
+        times=account_handoff_proof_times(s,binding,roles,proofs,receipt_digest=receipt_digest)
+        now=w.now()
+        if s.get("accountHandoffClosed") is not None:
+            closed=account_handoff_closed(s,w.key,private=True)
+            require(now>=closed["closedUnix"],"account_handoff_clock_rollback")
+            if s.get("accountHandoff") is None:
+                require(closed["receiptDigest"]==receipt_digest and closed["proofsDigest"]==digest(proofs),
+                        "account_handoff_close_conflict")
+                return s["accountHandoffClosed"]
+        require(s.get("accountHandoff") is not None and digest(s["accountHandoff"])==receipt_digest,
+                "account_handoff_close_conflict")
+        previous=account_handoff_proof_times(s,binding,roles,
+                    account_handoff_receipt(s,w.key,private=True)["proofs"])
+        committed=verify(s["anchor"],w.key,private=True)["committedUnix"]
+        require(all(max(committed,now-STOP_EVIDENCE_TTL,previous[r])<=times[r]<=now+CLOCK_SKEW
+                    for r in ROLES),"account_handoff_role_proof_mismatch_or_stale")
+        # A future admission reservation MUST serialize with this CAS and
+        # make cancellation unavailable before any workload is admitted.
+        closed=sign({"schema":1,"kind":"account_handoff_closed",**binding,
+                     "receiptDigest":receipt_digest,"proofsDigest":digest(proofs),
+                     "closedUnix":now,"activationAllowed":False},w.key)
+        s.pop("accountHandoff")
+        s["accountHandoffClosed"]=closed
+        return closed
 
 
 def state(s):

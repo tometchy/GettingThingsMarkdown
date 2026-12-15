@@ -181,3 +181,5 @@ Distributed auth admission adds one bounded signed coordination record (up to 60
 
 
 Initial paired Sync checkpoint sealing reuses the enrolled final LVs and both existing Git replicas with a bounded in-memory encrypted native archive, short-lived native read-only check and existing SSH/mTLS transfer. Include duplicated encrypted checkpoint bytes, capture/readback CPU/RAM, Git history growth and retry time in measured cost and retention accounting before commercial admission. No new permanent service, third data copy, paid resource or plan-price change.
+
+Pre-admission cancellation reuses existing hosts and the existing quorum CAS, with two bounded stopped-role verifications and one signed per-account closure record removed on the next anchor. No new resource or price change; measure actual verification latency as part of recovery testing.

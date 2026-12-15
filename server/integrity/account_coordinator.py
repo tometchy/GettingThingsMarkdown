@@ -69,7 +69,7 @@ def host_command(host):
 HOST_DIAGNOSTIC_CODES = frozenset("""
     account_history_not_promoted account_handoff_checkpoint_missing account_handoff_checkpoint_mismatch
     account_handoff_enrollment_missing account_handoff_requires_paired_enrollment
-    account_handoff_anchor_mismatch account_handoff_watermark_missing account_handoff_read_only
+    account_handoff_anchor_mismatch account_handoff_watermark_missing account_handoff_read_only account_handoff_close_conflict account_handoff_closed_mismatch
     invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
     invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
     insecure_host_lock account_host_identity_mismatch account_host_node_mismatch
@@ -521,6 +521,47 @@ def prepare_writer_handoff(alias_client,coordinator,cfg,tenant,alias,witness_pub
             "receipt":receipt,"activationAllowed":False}
 
 
+def close_writer_handoff(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_generation,
+                         version,receipt_digest,*,clock=time.time,receive=call_host_request):
+    """Cancel exact unadmitted receipt with both stopped native roles."""
+    from writer_fence import account_handoff_binding,account_handoff_closed
+    require(type(expected_generation) is int and expected_generation>1 and isinstance(version,str)
+            and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version)
+            and isinstance(receipt_digest,str) and re.fullmatch(r"[a-f0-9]{64}",receipt_digest),
+            "invalid_checkpoint_request")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    existing_enrollment(status,tenant,alias)
+    binding=account_handoff_binding(status,witness_public)
+    require(binding["generation"]==expected_generation and status["challenge"] is None
+            and status["repair"] is None and status.get("writerFence") is None,
+            "account_handoff_not_stopped")
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    def outcome(state):
+        require(state.get("accountHandoff") is None and state.get("writerFence") is None
+                and account_handoff_binding(state,witness_public)==binding
+                and state.get("accountHandoffClosed") is not None,
+                "account_handoff_close_conflict")
+        value=account_handoff_closed(state,witness_public)
+        require(value["receiptDigest"]==receipt_digest,"account_handoff_close_conflict")
+        return {"state":"account_handoff_closed","tenant":tenant,"generation":expected_generation,
+                "receipt":state["accountHandoffClosed"],"activationAllowed":False}
+    if status.get("accountHandoff") is None:
+        return outcome(status)
+    require(digest(status["accountHandoff"])==receipt_digest,"account_handoff_close_conflict")
+    hosts=enrolled_hosts(status,cfg)
+    request={"tenant":tenant,"alias":alias,"action":"handoff-close","generation":expected_generation,
+             "engineVersion":version,"receiptDigest":receipt_digest}
+    proofs={role:receive(hosts[role],request) for role in ROLES}
+    require(coordinator.call({"action":"status","tenant":tenant})==status,"account_handoff_state_changed")
+    result=coordinator.call({"action":"account-handoff-close","tenant":tenant,
+                             "receiptDigest":receipt_digest,"proofs":proofs})
+    confirmed=coordinator.call({"action":"status","tenant":tenant})
+    require(confirmed.get("accountHandoffClosed")==result
+            and account_handoff_closed(confirmed,witness_public)["proofsDigest"]==digest(proofs),
+            "account_handoff_outcome_uncertain")
+    return outcome(confirmed)
+
+
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
     """Finish only a signed candidate already on Sync; never allocate or mint credentials."""
     enrollment=existing_enrollment(state,tenant,alias)
@@ -787,6 +828,7 @@ def main():
                    help="Private expectedVersion/previousDigest/technical/account JSON from stdin")
     operation.add_argument("--seal-sync-checkpoint",action="store_true")
     operation.add_argument("--prepare-writer-handoff",action="store_true")
+    operation.add_argument("--close-writer-handoff",action="store_true")
     p.add_argument("--witness-public")
     a = p.parse_args()
     try:
@@ -814,15 +856,17 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
-        elif a.seal_sync_checkpoint or a.prepare_writer_handoff:
+        elif a.seal_sync_checkpoint or a.prepare_writer_handoff or a.close_writer_handoff:
             import sys
             trust_file(a.witness_public)
             request=decode(sys.stdin.buffer.read(MAX+1))
-            require(isinstance(request,dict) and set(request)=={"expectedGeneration","engineVersion"},
+            fields={"expectedGeneration","engineVersion"}
+            require(isinstance(request,dict) and set(request)==(fields|{"receiptDigest"} if a.close_writer_handoff else fields),
                     "invalid_checkpoint_request")
-            operation=seal_sync_checkpoint if a.seal_sync_checkpoint else prepare_writer_handoff
+            operation=close_writer_handoff if a.close_writer_handoff else (seal_sync_checkpoint if a.seal_sync_checkpoint else prepare_writer_handoff)
+            extra=[request["receiptDigest"]] if a.close_writer_handoff else []
             result=operation(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
-                             request["expectedGeneration"],request["engineVersion"])
+                             request["expectedGeneration"],request["engineVersion"],*extra)
         else:
             result=enroll(*args)
         print(json.dumps(result,separators=(",",":")))

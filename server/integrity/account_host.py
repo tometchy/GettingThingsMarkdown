@@ -384,7 +384,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready"))
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close"))
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -635,9 +635,12 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
             "account_history_image_or_role_invalid")
     from sync_checkpoint import read_at_anchor, initial_summary
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
-    require(set(request)=={"tenant","alias","action","generation","engineVersion"}
+    close=request.get("action")=="handoff-close"
+    fields={"tenant","alias","action","generation","engineVersion"}
+    require(set(request)==(fields|{"receiptDigest"} if close else fields)
+            and (not close or (isinstance(request["receiptDigest"],str) and re.fullmatch(r"[a-f0-9]{64}",request["receiptDigest"])))
             and request["tenant"]==tenant and request["alias"]==alias
-            and request["action"] in ("checkpoint-read","handoff-ready")
+            and request["action"] in ("checkpoint-read","handoff-ready","handoff-close")
             and type(request["generation"]) is int and request["generation"]>1
             and isinstance(request["engineVersion"],str)
             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",request["engineVersion"]),
@@ -672,8 +675,8 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
         check()
         require(current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)==(anchor,snap),
                 "checkpoint_state_changed")
-        if request["action"]=="handoff-ready":
-            from writer_fence import account_handoff_binding
+        if request["action"] in ("handoff-ready","handoff-close"):
+            from writer_fence import account_handoff_binding,account_handoff_receipt
             require(history_image is None,"account_handoff_read_only")
             if role=="history":
                 require(root.stat().st_uid==UID,"account_history_not_promoted")
@@ -693,7 +696,13 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
             check()
             require(witness.call({"action":"status","tenant":tenant})==state,
                     "checkpoint_state_changed")
-            return sign({"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,
+            extra={}
+            if close:
+                require(state.get("accountHandoff") is not None and digest(state["accountHandoff"])==request["receiptDigest"],
+                        "account_handoff_close_conflict")
+                account_handoff_receipt(state,witness_public)
+                extra={"kind":"account_handoff_role_closed","receiptDigest":request["receiptDigest"]}
+            return sign({"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,**extra,
                          "allocationDigest":digest(state["accountEnrollment"]["allocations"][role]),
                          "nativeReady":True,"verifiedUnix":int(clock())},replica)
         result={"generation":snap["generation"],"refsDigest":digest(snap["refs"]),
@@ -1287,7 +1296,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1333,7 +1342,7 @@ def main():
             if request:
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1349,7 +1358,7 @@ def main():
                             recovery_identity=a.recovery_identity)
                         print(json.dumps({"state":result,"activationAllowed":False}))
                         return 0
-                    if request["action"] in ("checkpoint-read","handoff-ready"):
+                    if request["action"] in ("checkpoint-read","handoff-ready","handoff-close"):
                         result=read_checkpoint_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
                             transport["configPublic"],transport["witnessPublic"],transport.get("syncImage"),
                             history_image=a.promote_history_image)

@@ -234,6 +234,9 @@ class Witness:
         if state.get("accountHandoff") is not None:
             from writer_fence import account_handoff_receipt
             account_handoff_receipt(state,self.key,private=True)
+        if state.get("accountHandoffClosed") is not None:
+            from writer_fence import account_handoff_closed
+            account_handoff_closed(state,self.key,private=True)
         return state
 
     def read_state(self, path, tenant):
@@ -460,6 +463,7 @@ class Witness:
                       "previousDigest": s["anchorDigest"], "refsDigest": digest(a), "committedUnix": self.now()}
             s.update(generation=generation, refs=a, anchorDigest=digest(record), challenge=None)
             s["anchor"] = sign(record, self.key)
+            s.pop("accountHandoffClosed",None)
             if purpose=="account_sync_checkpoint":
                 from writer_fence import account_handoff_base
                 s["accountCheckpoint"]=sign({"schema":1,"kind":"account_sync_checkpoint_anchor",
