@@ -46,13 +46,27 @@ def configuration(raw):
     require(isinstance(volumes, dict) and set(volumes) == set(ids["pvcUids"]),
             "incomplete_lvm_inventory")
     seen = set()
+    base = {"vgName", "vgUuid", "lvUuid"}
+    pinned = base | {"pvUid", "mount"}
     for pvc, entry in volumes.items():
-        require(isinstance(entry, dict) and set(entry) == {"vgName", "vgUuid", "lvUuid"}
+        require(isinstance(entry, dict) and set(entry) in (base, pinned)
                 and isinstance(entry["vgName"], str) and VG.fullmatch(entry["vgName"])
                 and all(isinstance(entry[k], str) and LVM_UUID.fullmatch(entry[k])
                         for k in ("vgUuid", "lvUuid")), "invalid_lvm_volume")
         require(entry["lvUuid"] not in seen, "shared_lvm_volume")
         seen.add(entry["lvUuid"])
+        if set(entry) == pinned:
+            require(isinstance(entry["pvUid"], str) and UID.fullmatch(entry["pvUid"])
+                    and isinstance(entry["mount"], str), "invalid_pinned_pv_slot")
+            path = Path(entry["mount"])
+            require(path.is_absolute() and path != Path("/") and str(path) == entry["mount"]
+                    and ".." not in path.parts, "invalid_pinned_pv_slot")
+    modes = {"pvUid" in entry for entry in volumes.values()}
+    require(len(modes) == 1, "mixed_pv_slot_inventory")
+    if True in modes:
+        require(len({v["pvUid"] for v in volumes.values()}) == len(volumes)
+                and len({v["mount"] for v in volumes.values()}) == len(volumes),
+                "duplicate_pv_slot")
     return raw
 
 

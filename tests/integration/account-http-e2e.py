@@ -44,11 +44,36 @@ from recovery_witness import Witness, account_watermark
 from witness_api import make_server, tls_context
 from witness_etcd import EtcdStore
 from witness_watermark import WatermarkedStore
+from startup_mounts import mount_entries, unescape
 
 EMAIL = "account-e2e@example.invalid"
 IMAGE = "gtm/controlplane:account-e2e"
 CLASS = "gtmd-ci-http-account"
 ROLES = ("sync", "history")
+POOL_ROOT = Path("/run/gtmd-account-e2e")
+
+
+def role_host_namespace(role, lock, machine, config):
+    # Disposable runner: share only this role's pool, never its identity or lock.
+    assert os.geteuid() == 0 and role in ROLES
+    own = str(POOL_ROOT/role)
+    def propagated():
+        result = []
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields = line.split(" - ",1)[0].split()
+            flags = fields[6:]
+            if any(f.startswith(("shared:","master:")) for f in flags):
+                result.append((unescape(fields[4]),flags))
+        return result
+    assert any(p == own and any(f.startswith("shared:") for f in flags)
+               for p,flags in propagated()), "role pool must be shared"
+    for path,_ in propagated():
+        if path != own:
+            run("mount","--make-private",path)
+    assert [p for p,_ in propagated()] == [own], "unexpected shared role mount"
+    run("mount","--bind",lock,"/run/lock/gtmd-lvm-fence.lock")
+    run("mount","--bind",machine,"/etc/machine-id")
+    os.execv("/usr/sbin/sshd",["sshd","-D","-e","-f",config])
 
 
 def run(*args, data=None, check=True, timeout=120):
@@ -374,8 +399,8 @@ def main(endpoints):
             host.mkdir(mode=0o700)
             (host/"keys").mkdir(mode=0o700)
             write(host/"lock",b"")
-            pool = host/"pool"
-            pool.mkdir(mode=0o700)
+            pool = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix="pool-",dir=POOL_ROOT/role)))
             disk_id = str(i+1)*24
             storage["nodes"].append({"name":node_name,"uid":node["uid"],
                 "hostname":node["labels"]["kubernetes.io/hostname"],"cloud":clouds[role],
@@ -459,13 +484,38 @@ def main(endpoints):
 
         def start_host(role):
             host,mount,address,ssh_port,_,_ = host_info[role]
-            daemon = subprocess.Popen(["unshare","--mount","--propagation","private","sh","-ec",
-                'mount --bind "$1" /run/lock/gtmd-lvm-fence.lock; mount --bind "$2" /etc/machine-id; exec /usr/sbin/sshd -D -e -f "$3"',
-                "sh",str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
+            daemon = subprocess.Popen(["unshare","--mount","--propagation","unchanged",
+                sys.executable,str(Path(__file__).resolve()),"--role-host-namespace",role,
+                str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             daemons[role] = daemon
             stack.callback(stop_host,daemon,role_mounts[role])
             eventually(lambda: listening(address,ssh_port))
+        def verify_node_mounts():
+            devices = set()
+            for role in ROLES:
+                node = host_info[role][4]
+                peer = host_info[next(r for r in ROLES if r != role)][4]
+                host_prefix = ["nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt"]
+                node_prefix = ["docker","exec",node]
+                host_entries = mount_entries(run(*host_prefix,"cat","/proc/self/mountinfo").decode())
+                node_entries = mount_entries(run(*node_prefix,"cat","/proc/self/mountinfo").decode())
+                peer_entries = mount_entries(run("docker","exec",peer,"cat","/proc/self/mountinfo").decode())
+                for path in role_mounts[role]:
+                    local = [m for m in host_entries if m["path"] == str(path)]
+                    visible = [m for m in node_entries if m["path"] == str(path)]
+                    assert len(local) == len(visible) == 1, "missing or stacked kind PV mount"
+                    for m in (local[0],visible[0]):
+                        assert m["root"] == "/" and m["filesystem"] == "ext4"
+                        assert "rw" in m["options"] and "rw" in m["super"]
+                    dev = local[0]["device"]
+                    assert dev == visible[0]["device"] and dev not in devices
+                    devices.add(dev)
+                    assert not any(m["path"] == str(path) for m in peer_entries)
+                    assert run(*host_prefix,"stat","-c","%d:%i",path) == run(*node_prefix,"stat","-c","%d:%i",path)
+            assert len(devices) == 3
+            print("HTTP E2E: three native PV filesystems visible on their exact kind nodes",flush=True)
+
         Path("/run/sshd").mkdir(exist_ok=True,mode=0o755)
         for role,(host,mount,address,ssh_port,node_name,node_uid) in host_info.items():
             write(host/"storage.json",storage)
@@ -586,6 +636,7 @@ def main(endpoints):
                 "findmnt","--noheadings","--output","MAJ:MIN","--mountpoint",m).strip()
                 for m in role_mounts["sync"]]
             assert all(sync_devices) and len(set(sync_devices))==2
+            verify_node_mounts()
             http(b,"/api/auth/register",409,{**login,"password":secrets.token_hex(20),"plan":"basic"})
             http(b,"/api/auth/resend-verification",200,{"email":EMAIL})
             assert len(smtp.links)==2
@@ -788,6 +839,7 @@ def main(endpoints):
             assert history_identity()==original and witness.status(tenant)==sealed
             print("HTTP E2E: verify both native roles and commit exact signed handoff",flush=True)
             health()
+            verify_node_mounts()
             ready=handoff()
             assert ready.get("state")=="account_handoff_ready",ready.get("reason")
             assert ready["activationAllowed"] is False
@@ -872,6 +924,9 @@ def main(endpoints):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--role-host-namespace"]:
+        role_host_namespace(*sys.argv[2:])
+        raise SystemExit(1)
     p = argparse.ArgumentParser()
     p.add_argument("--endpoint",action="append",required=True)
     main(p.parse_args().endpoint)

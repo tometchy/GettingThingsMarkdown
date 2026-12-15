@@ -312,11 +312,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build only the storage controller
         run: docker build -f server/storage-controller/Dockerfile -t gtm/storage-controller:ci .
+      - name: Prepare disposable role-local mount propagation roots
+        run: |
+          for role in sync history; do
+            path="/run/gtmd-account-e2e/$role"
+            sudo install -d -m 0700 "$path"
+            sudo mount --bind "$path" "$path"
+            sudo mount --make-rshared "$path"
+          done
       - uses: helm/kind-action@v1.14.0
         id: kind_ready
         with:
           cluster_name: gtm
-          config: infrastructure/kind/config.yaml
+          config: tests/integration/account-kind.yaml
       - uses: azure/setup-helm@v4.3.0
         id: helm_ready
         with:

@@ -73,6 +73,56 @@ class Tests(unittest.TestCase):
         with self.assertRaises(RecoveryError):
             self.bound()
 
+    def account_slot(self):
+        slot = self.root/"slot-01"
+        slot.mkdir()
+        pv_uid = self.rows[self.pvpath]["metadata"]["uid"]
+        self.cfg["volumes"][self.pvc].update(pvUid=pv_uid, mount=str(slot))
+        self.rows[self.pvpath]["spec"]["local"]["path"] = str(slot)
+        self.rows[self.nspath]["metadata"]["annotations"] = {"gtmd.io/account-bootstrap-alias":"alias"}
+        self.rows[self.claimpath]["metadata"]["annotations"] = {
+            "gtmd.io/account-bootstrap-alias":"alias","gtmd.io/target-pv-uid":pv_uid}
+        return slot
+
+    def test_account_pinned_slot(self):
+        slot = self.account_slot()
+        self.assertEqual(self.bound(), {self.pvc:slot})
+        del self.rows[self.nspath]["metadata"]["annotations"]
+        self.assertEqual(self.bound(), {self.pvc:slot})
+
+    def test_account_never_falls_back_to_pvc_path(self):
+        self.account_slot()
+        entry = self.cfg["volumes"][self.pvc]
+        del entry["pvUid"]
+        del entry["mount"]
+        self.rows[self.pvpath]["spec"]["local"]["path"] = str(self.path)
+        with self.assertRaisesRegex(RecoveryError,"account_requires_pinned_pv_slots"):
+            self.bound()
+
+    def test_pinned_slot_rejects_substitution(self):
+        slot = self.account_slot()
+        entry = self.cfg["volumes"][self.pvc]
+        original = dict(entry)
+        for key,value in (("pvUid",uid()),("mount",str(self.root)),("mount",str(self.root.parent))):
+            entry[key] = value
+            with self.assertRaises(RecoveryError):
+                self.bound()
+            entry.update(original)
+        link = self.root/"link"
+        link.symlink_to(slot, target_is_directory=True)
+        entry["mount"] = str(link)
+        self.rows[self.pvpath]["spec"]["local"]["path"] = str(link)
+        with self.assertRaisesRegex(RecoveryError,"pinned_pv_slot_mismatch"):
+            self.bound()
+        entry.update(original)
+        self.rows[self.pvpath]["spec"]["local"]["path"] = str(slot)
+        self.rows[self.claimpath]["metadata"]["annotations"]["gtmd.io/target-pv-uid"] = uid()
+        with self.assertRaisesRegex(RecoveryError,"account_claim_slot_mismatch"):
+            self.bound()
+        del entry["mount"]
+        with self.assertRaisesRegex(RecoveryError,"invalid_lvm_volume"):
+            self.bound()
+
     def test_reject_mismatches(self):
         cases = [(self.pvpath, "spec", "persistentVolumeReclaimPolicy", "Delete"),
                  (self.pvpath, "spec", "nodeAffinity", {}),
