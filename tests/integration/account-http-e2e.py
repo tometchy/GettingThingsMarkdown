@@ -57,6 +57,7 @@ def role_host_namespace(role, lock, machine, config):
     # Disposable runner: share only this role's pool, never its identity or lock.
     assert os.geteuid() == 0 and role in ROLES
     own = str(POOL_ROOT/role)
+    print(f"HTTP E2E: {role} checking mount propagation",flush=True)
     def propagated():
         result = []
         for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -71,9 +72,13 @@ def role_host_namespace(role, lock, machine, config):
         if path != own:
             run("mount","--make-private",path)
     assert [p for p,_ in propagated()] == [own], "unexpected shared role mount"
+    print(f"HTTP E2E: {role} binding private identity and lock",flush=True)
     run("mount","--bind",lock,"/run/lock/gtmd-lvm-fence.lock")
     run("mount","--bind",machine,"/etc/machine-id")
-    os.execv("/usr/sbin/sshd",["sshd","-D","-e","-f",config])
+    # OpenSSH uses argv[0] for re-exec and requires an absolute path.
+    print(f"HTTP E2E: {role} role mount isolation ready; starting sshd",flush=True)
+    sshd = "/usr/sbin/sshd"
+    os.execv(sshd,[sshd,"-D","-e","-f",config])
 
 
 def run(*args, data=None, check=True, timeout=120):
@@ -487,10 +492,15 @@ def main(endpoints):
             daemon = subprocess.Popen(["unshare","--mount","--propagation","unchanged",
                 sys.executable,str(Path(__file__).resolve()),"--role-host-namespace",role,
                 str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                stderr=subprocess.DEVNULL)
             daemons[role] = daemon
             stack.callback(stop_host,daemon,role_mounts[role])
-            eventually(lambda: listening(address,ssh_port))
+            def host_ready():
+                rc = daemon.poll()
+                if rc is not None:
+                    raise RuntimeError(f"account_fixture_{role}_sshd_exited_{rc}")
+                return listening(address,ssh_port)
+            eventually(host_ready)
         def verify_node_mounts():
             devices = set()
             for role in ROLES:
