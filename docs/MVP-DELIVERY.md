@@ -55,6 +55,19 @@ przed wait konkretnego poda. Wszystkie asercje fencing pozostają bez zmian.
 Finalne CI po tej poprawce zaliczone.
 
 
+### Organizacja sesji implementacyjnych (decyzja właściciela 2026-12-16)
+
+Celem jednej możliwie długiej sesji jest ukończenie pozostałego etapu,
+a przy rzeczywistym limicie środowiska największego spójnego zakresu
+funkcjonalnego. Pracuj przez kolejne bramki bez zatrzymywania się po
+pojedynczej poprawce, commicie czy uruchomieniu CI. Grupuj kod, testy i
+dokumentację; pełne GitHub Actions domyślnie dopiero po zintegrowaniu
+zakresu. Celowana wcześniejsza walidacja jest dopuszczalna przy
+konkretnej blokadzie, bez osłabiania testów ani wyłączania workflow.
+Podczas CI wykonuj niezależne prace. Szczegółowe zasady w AGENTS.md.
+Nie zmienia to kryteriów odbioru, wag, gwarancji ani obowiązku zielonego
+CI na dokładnym head i po merge na main.
+
 ### Raportowanie postępu etapów (od 2026-12-14)
 
 Szacuj realizację **aktualnego etapu**, nie procent całego MVP, czas pracy
@@ -188,3 +201,5 @@ Development 2026-12-15 — pre-admission handoff cancellation: private --close-w
 Exact-head CI [49515462136](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/49515462136) at ba3932192ee0399f92fb5c12cac014e9c0c8e7b8 passed all 10 jobs, including native HTTP pre-admission cancellation and quorum. No admission or live writer activation yet. The next implementation increment accepts independently pinned PV UID and canonical slot path in the existing LVM inventory and mount binding, requires them for account namespaces, checks immutable PVC allocation annotations, and preserves the original PVC-UID path for legacy recovery. No unpinned account fallback. Tests cover substitution and symlinks. The existing HTTP E2E now uses role-specific shared data-pool mount roots in a disposable kind configuration and compares exact device, filesystem and inode on the assigned node, with separate Sync data/live devices and no peer-node mount. This is node visibility, not yet a pod-mount or activation proof. New checks await CI. No requirements, pricing, storage-copy count or admission policy change.
 
 Exact-head CI [49550316354](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/49550316354) at e40e67762a3ec416ac7734794de5db8a34a44d81 finished 9/10 PASS; storage-lvm passed, storage-controller-kind failed in account-http-e2e.py start_host (fixture readiness timeout before registration). The new namespace launcher passed a relative argv[0] to sshd, contrary to OpenSSH re-exec requirements; this is a concrete defect and likely cause, not confirmed by the suppressed child stderr. The correction passes the absolute executable as argv[0], checks premature daemon exit immediately and emits safe phase diagnostics. All native mount/device/inode/isolation assertions are unchanged. Re-run exact-head CI before claiming node visibility; no workload or writer activation evidence. No change to product requirements, security policy, prices or storage copies.
+
+Exact-head CI [49570370929](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/49570370929) at `4d3b8cfe3bd8fe3ecbb00f8a219936b7ff0b4f3e` finished 9/10 PASS; only `storage-controller-kind` failed. The child emitted `HTTP E2E: sync checking mount propagation` and then exited with code 1 (`account_fixture_sync_sshd_exited_1`), before the private identity/lock binding and sshd launch. The absolute argv[0] fix did not resolve this failure; the specific assertion or mount command remains unconfirmed because child stderr was suppressed. Reproduce the role namespace mount propagation setup, distinguish shared/master flags and mount command failures with safe diagnostics, preserve role isolation and native device/inode assertions. No verified node/pod mount or writer activation yet. Last fully green exact implementation head remains `ba3932192ee0399f92fb5c12cac014e9c0c8e7b8`, CI 49515462136 (10/10).

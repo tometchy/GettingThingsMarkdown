@@ -77,7 +77,7 @@ acceptance, not a count of mechanisms. Do not waive security requirements
 or fabricate evidence to meet the PR count. Explain necessary exceptions to
 the owner rather than silently fragmenting the plan.
 
-## Outcome-driven sessions and progress reporting (owner decision, 2026-12-14)
+## Outcome-driven sessions and progress reporting (owner decisions, 2026-12-14 and 2026-12-16)
 
 A session is a delivery unit, not a report or a single technical primitive.
 After verifying the exact current branch, CI and acceptance gates, select the
@@ -93,11 +93,36 @@ commit, CI run or documentation update is complete.
   when tied to an explicit mandatory guarantee or concrete failure and
   wire it into its caller and end-to-end test in the same increment where
   feasible. No invented gates or speculative architecture.
-- Group related fixes, implementation and tests before pushing. Use fast
-  focused checks before long native E2E; avoid repeated cancellations of
-  valuable CI by trivial pushes. Inspect real logs and fix the root cause;
-  do not weaken assertions. Run independent unblocked work while CI is
-  pending if safe; do not pretend to run tasks after a session ends.
+- **Long, milestone-oriented implementation sessions (owner decision,
+  2026-12-16):** target the entire remaining milestone in one session, or
+  the largest coherent functional scope the actual execution limits allow.
+  Use the available time and context for implementation, not short cycles
+  of diagnosis, one fix, push, status report and handoff. A substantial
+  session of 30 minutes or more is preferred when the environment permits;
+  this is a working preference, not a promise of duration or background
+  work. Do not voluntarily end just because a helper, commit or check is
+  finished, or because full CI has started. Continue into every unblocked
+  required workflow; report actual limits, not invented ones.
+- **Batch integration and CI:** prefer a local checkout/terminal when
+  available, with focused fast tests during development; if unavailable,
+  use the available repository tools and record the missing validation.
+  Accumulate related changes, tests and proportional documentation in
+  a coherent batch, using local commits or safely prepared Git objects
+  where feasible. Recheck main/head and use expected-head CAS when
+  publishing. By default run full GitHub Actions only after the integrated
+  functional batch is ready, not after each small edit or isolated
+  primitive. If remote CI is the only way to resolve a concrete blocking
+  failure, a targeted earlier validation is justified; explain why and
+  continue independent implementation. Do not disable required workflows,
+  weaken assertions, evade branch protection or cancel valuable running CI
+  merely to reduce check count. Fix failures and repeat full CI for the
+  final integrated head; keep working while CI runs when safe. Do not
+  pretend to run tasks after a session ends.
+- Prioritize existing MVP acceptance criteria over speculative hardening,
+  repeated documentation updates or extra abstractions. Prefer direct
+  implementation of complete user/operator workflows and reuse native
+  mechanisms; do not add unagreed requirements. Mandatory safety,
+  failure/retry tests, maintainability and acceptance gates are unchanged.
 - If blocked, record the exact failing command, evidence, remaining
   acceptance condition and next action; switch to another unblocked
   mandatory workflow when possible. A genuine safety boundary, tool limit,
@@ -137,8 +162,10 @@ provide a copy-ready continuation prompt with repo, authoritative docs,
 exact current main/open PR and CI, completed work, unresolved risks and
 next prioritized step. Recheck all current GitHub facts in the new session.
 Warn around 50% context if an actual reliable meter is exposed; otherwise
-state that the percentage is unavailable and proactively hand off at a
-coherent checkpoint rather than inventing a number. The new session must
+state that the percentage is unavailable. A context warning alone is
+not a reason to end the session; continue safely while actual capacity
+remains. Hand off only at a recoverable coherent checkpoint when a real
+execution/context/authorization limit prevents further useful work. The new session must
 inherit these repo rules, not only a transient chat summary.
 
 **Mandatory owner instruction (2026-12-03):** Every time you recommend
