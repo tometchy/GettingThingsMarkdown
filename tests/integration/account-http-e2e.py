@@ -110,6 +110,25 @@ def role_host_namespace(role, lock, machine, config, parent_namespace):
                 raise RuntimeError("role_mount_privatization_failed: " + str(exc)) from None
             if recursive:
                 private_subtrees.append(path)
+        # A restarted role clones the runner AFTER the other role mounted
+        # its LVs. Privatizing the inherited peer root alone preserves those
+        # mounts in this namespace forever, prevents the later propagated
+        # unmount from reaching them, and keeps the foreign LV open.
+        # Remove only the already-private foreign fixture subtree. Never
+        # use lazy/forced unmount or alter the original shared peer group.
+        foreign=POOL_ROOT/next(r for r in ROLES if r!=role)
+        if any(Path(p)==foreign or foreign in Path(p).parents for p,_ in propagation_entries()):
+            raise RuntimeError("foreign_role_pool_not_private")
+        def foreign_mounts():
+            return [Path(m["path"]) for m in mount_entries(Path("/proc/self/mountinfo").read_text())
+                    if Path(m["path"])==foreign or foreign in Path(m["path"]).parents]
+        inherited=foreign_mounts()
+        if len(inherited)!=len(set(inherited)) or any(p!=foreign and p.parent!=foreign for p in inherited):
+            raise RuntimeError("foreign_role_unexpected_mount_layout")
+        for path in sorted(inherited,key=lambda p:len(p.parts),reverse=True):
+            run("umount",path)
+        if foreign_mounts():
+            raise RuntimeError("foreign_role_mount_retained")
         remaining = propagation_entries()
         if remaining != [(str(own), (group,))]:
             raise RuntimeError("role_mount_unexpected_propagation_after_isolation")
@@ -563,6 +582,8 @@ def main(endpoints):
                 host_entries = mount_entries(run(*host_prefix,"cat","/proc/self/mountinfo").decode())
                 node_entries = mount_entries(run(*node_prefix,"cat","/proc/self/mountinfo").decode())
                 peer_entries = mount_entries(run("docker","exec",peer,"cat","/proc/self/mountinfo").decode())
+                foreign_prefix=["nsenter","--mount=/proc/"+str(daemons[next(r for r in ROLES if r!=role)].pid)+"/ns/mnt"]
+                foreign_entries=mount_entries(run(*foreign_prefix,"cat","/proc/self/mountinfo").decode())
                 for path in role_mounts[role]:
                     local = [m for m in host_entries if m["path"] == str(path)]
                     visible = [m for m in node_entries if m["path"] == str(path)]
@@ -573,10 +594,26 @@ def main(endpoints):
                     dev = local[0]["device"]
                     assert dev == visible[0]["device"] and dev not in devices
                     devices.add(dev)
-                    assert not any(m["path"] == str(path) for m in peer_entries)
+                    assert not any(m["path"] == str(path) or m["device"]==dev for m in peer_entries+foreign_entries), "foreign role retained native LV"
                     assert run(*host_prefix,"stat","-c","%d:%i",path) == run(*node_prefix,"stat","-c","%d:%i",path)
             assert len(devices) == 3
             print("HTTP E2E: three native PV filesystems visible on their exact kind nodes",flush=True)
+
+        def unmount_role_slot(role,path):
+            # A native unmount must propagate to the runner and the intended
+            # kind node, and no role namespace may retain a private LV alias.
+            prefix=["nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt"]
+            entries=mount_entries(run(*prefix,"cat","/proc/self/mountinfo").decode())
+            matching=[m for m in entries if m["path"]==str(path)]
+            assert len(matching)==1 and matching[0]["filesystem"]=="ext4"
+            device=matching[0]["device"]
+            run(*prefix,"umount",path)
+            views=[[], *[["nsenter","--mount=/proc/"+str(daemons[r].pid)+"/ns/mnt"] for r in ROLES],
+                   *[["docker","exec",host_info[r][4]] for r in ROLES]]
+            for view in views:
+                remaining=mount_entries(run(*view,"cat","/proc/self/mountinfo").decode())
+                assert not any(m["path"]==str(path) or m["device"]==device for m in remaining), "native LV retained after propagated unmount"
+            print("HTTP E2E: "+role+" native unmount propagated without retained role LV",flush=True)
 
         Path("/run/sshd").mkdir(exist_ok=True,mode=0o755)
         for role,(host,mount,address,ssh_port,node_name,node_uid) in host_info.items():
@@ -729,7 +766,7 @@ def main(endpoints):
             old = daemons["history"]
             mount = host_info["history"][1]
             pinned = witness.status(tenant)
-            run("nsenter","--mount=/proc/"+str(old.pid)+"/ns/mnt","umount",mount)
+            unmount_role_slot("history",mount)
             stop_host(old,role_mounts["history"])
             health()
             http(b,"/api/account",503,token=final["accessToken"])
@@ -740,6 +777,7 @@ def main(endpoints):
                            "findmnt","--mountpoint",mount,check=False).strip()
             recovered = http(b,"/api/account",200,token=final["accessToken"])
             assert recovered==view and witness.status(tenant)==pinned
+            verify_node_mounts()
             committed(tenant,3)
             print("HTTP E2E: password change through dual Git, reject old sessions on both APIs",flush=True)
             new_password = secrets.token_hex(20)
@@ -803,11 +841,12 @@ def main(endpoints):
             run(*ns,"touch",unexpected)
             assert prepare_role("sync",sync_image_id).get("reason")=="account_volume_not_empty"
             run(*ns,"rm",unexpected)
-            run(*ns,"umount",live)
+            unmount_role_slot("sync",live)
             assert run(*ns,"stat","-c","%u:%g",live).strip()==b"0:0"
             health()
             assert http(b,"/api/account",200,token=changed["accessToken"])==view
             assert run(*ns,"stat","-c","%u:%g",live).strip()==b"1000:1000"
+            verify_node_mounts()
             assert witness.status(tenant)==pinned
             committed(tenant,4)
             assert http(a,"/api/account",200,token=changed["accessToken"])==view
@@ -893,12 +932,13 @@ def main(endpoints):
             assert promote_history(5)==promoted
             assert witness.status(tenant)==sealed
             committed(tenant,4,5)
-            run(*history_ns,"umount",history_root)
+            unmount_role_slot("history",history_root)
             assert run(*history_ns,"stat","-c","%u:%g",history_root).strip()==b"0:0"
             health()
             assert http(b,"/api/account",200,token=changed["accessToken"])==view
             assert run(*history_ns,"stat","-c","%u:%g",history_root).strip()==b"1000:1000"
             assert history_identity()==original and witness.status(tenant)==sealed
+            verify_node_mounts()
             print("HTTP E2E: verify both native roles and commit exact signed handoff",flush=True)
             health()
             verify_node_mounts()
