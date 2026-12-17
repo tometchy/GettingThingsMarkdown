@@ -403,6 +403,23 @@ jobs:
             --set storageController.managedClasses[0]=ci-local > /tmp/storage-controller-write.yaml
           grep -q -- '--reserve-available' /tmp/storage-controller-write.yaml
           grep -q 'kind: ValidatingAdmissionPolicyBinding' /tmp/storage-controller-write.yaml
+      - name: Validate explicit gated account admission and image pins
+        run: |
+          chart=infrastructure/helm/gtm-controlplane
+          helm template gtm "$chart" --show-only templates/account-allocator.yaml \
+            --set accountAllocator.enabled=true --set accountAllocator.storageClass=ci-local > /tmp/gtm-account-closed.yaml
+          ! grep -q 'name: gtmd-account-gated-' /tmp/gtm-account-closed.yaml
+          ! helm template gtm "$chart" --set accountAllocator.enabled=true \
+            --set accountAllocator.storageClass=ci-local --set accountAllocator.writerAdmission.enabled=true
+          pin=$(printf '%064d' 1)
+          helm template gtm "$chart" --show-only templates/account-allocator.yaml \
+            --set accountAllocator.enabled=true --set accountAllocator.storageClass=ci-local \
+            --set accountAllocator.writerAdmission.enabled=true \
+            --set-string "accountAllocator.writerAdmission.syncImage=gtm/sync@sha256:$pin" \
+            --set-string "accountAllocator.writerAdmission.historyImage=gtm/history@sha256:$pin" > /tmp/gtm-account-gated.yaml
+          grep -q 'name: gtmd-account-gated-sync' /tmp/gtm-account-gated.yaml
+          grep -q 'name: gtmd-account-gated-history' /tmp/gtm-account-gated.yaml
+          grep -q 'parameterNotFoundAction: Deny' /tmp/gtm-account-gated.yaml
       - name: Validate optional writer freeze admission policy
         run: |
           helm template gtm infrastructure/helm/gtm-controlplane > /tmp/gtm-no-writer-fence.yaml

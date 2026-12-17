@@ -199,25 +199,31 @@ def account_admission_plan(s,plan):
             and set(plan["roles"])==set(ROLES),"invalid_account_admission_plan")
     allocations=s["accountEnrollment"]["allocations"]
     pv_uids=[]
+    config_uids=[]
     for role in ROLES:
         entry=plan["roles"][role]
         a=allocations[role]
         expected={role+"-data":a["pvcUid"]}
         if role=="sync":
             expected["sync-live"]=a["livePvcUid"]
-        require(isinstance(entry,dict) and set(entry)=={"nodeUid","claims","workloadDigest"}
+        require(isinstance(entry,dict) and set(entry)=={"nodeUid","claims","workloadDigest","configUids"}
                 and entry["nodeUid"]==a["nodeUid"]
                 and isinstance(entry["workloadDigest"],str)
                 and re.fullmatch(r"[a-f0-9]{64}",entry["workloadDigest"])
                 and isinstance(entry["claims"],dict) and set(entry["claims"])==set(expected),
                 "account_admission_plan_binding_mismatch")
+        names={"gtmd-sync-runtime","gtmd-sync-ca"} if role=="sync" else {"gtmd-history-runtime","gtmd-history-tls"}
+        require(isinstance(entry["configUids"],dict) and set(entry["configUids"])==names
+                and all(identifier(v) for v in entry["configUids"].values()),
+                "account_admission_plan_binding_mismatch")
+        config_uids.extend(entry["configUids"].values())
         for claim,pvc in expected.items():
             value=entry["claims"][claim]
             require(isinstance(value,dict) and set(value)=={"pvcUid","pvUid"}
                     and value["pvcUid"]==pvc and identifier(value["pvUid"]),
                     "account_admission_plan_binding_mismatch")
             pv_uids.append(value["pvUid"])
-    require(len(set(pv_uids))==3,"account_admission_plan_binding_mismatch")
+    require(len(set(pv_uids))==3 and len(set(config_uids))==4,"account_admission_plan_binding_mismatch")
     return plan
 
 

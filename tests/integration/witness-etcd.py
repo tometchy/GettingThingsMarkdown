@@ -465,19 +465,21 @@ def main():
             claims={role+"-data":{"pvcUid":a["pvcUid"],"pvUid":role+"-data-pv"}}
             if role=="sync":
                 claims["sync-live"]={"pvcUid":a["livePvcUid"],"pvUid":"sync-live-pv"}
-            plan["roles"][role]={"nodeUid":a["nodeUid"],"claims":claims,"workloadDigest":digest(role)}
+            names=("gtmd-sync-runtime","gtmd-sync-ca") if role=="sync" else ("gtmd-history-runtime","gtmd-history-tls")
+            plan["roles"][role]={"nodeUid":a["nodeUid"],"claims":claims,"workloadDigest":digest(role),
+                                 "configUids":{name:name+"-uid" for name in names}}
         def admission_proofs(at,selected=plan):
             return {role:sign({"schema":1,"kind":"account_handoff_role_admission",**binding,
                 "role":role,"allocationDigest":digest(sealed["accountEnrollment"]["allocations"][role]),
                 "nativeReady":True,"receiptDigest":digest(reopened),"planDigest":digest(selected),
                 "verifiedUnix":at},root/(role+"-tenant.key")) for role in ("sync","history")}
         admission=admission_proofs(now[0])
-        def reserve(w,proofs=admission,selected=plan,receipt=reopened):
+        def reserve_admission_test(w,proofs=admission,selected=plan,receipt=reopened):
             return writer_fence.reserve_account_admission(w,dynamic_tenant,digest(receipt),selected,proofs)
         wrong_plan={**plan,"namespaceUid":"wrong-ns"}
-        for attempt in (lambda:reserve(dw1,receipt=refreshed),lambda:reserve(dw1,refreshed_pair),
-                        lambda:reserve(dw1,selected=wrong_plan),
-                        lambda:reserve(dw1,admission_proofs(now[0]-writer_fence.STOP_EVIDENCE_TTL-1))):
+        for attempt in (lambda:reserve_admission_test(dw1,receipt=refreshed),lambda:reserve_admission_test(dw1,refreshed_pair),
+                        lambda:reserve_admission_test(dw1,selected=wrong_plan),
+                        lambda:reserve_admission_test(dw1,admission_proofs(now[0]-writer_fence.STOP_EVIDENCE_TTL-1))):
             try:
                 attempt()
             except RecoveryError:
@@ -487,7 +489,7 @@ def main():
             assert store.read(dynamic_tenant)==after_reopen
         close(reopened,close_proofs(reopened,now[0]))
         try:
-            reserve(dw2)
+            reserve_admission_test(dw2)
         except RecoveryError:
             pass
         else:

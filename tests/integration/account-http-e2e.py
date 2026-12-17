@@ -34,6 +34,9 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
 from account_enrollment import authorities
+from account_workload import CONFIG, GATE, candidate, admit
+from kube_client import Kube, ApiError
+from witness_client import Client
 from account_ssh_install import install
 from account_host import REPOSITORY, native_history_candidate, native_sync_candidate
 from git_integrity import refs, scan
@@ -393,6 +396,12 @@ def main(endpoints):
     sync_image_id=run("podman","image","inspect","--format","{{.Id}}","gtm/sync:account-e2e").decode().strip()
     sync_image_id="sha256:"+sync_image_id.removeprefix("sha256:")
     assert re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image_id)
+    pinned_images={}
+    for role in ROLES:
+        manifest_digest=run("podman","image","inspect","--format","{{.Digest}}",
+                            "gtm/"+role+":account-e2e").decode().strip()
+        assert re.fullmatch(r"sha256:[a-f0-9]{64}",manifest_digest)
+        pinned_images[role]="gtm/"+role+"@"+manifest_digest
     print("HTTP E2E preflight: same native Gitea preparation and refresh with synthetic refs",flush=True)
     with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
         native_history_preflight(history_image_id,Path(tmp))
@@ -450,12 +459,21 @@ def main(endpoints):
                "provisioner":"kubernetes.io/no-provisioner","volumeBindingMode":"Immediate"})
         manifest = run("helm","template","gtm",ROOT/"infrastructure/helm/gtm-controlplane",
             "--show-only","templates/account-allocator.yaml","--set","accountAllocator.enabled=true",
-            "--set","accountAllocator.storageClass="+CLASS)
+            "--set","accountAllocator.storageClass="+CLASS,
+            "--set","accountAllocator.writerAdmission.enabled=true",
+            "--set-string","accountAllocator.writerAdmission.syncImage="+pinned_images["sync"],
+            "--set-string","accountAllocator.writerAdmission.historyImage="+pinned_images["history"])
         k("apply","-f","-",data=manifest)
         kc = json.loads(k("config","view","--raw","--minify","-o","json"))["clusters"][0]["cluster"]
         kube_ca = base64.b64decode(kc["certificate-authority-data"])
         api_token = k("-n","gtm-system","create","token","gtm-account-allocator","--duration=45m")
         host_token = k("-n","gtm-system","create","token","gtm-account-host-reader","--duration=45m")
+        admission_ca=write(root/"admission-ca.crt",kube_ca)
+        actors={}
+        for actor in ("approver","creator"):
+            token=k("-n","gtm-system","create","token","gtm-account-admission-"+actor,"--duration=45m")
+            actors[actor]=Kube(kc["server"],admission_ca,write(root/(actor+".token"),token))
+        approver,creator=actors["approver"],actors["creator"]
         # The restricted host wrapper deliberately excludes /usr/local/bin.
         # kind images may install crictl there instead of /usr/bin.
         cri_tool = Path("/usr/bin/crictl")
@@ -1022,18 +1040,35 @@ def main(endpoints):
                                   check=False,timeout=420))
             assert ready7.get("state")=="account_handoff_ready",ready7.get("reason")
             before=witness.status(tenant)
-            plan={"namespaceUid":obj("get","namespace",tenant)["metadata"]["uid"],"roles":{}}
+            # Only disposable secrets for the gated-admission test. No runtime
+            # credentials are inferred from these and neither Pod may start.
+            ns="/api/v1/namespaces/"+tenant
+            same_sync_pass=secrets.token_hex(32).encode()
+            cert_path,key_path,_=certs["source"]
             for role in ROLES:
-                a=before["accountEnrollment"]["allocations"][role]
-                names=(role+"-data", "sync-live") if role=="sync" else (role+"-data",)
-                claims={}
-                for name in names:
-                    pvc=obj("-n",tenant,"get","pvc",name)
-                    pv=obj("get","pv",pvc["spec"]["volumeName"])
-                    claims[name]={"pvcUid":pvc["metadata"]["uid"],"pvUid":pv["metadata"]["uid"]}
-                # A reserved digest is not a validated or admitted Pod.
-                plan["roles"][role]={"nodeUid":a["nodeUid"],"claims":claims,
-                                     "workloadDigest":digest({"role":role,"tenant":tenant,"claims":claims})}
+                for name,(kind,keys) in CONFIG[role].items():
+                    values={key:secrets.token_hex(32).encode() for key in keys}
+                    if "sync-pass" in keys:
+                        values["sync-pass"]=same_sync_pass
+                    if "tls.crt" in keys:
+                        values["tls.crt"]=Path(cert_path).read_bytes()
+                    if "tls.key" in keys:
+                        values["tls.key"]=Path(key_path).read_bytes()
+                    approver.request("POST",ns+"/secrets",{"apiVersion":"v1","kind":"Secret",
+                        "metadata":{"name":name,"namespace":tenant},"immutable":True,"type":kind,
+                        "data":{key:base64.b64encode(value).decode() for key,value in values.items()}})
+            settings={"images":pinned_images,"quotaBytes":requests["sync-live"]}
+            plan,pods=candidate(approver,before,settings)
+            def rejected(fn):
+                try:
+                    fn()
+                except ApiError as exc:
+                    assert exc.code in (403,422),exc.code
+                else:
+                    raise AssertionError("unsafe Kubernetes operation admitted")
+            rejected(lambda:creator.request("POST",ns+"/pods",pods["sync"]))
+            rejected(lambda:approver.request("POST",ns+"/pods",pods["sync"]))
+            assert not obj("-n",tenant,"get","pods")["items"]
             reserve_args=[*seal_args[:-1],"--reserve-writer-admission"]
             def reserve(selected):
                 return json.loads(run(*reserve_args,data=json.dumps({"expectedGeneration":7,
@@ -1061,6 +1096,30 @@ def main(endpoints):
             assert witness.status(tenant)==after
             assert not obj("-n",tenant,"get","pods")["items"]
             print("PASS: native paired reservation with exact binder UIDs, retry and cancellation blocked",flush=True)
+            client=Client(witness_url,str(ca),certs["coordinator"][0],certs["coordinator"][1])
+            try:
+                admit(approver,creator,client,witness_pub,tenant,{**settings,"quotaBytes":settings["quotaBytes"]+1})
+            except RecoveryError as exc:
+                assert str(exc)=="account_admission_reservation_conflict"
+            else:
+                raise AssertionError("substituted workload admitted")
+            assert not obj("-n",tenant,"get","pods")["items"]
+            admitted=admit(approver,creator,client,witness_pub,tenant,settings)
+            assert admitted["state"]=="account_workloads_gated" and not admitted["activationAllowed"]
+            assert admitted==admit(approver,creator,client,witness_pub,tenant,settings)
+            for role in ROLES:
+                pod=obj("-n",tenant,"get","pod",role+"-0")
+                assert pod["metadata"]["uid"]==admitted["identities"][role]["podUid"]
+                assert not pod["spec"].get("nodeName") and pod["spec"]["schedulingGates"]==[{"name":GATE}]
+                assert not pod.get("status",{}).get("containerStatuses")
+                rejected(lambda:creator.patch(ns+"/pods/"+role+"-0",[{"op":"remove","path":"/spec/schedulingGates"}]))
+                rejected(lambda:creator.request("POST",ns+"/pods/"+role+"-0/binding",
+                         {"apiVersion":"v1","kind":"Binding","metadata":{"name":role+"-0"},
+                          "target":{"apiVersion":"v1","kind":"Node","name":"gtm-worker"}}))
+                rejected(lambda:approver.request("DELETE",ns+"/podtemplates/gtmd-"+role+"-approved"))
+            rejected(lambda:approver.request("DELETE",ns+"/secrets/gtmd-sync-runtime"))
+            assert len(obj("-n",tenant,"get","pods")["items"])==2 and witness.status(tenant)==after
+            print("PASS: immutable configuration, exact paired gated Pods, actual Pod UIDs and no binding/permit",flush=True)
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite or writer",flush=True)

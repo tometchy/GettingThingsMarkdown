@@ -1,5 +1,8 @@
 {{- if .Values.accountAllocator.enabled }}
 {{- $class := required "accountAllocator.storageClass required" .Values.accountAllocator.storageClass }}
+{{- $admission := .Values.accountAllocator.writerAdmission.enabled }}
+{{- $approver := printf "system:serviceaccount:%s:gtm-account-admission-approver" .Values.namespace }}
+{{- $creator := printf "system:serviceaccount:%s:gtm-account-admission-creator" .Values.namespace }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -154,6 +157,13 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["pods", "pods/ephemeralcontainers", "pods/resize", "pods/binding", "bindings"]
         scope: Namespaced
+{{- if $admission }}
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["pods"]
+        scope: Namespaced
+{{- end }}
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CONNECT"]
@@ -171,9 +181,20 @@ spec:
         scope: Namespaced
   matchConditions:
     - name: tenant
+{{- if $admission }}
+      expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$") || request.userInfo.username == {{ $creator | toJson }}'
+  variables:
+    - name: marked
+      expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations'
+    - name: creator
+      expression: 'request.userInfo.username == {{ $creator | toJson }}'
+  validations:
+    - expression: 'namespaceObject != null && ((!variables.marked && !variables.creator) || (variables.marked && variables.creator && request.operation == "CREATE" && request.resource.resource == "pods" && (!has(request.subResource) || request.subResource == "") && object.metadata.name in ["sync-0","history-0"]))'
+{{- else }}
       expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$")'
   validations:
     - expression: 'namespaceObject != null && (!has(namespaceObject.metadata.annotations) || !("gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations))'
+{{- end }}
       message: "GTMD account bootstrap is host-only; writer admission denied"
       reason: Forbidden
 ---
@@ -231,4 +252,199 @@ metadata:
 spec:
   policyName: gtmd-account-bootstrap-claims
   validationActions: [Deny]
+
+{{- if $admission }}
+{{- $images := dict "sync" .Values.accountAllocator.writerAdmission.syncImage "history" .Values.accountAllocator.writerAdmission.historyImage }}
+{{- range $role,$image := $images }}
+{{- if not (regexMatch "^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$" $image) }}
+{{- fail (printf "accountAllocator.writerAdmission.%sImage must be pinned by manifest digest" $role) }}
+{{- end }}
+{{- end }}
+---
+# Development only: a separate approver may pin immutable inputs and a
+# separate creator may create exactly the two approved scheduling-gated
+# Pods. Neither may update, bind, release, replace, exec or delete them.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gtm-account-admission-approver
+  namespace: {{ .Values.namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gtm-account-admission-creator
+  namespace: {{ .Values.namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gtm-account-admission-approver
+rules:
+  - apiGroups: [""]
+    resources: [podtemplates, secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [podtemplates]
+    resourceNames: [gtmd-sync-approved, gtmd-history-approved]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [gtmd-sync-runtime, gtmd-sync-ca, gtmd-history-runtime, gtmd-history-tls]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [namespaces, nodes, persistentvolumes, persistentvolumeclaims, pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gtm-account-admission-creator
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [sync-0, history-0]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [podtemplates]
+    resourceNames: [gtmd-sync-approved, gtmd-history-approved]
+    verbs: [get]
+---
+{{- range $actor := list "approver" "creator" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gtm-account-admission-{{ $actor }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gtm-account-admission-{{ $actor }}
+subjects:
+  - kind: ServiceAccount
+    name: gtm-account-admission-{{ $actor }}
+    namespace: {{ $.Values.namespace | quote }}
+---
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gtmd-account-admission-templates
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["podtemplates"]
+        scope: Namespaced
+  variables:
+    - name: marked
+      expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations'
+    - name: actor
+      expression: 'request.userInfo.username == {{ $approver | toJson }}'
+  validations:
+    - expression: '(!variables.marked && !variables.actor) || (variables.marked && variables.actor && request.operation == "CREATE" && object.metadata.name in ["gtmd-sync-approved","gtmd-history-approved"] && has(object.metadata.annotations) && "gtmd.io/admission-reservation" in object.metadata.annotations && object.metadata.annotations["gtmd.io/admission-reservation"].matches("^[a-f0-9]{64}$") && "gtmd.io/workload-digest" in object.metadata.annotations && object.metadata.annotations["gtmd.io/workload-digest"].matches("^[a-f0-9]{64}$") && !has(object.metadata.ownerReferences) && !has(object.metadata.finalizers))'
+      message: "GTMD approved writer templates are immutable and restricted"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gtmd-account-admission-templates
+spec:
+  policyName: gtmd-account-admission-templates
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gtmd-account-admission-config
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["secrets"]
+        scope: Namespaced
+  variables:
+    - name: marked
+      expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations'
+    - name: actor
+      expression: 'request.userInfo.username == {{ $approver | toJson }}'
+    - name: reserved
+      expression: '(object != null ? object.metadata.name : oldObject.metadata.name) in ["gtmd-sync-runtime","gtmd-sync-ca","gtmd-history-runtime","gtmd-history-tls"]'
+  validations:
+    - expression: '(!variables.actor && !(variables.marked && variables.reserved)) || (variables.actor && variables.marked && variables.reserved && request.operation == "CREATE" && has(object.immutable) && object.immutable && !has(object.metadata.ownerReferences) && !has(object.metadata.finalizers))'
+      message: "GTMD writer runtime configuration is immutable and restricted"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gtmd-account-admission-config
+spec:
+  policyName: gtmd-account-admission-config
+  validationActions: [Deny]
+{{- range $role,$image := $images }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gtmd-account-gated-{{ $role }}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: PodTemplate
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  matchConditions:
+    - name: bootstrap-role
+      expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations && object.metadata.name == "{{ $role }}-0"'
+  validations:
+    - expression: 'params != null && request.userInfo.username == {{ $creator | toJson }} && object.spec == params.template.spec && has(object.metadata.labels) && object.metadata.labels == params.template.metadata.labels && !has(object.metadata.ownerReferences) && !has(object.metadata.finalizers) && !has(object.metadata.generateName) && !has(object.metadata.annotations)'
+      message: "GTMD Pod must exactly match the immutable approved template"
+      reason: Forbidden
+    - expression: '(!has(object.spec.nodeName) || object.spec.nodeName == "") && has(object.spec.schedulingGates) && object.spec.schedulingGates.size() == 1 && object.spec.schedulingGates[0].name == "gtmd.io/writer-admission" && object.spec.schedulerName == "default-scheduler" && has(object.spec.nodeSelector) && object.spec.nodeSelector.size() == 1 && "kubernetes.io/hostname" in object.spec.nodeSelector && !has(object.spec.affinity) && (!has(object.spec.hostPID) || !object.spec.hostPID) && (!has(object.spec.hostIPC) || !object.spec.hostIPC) && (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) && (!has(object.spec.shareProcessNamespace) || !object.spec.shareProcessNamespace) && object.spec.serviceAccountName == "default" && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken'
+      message: "GTMD initial writer must remain scheduler-gated and isolated"
+      reason: Forbidden
+    - expression: 'object.spec.containers.size() == 1 && object.spec.containers[0].name == "{{ $role }}" && object.spec.containers[0].image == {{ $image | toJson }} && !has(object.spec.initContainers) && !has(object.spec.ephemeralContainers) && !has(object.spec.containers[0].command) && !has(object.spec.containers[0].args) && !has(object.spec.containers[0].lifecycle) && !has(object.spec.containers[0].envFrom) && has(object.spec.containers[0].securityContext) && (!has(object.spec.containers[0].securityContext.privileged) || !object.spec.containers[0].securityContext.privileged) && has(object.spec.containers[0].securityContext.allowPrivilegeEscalation) && !object.spec.containers[0].securityContext.allowPrivilegeEscalation'
+      message: "GTMD initial writer requires its pinned native image without overrides"
+      reason: Forbidden
+    - expression: 'object.spec.volumes.filter(v, has(v.hostPath)).size() == 1 && object.spec.volumes.filter(v, has(v.hostPath)).all(v, v.name == "startup-trust" && v.hostPath.path == "/var/lib/gtmd/writer-trust/" + request.namespace + "/{{ $role }}" && v.hostPath.type == "Directory") && object.spec.containers[0].volumeMounts.filter(m, m.name == "startup-trust").size() == 1 && object.spec.containers[0].volumeMounts.filter(m, m.name == "startup-trust").all(m, m.mountPath == "/run/gtmd-writer-fence" && has(m.readOnly) && m.readOnly && !has(m.subPath) && !has(m.subPathExpr) && !has(m.mountPropagation))'
+      message: "GTMD writer permits only the exact read-only startup trust hostPath"
+      reason: Forbidden
+{{- if eq $role "sync" }}
+    - expression: 'object.spec.volumes.filter(v, has(v.persistentVolumeClaim)).size() == 2 && object.spec.volumes.exists(v, v.name == "data" && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == "sync-data") && object.spec.volumes.exists(v, v.name == "live" && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == "sync-live")'
+{{- else }}
+    - expression: 'object.spec.volumes.filter(v, has(v.persistentVolumeClaim)).size() == 1 && object.spec.volumes.exists(v, v.name == "data" && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == "history-data")'
+{{- end }}
+      message: "GTMD initial writer must use exactly its original named claims"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gtmd-account-gated-{{ $role }}
+spec:
+  policyName: gtmd-account-gated-{{ $role }}
+  validationActions: [Deny]
+  paramRef:
+    name: gtmd-{{ $role }}-approved
+    parameterNotFoundAction: Deny
+{{- end }}
+{{- end }}
 {{- end }}

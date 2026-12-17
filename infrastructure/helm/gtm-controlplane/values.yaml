@@ -97,3 +97,7 @@ repairAllocator:
 accountAllocator:
   enabled: false
   storageClass: "" # dedicated static Immediate class, account-pool labelled PVs
+  writerAdmission:
+    enabled: false # development only; gated creation, never gate release
+    syncImage: "" # exact OCI manifest digest
+    historyImage: "" # exact OCI manifest digest
