@@ -126,7 +126,18 @@ def role_host_namespace(role, lock, machine, config, parent_namespace):
             return [Path(m["path"]) for m in mount_entries(Path("/proc/self/mountinfo").read_text())
                     if Path(m["path"])==foreign or foreign in Path(m["path"]).parents]
         inherited=foreign_mounts()
-        if len(inherited)!=len(set(inherited)) or any(p!=foreign and p.parent!=foreign for p in inherited):
+        # Each actual fixture slot is <role>/pool-<temp-id>/ci-http-<claim>-<suffix>.
+        # The pool directory itself is not a mount. Only these native ext4
+        # slot mounts and the private peer root can be inherited.
+        foreign_role=foreign.name
+        def slot_path(p):
+            if p==foreign:
+                return True
+            parts=p.relative_to(foreign).parts
+            return (len(parts)==2 and re.fullmatch(r"pool-[a-z0-9_]+",parts[0])
+                    and re.fullmatch(r"ci-http-"+foreign_role+r"-(data|live)-[a-f0-9]{8}",parts[1])
+                    and (foreign_role=="sync" or "-data-" in parts[1]))
+        if len(inherited)!=len(set(inherited)) or not all(slot_path(p) for p in inherited):
             raise RuntimeError("foreign_role_unexpected_mount_layout")
         for path in sorted(inherited,key=lambda p:len(p.parts),reverse=True):
             run("umount",path)
