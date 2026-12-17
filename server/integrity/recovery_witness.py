@@ -237,6 +237,9 @@ class Witness:
         if state.get("accountHandoffClosed") is not None:
             from writer_fence import account_handoff_closed
             account_handoff_closed(state,self.key,private=True)
+        if state.get("accountAdmission") is not None:
+            from writer_fence import account_admission_reservation
+            account_admission_reservation(state,self.key,private=True)
         return state
 
     def read_state(self, path, tenant):

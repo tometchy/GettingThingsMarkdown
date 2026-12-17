@@ -64,7 +64,7 @@ def account_handoff_receipt(s, key, *, private=False):
     return data
 
 
-def account_handoff_proof_times(s, binding, roles, proofs, *, receipt_digest=None):
+def account_handoff_proof_times(s, binding, roles, proofs, *, receipt_digest=None, plan_digest=None):
     """Verify both role signatures and bindings, independently of wall time."""
     require(isinstance(proofs,dict) and set(proofs)==set(ROLES),"account_handoff_proof_pair")
     times={}
@@ -73,7 +73,10 @@ def account_handoff_proof_times(s, binding, roles, proofs, *, receipt_digest=Non
         expected={"schema":1,"kind":"account_handoff_role_ready",**binding,"role":role,
                   "allocationDigest":digest(s["accountEnrollment"]["allocations"][role]),
                   "nativeReady":True}
-        if receipt_digest is not None:
+        if plan_digest is not None:
+            expected.update(kind="account_handoff_role_admission",receiptDigest=receipt_digest,
+                            planDigest=plan_digest)
+        elif receipt_digest is not None:
             expected.update(kind="account_handoff_role_closed",receiptDigest=receipt_digest)
         require(isinstance(data,dict) and type(data.get("verifiedUnix")) is int
                 and data=={**expected,"verifiedUnix":data["verifiedUnix"]}
@@ -89,6 +92,7 @@ def prepare_account_handoff(w, tenant, proofs):
     store_for(w)
     require(isinstance(proofs,dict) and set(proofs)==set(ROLES),"account_handoff_proof_pair")
     with w.transaction(tenant) as s:
+        require(s.get("accountAdmission") is None,"account_admission_already_reserved")
         require(s.get("writerFence") is None and s["repair"] is None
                 and s["challenge"] is None and s.get("providerHandoff") is None,
                 "account_handoff_not_stopped")
@@ -149,6 +153,7 @@ def close_account_handoff(w,tenant,receipt_digest,proofs):
     require(isinstance(receipt_digest,str) and re.fullmatch(r"[a-f0-9]{64}",receipt_digest),
             "account_handoff_close_conflict")
     with w.transaction(tenant) as s:
+        require(s.get("accountAdmission") is None,"account_admission_already_reserved")
         require(s.get("writerFence") is None and s["repair"] is None
                 and s["challenge"] is None and s.get("providerHandoff") is None,
                 "account_handoff_not_stopped")
@@ -173,14 +178,102 @@ def close_account_handoff(w,tenant,receipt_digest,proofs):
         committed=verify(s["anchor"],w.key,private=True)["committedUnix"]
         require(all(max(committed,now-STOP_EVIDENCE_TTL,previous[r])<=times[r]<=now+CLOCK_SKEW
                     for r in ROLES),"account_handoff_role_proof_mismatch_or_stale")
-        # A future admission reservation MUST serialize with this CAS and
-        # make cancellation unavailable before any workload is admitted.
+        # Reservation and cancellation share the same watermarked CAS.
         closed=sign({"schema":1,"kind":"account_handoff_closed",**binding,
                      "receiptDigest":receipt_digest,"proofsDigest":digest(proofs),
                      "closedUnix":now,"activationAllowed":False},w.key)
         s.pop("accountHandoff")
         s["accountHandoffClosed"]=closed
         return closed
+
+
+def account_admission_plan(s,plan):
+    """Pin original native bindings and exact proposed workload digests.
+
+    A digest identifies a proposed manifest; it does NOT establish its safety
+    or authorize creation. A later admission check must validate the complete
+    manifests against this reservation before creating any workload.
+    """
+    require(isinstance(plan,dict) and set(plan)=={"namespaceUid","roles"}
+            and identifier(plan["namespaceUid"]) and isinstance(plan["roles"],dict)
+            and set(plan["roles"])==set(ROLES),"invalid_account_admission_plan")
+    allocations=s["accountEnrollment"]["allocations"]
+    pv_uids=[]
+    for role in ROLES:
+        entry=plan["roles"][role]
+        a=allocations[role]
+        expected={role+"-data":a["pvcUid"]}
+        if role=="sync":
+            expected["sync-live"]=a["livePvcUid"]
+        require(isinstance(entry,dict) and set(entry)=={"nodeUid","claims","workloadDigest"}
+                and entry["nodeUid"]==a["nodeUid"]
+                and isinstance(entry["workloadDigest"],str)
+                and re.fullmatch(r"[a-f0-9]{64}",entry["workloadDigest"])
+                and isinstance(entry["claims"],dict) and set(entry["claims"])==set(expected),
+                "account_admission_plan_binding_mismatch")
+        for claim,pvc in expected.items():
+            value=entry["claims"][claim]
+            require(isinstance(value,dict) and set(value)=={"pvcUid","pvUid"}
+                    and value["pvcUid"]==pvc and identifier(value["pvUid"]),
+                    "account_admission_plan_binding_mismatch")
+            pv_uids.append(value["pvUid"])
+    require(len(set(pv_uids))==3,"account_admission_plan_binding_mismatch")
+    return plan
+
+
+def account_admission_reservation(s,key,*,private=False):
+    binding=account_handoff_binding(s,key,private=private)
+    require(s.get("accountHandoff") is not None and s.get("writerFence") is None,
+            "account_admission_reservation_mismatch")
+    data=verify(s["accountAdmission"],key,private=private)
+    require(isinstance(data,dict) and isinstance(data.get("proofs"),dict)
+            and set(data["proofs"])==set(ROLES) and type(data.get("reservedUnix")) is int
+            and data["reservedUnix"]>=verify(s["anchor"],key,private=private)["committedUnix"],
+            "account_admission_reservation_mismatch")
+    plan=account_admission_plan(s,data.get("plan"))
+    require(data=={"schema":1,"kind":"account_admission_reserved",**binding,
+                   "receiptDigest":digest(s["accountHandoff"]),"plan":plan,"planDigest":digest(plan),
+                   "proofs":data["proofs"],"reservedUnix":data["reservedUnix"],
+                   "activationAllowed":False},"account_admission_reservation_mismatch")
+    return data
+
+
+def reserve_account_admission(w,tenant,receipt_digest,plan,proofs):
+    """Irreversibly pin one pre-writer admission attempt, without permits."""
+    from account_alias import store_for,status
+    store_for(w)
+    require(isinstance(receipt_digest,str) and re.fullmatch(r"[a-f0-9]{64}",receipt_digest),
+            "account_admission_receipt_conflict")
+    with w.transaction(tenant) as s:
+        require(s.get("writerFence") is None and s["repair"] is None
+                and s["challenge"] is None and s.get("providerHandoff") is None,
+                "account_handoff_not_stopped")
+        binding=account_handoff_binding(s,w.key,private=True)
+        require(s.get("accountHandoff") is not None and digest(s["accountHandoff"])==receipt_digest,
+                "account_admission_receipt_conflict")
+        account_admission_plan(s,plan)
+        alias=status(w,binding["alias"])
+        require(alias.get("tenant")==tenant and alias.get("state")=="bound"
+                and alias.get("routingAllowed") is False,"account_handoff_alias_not_bound")
+        roles=w.trust(tenant,s)
+        now=w.now()
+        if s.get("accountAdmission") is not None:
+            prior=account_admission_reservation(s,w.key,private=True)
+            require(prior["plan"]==plan and prior["proofs"]==proofs and now>=prior["reservedUnix"],
+                    "account_admission_reservation_conflict")
+            return s["accountAdmission"]
+        ready=account_handoff_receipt(s,w.key,private=True)
+        previous=account_handoff_proof_times(s,binding,roles,ready["proofs"])
+        times=account_handoff_proof_times(s,binding,roles,proofs,receipt_digest=receipt_digest,
+                                         plan_digest=digest(plan))
+        committed=verify(s["anchor"],w.key,private=True)["committedUnix"]
+        require(all(max(committed,now-STOP_EVIDENCE_TTL)<=previous[r]<=times[r]<=now+CLOCK_SKEW
+                    for r in ROLES),"account_handoff_role_proof_mismatch_or_stale")
+        reservation=sign({"schema":1,"kind":"account_admission_reserved",**binding,
+                          "receiptDigest":receipt_digest,"plan":plan,"planDigest":digest(plan),
+                          "proofs":proofs,"reservedUnix":now,"activationAllowed":False},w.key)
+        s["accountAdmission"]=reservation
+        return reservation
 
 
 def state(s):

@@ -972,7 +972,55 @@ def main(endpoints):
             assert advanced.get("writerFence") is None
             http(b,"/api/account",401,token=changed["accessToken"])
             assert http(b,"/api/account",200,token=updated["accessToken"])==view
+            # Preserve the cancellation/password regression above, then reseal
+            # the same native identity at the new committed account generation.
+            resealed=json.loads(run(*seal_args,data=json.dumps({"expectedGeneration":6,"engineVersion":"v2.1.7"}).encode(),
+                                    check=False,timeout=420))
+            assert resealed.get("state")=="account_sync_checkpoint_anchored",resealed.get("reason")
+            assert resealed["generation"]==7
+            ready7=json.loads(run(*handoff_args,data=json.dumps({"expectedGeneration":7,"engineVersion":"v2.1.7"}).encode(),
+                                  check=False,timeout=420))
+            assert ready7.get("state")=="account_handoff_ready",ready7.get("reason")
+            before=witness.status(tenant)
+            plan={"namespaceUid":obj("get","namespace",tenant)["metadata"]["uid"],"roles":{}}
+            for role in ROLES:
+                a=before["accountEnrollment"]["allocations"][role]
+                names=(role+"-data", "sync-live") if role=="sync" else (role+"-data",)
+                claims={}
+                for name in names:
+                    pvc=obj("-n",tenant,"get","pvc",name)
+                    pv=obj("get","pv",pvc["spec"]["volumeName"])
+                    claims[name]={"pvcUid":pvc["metadata"]["uid"],"pvUid":pv["metadata"]["uid"]}
+                # A reserved digest is not a validated or admitted Pod.
+                plan["roles"][role]={"nodeUid":a["nodeUid"],"claims":claims,
+                                     "workloadDigest":digest({"role":role,"tenant":tenant,"claims":claims})}
+            reserve_args=[*seal_args[:-1],"--reserve-writer-admission"]
+            def reserve(selected):
+                return json.loads(run(*reserve_args,data=json.dumps({"expectedGeneration":7,
+                    "engineVersion":"v2.1.7","receiptDigest":digest(ready7["receipt"]),"plan":selected}).encode(),
+                    check=False,timeout=420))
+            health()
+            assert reserve({**plan,"namespaceUid":"wrong-namespace"}).get("reason")=="host_account_admission_plan_binding_mismatch"
+            assert witness.status(tenant)==before
+            reserved=reserve(plan)
+            assert reserved.get("state")=="account_admission_reserved",reserved.get("reason")
+            assert reserved["activationAllowed"] is False
+            after=witness.status(tenant)
+            assert after["accountAdmission"]==reserved["reservation"] and after.get("writerFence") is None
+            for field in ("anchor","accountWatermark","accountCheckpoint","accountHandoff","refs","accountEnrollment"):
+                assert after[field]==before[field]
+            assert reserve(plan)==reserved and witness.status(tenant)==after
+            assert reserve({**plan,"namespaceUid":"wrong-namespace"}).get("reason")=="account_admission_reservation_conflict"
+            denied=json.loads(run(*close_args,data=json.dumps({"expectedGeneration":7,"engineVersion":"v2.1.7",
+                "receiptDigest":digest(ready7["receipt"])}).encode(),check=False,timeout=420))
+            assert denied.get("reason")=="account_admission_already_reserved"
+            from writer_fence import reserve_account_admission
+            reserved_payload=verify(reserved["reservation"],witness_pub)
+            assert reserve_account_admission(witness,tenant,digest(ready7["receipt"]),plan,
+                                              reserved_payload["proofs"])==reserved["reservation"]
+            assert witness.status(tenant)==after
             assert not obj("-n",tenant,"get","pods")["items"]
+            print("PASS: native paired reservation with exact binder UIDs, retry and cancellation blocked",flush=True)
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite or writer",flush=True)
