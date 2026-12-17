@@ -318,7 +318,10 @@ jobs:
             path="/run/gtmd-account-e2e/$role"
             sudo install -d -m 0700 "$path"
             sudo mount --bind "$path" "$path"
-            sudo mount --make-rshared "$path"
+            # A self-bind of a shared source may inherit its peer group.
+            # Detach first, then create a new group for this exact role.
+            sudo mount --make-rprivate "$path"
+            sudo mount --make-shared "$path"
           done
       - uses: helm/kind-action@v1.14.0
         id: kind_ready

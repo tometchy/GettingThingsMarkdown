@@ -53,26 +53,72 @@ ROLES = ("sync", "history")
 POOL_ROOT = Path("/run/gtmd-account-e2e")
 
 
-def role_host_namespace(role, lock, machine, config):
-    # Disposable runner: share only this role's pool, never its identity or lock.
-    assert os.geteuid() == 0 and role in ROLES
+def propagation_entries():
+    result = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split(" - ", 1)[0].split()
+        flags = tuple(f for f in fields[6:] if f.startswith(("shared:", "master:")))
+        if flags:
+            result.append((unescape(fields[4]), flags))
+    return result
+
+
+def role_pool_peer(role, entries):
     own = str(POOL_ROOT/role)
-    print(f"HTTP E2E: {role} checking mount propagation",flush=True)
-    def propagated():
-        result = []
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            fields = line.split(" - ",1)[0].split()
-            flags = fields[6:]
-            if any(f.startswith(("shared:","master:")) for f in flags):
-                result.append((unescape(fields[4]),flags))
-        return result
-    assert any(p == own and any(f.startswith("shared:") for f in flags)
-               for p,flags in propagated()), "role pool must be shared"
-    for path,_ in propagated():
-        if path != own:
-            run("mount","--make-private",path)
-    assert [p for p,_ in propagated()] == [own], "unexpected shared role mount"
-    print(f"HTTP E2E: {role} binding private identity and lock",flush=True)
+    rows = [flags for path, flags in entries if path == own]
+    if len(rows) != 1:
+        raise RuntimeError("role_pool_propagation_missing_or_stacked")
+    flags = rows[0]
+    groups = [f for f in flags if f.startswith("shared:")]
+    if len(groups) != 1 or any(f.startswith("master:") for f in flags):
+        raise RuntimeError("role_pool_not_independent_shared")
+    group = groups[0]
+    if any(path != own and group in other for path, other in entries):
+        raise RuntimeError("role_pool_peer_group_collision")
+    return group
+
+
+def role_host_namespace(role, lock, machine, config, parent_namespace):
+    # Disposable runner: share only this role's pool, never its identity or lock.
+    # A self-bind of a shared source can initially inherit its peer group.
+    # The runner creates independent groups before kind attaches its slaves.
+    assert os.geteuid() == 0 and role in ROLES
+    own = POOL_ROOT/role
+    print(f"HTTP E2E: {role} checking mount propagation", flush=True)
+    try:
+        if os.readlink("/proc/self/ns/mnt") == parent_namespace:
+            raise RuntimeError("role_mount_namespace_not_isolated")
+        entries = propagation_entries()
+        group = role_pool_peer(role, entries)
+        # Privatize ancestors non-recursively; recursively privatize every
+        # other top-level branch. Never recursively privatize an ancestor
+        # of the role pool: that would silently detach it from kind.
+        private_subtrees = []
+        paths = sorted({Path(p) for p, _ in entries}, key=lambda p: (len(p.parts), str(p)))
+        for path in paths:
+            if path == own:
+                continue
+            if own in path.parents:
+                raise RuntimeError("role_pool_unexpected_propagated_child")
+            if any(path == p or p in path.parents for p in private_subtrees):
+                continue
+            recursive = path not in own.parents
+            try:
+                run("mount", "--make-rprivate" if recursive else "--make-private", path)
+            except RuntimeError as exc:
+                # The command wrapper includes only operation and exit code.
+                raise RuntimeError("role_mount_privatization_failed: " + str(exc)) from None
+            if recursive:
+                private_subtrees.append(path)
+        remaining = propagation_entries()
+        if remaining != [(str(own), (group,))]:
+            raise RuntimeError("role_mount_unexpected_propagation_after_isolation")
+    except RuntimeError as exc:
+        # Only the fixed reason codes/command exit status above; no raw paths,
+        # configuration, mountinfo, or sshd stderr (which may contain secrets).
+        print(f"HTTP E2E: {role} {exc}", flush=True)
+        raise
+    print(f"HTTP E2E: {role} isolated shared pool; binding private identity and lock", flush=True)
     run("mount","--bind",lock,"/run/lock/gtmd-lvm-fence.lock")
     run("mount","--bind",machine,"/etc/machine-id")
     # OpenSSH uses argv[0] for re-exec and requires an absolute path.
@@ -317,6 +363,11 @@ def main(endpoints):
     assert run("kubectl", "config", "current-context").strip() == b"kind-gtm"
     assert set(run("kind", "get", "nodes", "--name", "gtm").decode().split()) >= {"gtm-worker","gtm-worker2"}
     os.umask(0o077)
+    # Fail before allocating disks if the runner's role roots are not
+    # distinct shared peer groups. The node device/inode checks below
+    # still prove actual propagation of the three native LV mounts.
+    groups = {role_pool_peer(role, propagation_entries()) for role in ROLES}
+    assert len(groups) == len(ROLES), "role_pool_peer_group_collision"
     history_image_id=run("podman","image","inspect","--format","{{.Id}}","gtm/history:account-e2e").decode().strip()
     history_image_id="sha256:"+history_image_id.removeprefix("sha256:")
     assert re.fullmatch(r"sha256:[0-9a-f]{64}",history_image_id)
@@ -491,7 +542,8 @@ def main(endpoints):
             host,mount,address,ssh_port,_,_ = host_info[role]
             daemon = subprocess.Popen(["unshare","--mount","--propagation","unchanged",
                 sys.executable,str(Path(__file__).resolve()),"--role-host-namespace",role,
-                str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config")],
+                str(host/"lock"),str(host/"machine-id"),str(host/"sshd_config"),
+                os.readlink("/proc/self/ns/mnt")],
                 stderr=subprocess.DEVNULL)
             daemons[role] = daemon
             stack.callback(stop_host,daemon,role_mounts[role])
