@@ -308,7 +308,9 @@ jobs:
           done
   storage-controller-kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Native account E2E retains the real 10-minute SMTP cooldown and now
+    # verifies both startup records, immutable runtime projection and permits.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Build only the storage controller

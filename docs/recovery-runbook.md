@@ -1011,7 +1011,9 @@ evidence from mutable API information.
 
 With both records published and the signed consumption verified, invoke
 `--publish-writer-permits` with the same trusted coordinator flags and JSON
-`{"consumptionDigest":"<canonical SHA-256 of signed consumption>","plan":<exact reserved plan>}`.
+`{"consumptionDigest":"<canonical SHA-256 of signed consumption>"}`.
+The receipt retains the exact non-secret plan; no separate plan file is
+needed to resume publication after the consumed reservation is removed.
 Each original role signs its own initial permit request and publishes the
 witness-signed response as `permit.json`. Read-only diagnosis: compare
 the role/epoch/UID and expiry with the current witness lease, verify the
@@ -1021,9 +1023,49 @@ and original PVC/PV/LV identities. Stable reasons:
 `account_startup_proof_mismatch_or_stale`, `account_initial_permit_not_current`,
 `account_initial_permit_publication_uncertain`. A partial or expired pair
 does not authorize release. Exact fresh retries reuse committed leases;
-expired leases require a new signed request. Never remove scheduling gates
+expired leases require a new signed request. Up to two bounded refresh
+rounds ask only a stale role for a real new guarded lease if the second host
+was slow; if both leases still do not overlap safely, stop and diagnose the
+host latency/witness connection, never extend the expiry locally. Never remove scheduling gates
 manually, weaken the native admission policy, change identities or delete
-claims. Sustained renewal, actual writer runtime config and gate release are
-not yet implemented here; do not activate or route. Reproduce in
+claims. Sustained renewal and gate release are not yet implemented here; do not
+activate or route. Prepare verified runtime configuration as described below,
+before making the reservation. Reproduce in
 `python3 tests/integration/account-admission.py` (fixture CAS) and the existing
 `storage-controller-kind` Actions job (native HTTP/LVM/SSH/Kubernetes).
+
+### 2026-12-18 — prepare immutable verified runtime configuration
+
+After obtaining current signed handoff readiness but **before** reserving
+admission, use the same private coordinator flags as for
+`--prepare-writer-handoff`, replacing the operation with
+`--prepare-writer-runtime-config`. Use a separate trusted one-shot operator
+(not the public HTTP API process) with `--approver-token <protected token>`,
+`--runtime-history-seeds <protected JSON>`, `--runtime-history-ca <CA PEM>`,
+`--runtime-history-cert <leaf PEM>`, and `--runtime-history-key <private PEM>`.
+The private JSON contains only the native Gitea auxiliary installer values
+(secret-key, internal-token and oauth-jwt); generate a fresh random secret-key
+and use the installed pinned Gitea binary's `gitea generate secret INTERNAL_TOKEN`
+and `gitea generate secret JWT_SECRET` for the other two. Do not copy values
+into commands, logs or chat. Protect all seed/key/token files with mode 0600
+and trusted non-writable parent directories; preserve the exact inputs for
+a retry. The signed history service certificate must have the exact DNS SAN
+history.<tenant>.svc.cluster.local and verify against the supplied CA.
+The approver copies the CA (not the leaf) to both roles; the account History
+startup probe uses the CA at /tls/ca.crt, while its TLS private key stays in
+the History Secret only. Legacy self-signed preview continues using its
+existing certificate trust path.
+
+Pass JSON stdin `{"expectedGeneration":N,"engineVersion":"v2.1.7"}` adjusted
+to the actual anchor and installed version. Both private role responses must
+match the committed account and checkpoint; the CLI outputs only the
+runtimeCredentialsDigest, Secret UIDs and safe status, never credential
+bytes. Verify that candidate() derives the identical digest and four UIDs.
+The native host checks the same digest again when signing the admission and
+startup proofs. On mismatch, inspect the signed anchor/watermark, native
+checkpoint, Secret UIDs and trust inputs; do not print decrypted values or
+repair by weakening the digest or TLS checks. On an existing conflicting
+immutable Secret, stop and investigate; no automatic deletion/overwrite.
+Reproduce with `python3 tests/integration/account-admission.py` and the
+native HTTP account test, which generates real runtime material in disposable
+CI. This operation does not authorize scheduling or routing.

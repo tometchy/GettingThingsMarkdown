@@ -10,14 +10,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/"server/integrity"),str(ROOT/"server/storage-controller")]
 from account_alias import reserve
 from account_enrollment import authorities,enroll
-from account_workload import workload,gated_identities
+from account_workload import workload,gated_identities,runtime_values,validate_history_tls,secret_data
 from recovery_crypto import RecoveryError,canonical,digest,public_der,sign,verify
+from sync_checkpoint import initial_runtime_credentials
 from recovery_witness import Witness,REQUIRED,ROLES
 from witness_api import dispatch
 from witness_watermark import WatermarkedStore
@@ -51,6 +53,52 @@ class Api:
         return {"metadata":{"uid":self.uid}}
     def list(self,path):
         return self.pods
+
+
+class RuntimeConfigTests(unittest.TestCase):
+    def test_native_credential_projection_and_rejection(self):
+        technical={"historyPasswords":{name:char*32 for name,char in zip(("archive","sync","reader"),"abc")}}
+        raw=b"<configuration><gui><apikey>nativeAPI_1234567890</apikey></gui></configuration>"
+        value=initial_runtime_credentials(raw,technical)
+        self.assertEqual(value,{"api-key":"nativeAPI_1234567890","admin-pass":"a"*32,
+                                "sync-pass":"b"*32,"reader-pass":"c"*32})
+        sync={k:value[k].encode() for k in ("api-key","sync-pass")}
+        history={k:value[k].encode() for k in ("admin-pass","sync-pass","reader-pass")}
+        self.assertEqual(runtime_values(sync,history),value)
+        with self.assertRaisesRegex(RecoveryError,"account_runtime_credentials_mismatch"):
+            runtime_values(sync,{**history,"sync-pass":b"z"*32})
+        for malformed in (b"<configuration/>",raw.replace(b"nativeAPI_1234567890",b""),
+                          b"<!DOCTYPE configuration>"+raw):
+            with self.assertRaises(RecoveryError):
+                initial_runtime_credentials(malformed,technical)
+        item={"metadata":{"namespace":TENANT,"name":"x","uid":"uid-1"},
+              "immutable":True,"type":"Opaque","data":{"key":base64.b64encode(b"value").decode()}}
+        self.assertEqual(secret_data(item,TENANT,"x","Opaque",{"key"}),{"key":b"value"})
+        with self.assertRaises(RecoveryError):
+            secret_data({**item,"data":{"key":"invalid!"}},TENANT,"x","Opaque",{"key"})
+
+    def test_native_tls_service_identity_and_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            ca,ca_key,cert,key,csr,ext,other=(root/n for n in ("ca.crt","ca.key","tls.crt","tls.key","tls.csr","tls.ext","other.key"))
+            def run(*cmd):
+                subprocess.run(["openssl",*map(str,cmd)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+            run("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=fixture-ca",
+                "-keyout",ca_key,"-out",ca,"-addext","basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext","keyUsage=critical,keyCertSign,cRLSign","-addext","subjectKeyIdentifier=hash")
+            run("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=fixture",
+                "-keyout",key,"-out",csr)
+            ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                           "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nextendedKeyUsage=serverAuth\n"
+                           "subjectAltName=DNS:history."+TENANT+".svc.cluster.local\n")
+            run("x509","-req","-in",csr,"-CA",ca,"-CAkey",ca_key,"-set_serial","1","-days","1","-sha256",
+                "-extfile",ext,"-out",cert)
+            run("genpkey","-algorithm","RSA","-pkeyopt","rsa_keygen_bits:2048","-out",other)
+            validate_history_tls(TENANT,ca.read_bytes(),cert.read_bytes(),key.read_bytes())
+            with self.assertRaisesRegex(RecoveryError,"account_runtime_tls_hostname_mismatch"):
+                validate_history_tls("gtm-"+"b"*32,ca.read_bytes(),cert.read_bytes(),key.read_bytes())
+            with self.assertRaisesRegex(RecoveryError,"account_runtime_tls_key_mismatch"):
+                validate_history_tls(TENANT,ca.read_bytes(),cert.read_bytes(),other.read_bytes())
 
 
 class Tests(unittest.TestCase):
@@ -119,7 +167,7 @@ class Tests(unittest.TestCase):
                       "role":r,"allocationDigest":digest(claims[r]),"nativeReady":True,
                       "verifiedUnix":self.now,**extra}) for r in ROLES}
         receipt=fence.prepare_account_handoff(self.w,TENANT,readiness({}))
-        self.plan={"namespaceUid":str(uuid.uuid4()),"roles":{}}
+        self.plan={"namespaceUid":str(uuid.uuid4()),"roles":{},"runtimeCredentialsDigest":"a"*64}
         pods=[]
         settings={"images":{r:"example/"+r+"@sha256:"+"a"*64 for r in ROLES},"quotaBytes":1024}
         for r in ROLES:
@@ -128,6 +176,8 @@ class Tests(unittest.TestCase):
             if r=="sync":
                 bindings["sync-live"]={"pvcUid":a["livePvcUid"],"pvUid":str(uuid.uuid4())}
             spec=workload(TENANT,r,settings,r+"-host",a["nodeUid"],[v["pvcUid"] for v in bindings.values()])
+            if r=="history":
+                self.assertIn({"name":"GTM_HISTORY_TLS_CA","value":"/tls/ca.crt"},spec["spec"]["containers"][0]["env"])
             names=("gtmd-sync-runtime","gtmd-sync-ca") if r=="sync" else ("gtmd-history-runtime","gtmd-history-tls")
             self.plan["roles"][r]={"nodeUid":a["nodeUid"],"claims":bindings,"workloadDigest":digest(spec),
                                     "configUids":{n:str(uuid.uuid4()) for n in names}}
@@ -175,6 +225,7 @@ class Tests(unittest.TestCase):
         state=restarted.status(TENANT)
         self.assertEqual(state["writerFence"]["writers"],self.identities)
         self.assertEqual(state["accountAdmissionConsumed"],receipt)
+        self.assertEqual(verify(receipt,self.keys["witness"][1])["plan"],self.plan)
         self.assertEqual(state["revision"],self.before["revision"]+1)
         for k in ("accountAdmission","accountHandoff","accountCheckpoint"):
             self.assertNotIn(k,state)
@@ -184,6 +235,49 @@ class Tests(unittest.TestCase):
         for r in ROLES:
             lease=verify(self.permit(r),self.keys["witness"][1])
             self.assertEqual(lease["identity"],self.identities[r])
+    def test_slow_second_host_requires_fresh_overlapping_permit_pair(self):
+        from account_coordinator import publish_writer_permits
+        receipt=self.consume()
+        receipt_digest=digest(receipt)
+        payload=verify(receipt,self.keys["witness"][1])
+        calls=[]
+        always_slow=False
+        owner=self
+        class Coordinator:
+            def call(self,request):
+                return owner.w.status(TENANT)
+        def receive(role,request):
+            self.assertEqual(request["consumptionDigest"],receipt_digest)
+            calls.append(role)
+            # A slow second host uses most of the first lease. The
+            # coordinator must actually refresh Sync, not accept expiry.
+            if len(calls)==2 or always_slow:
+                self.now+=55
+            evidence=self.sign(role,{"schema":1,"kind":"writer_permit_request","tenant":TENANT,
+                "role":role,"epoch":1,"identity":self.identities[role],
+                "requestId":role+"-"+str(len(calls)),"issuedUnix":self.now})
+            env=dispatch(self.w,{"action":"account-startup-permit","tenant":TENANT,
+                                 "role":role,"evidence":evidence})
+            value=verify(env,self.keys["witness"][1])
+            return self.sign(role,{"schema":1,"kind":"account_initial_permit_published",
+                "tenant":TENANT,"role":role,"consumptionDigest":receipt_digest,
+                "startupDigest":payload["startupDigests"][role],"permitDigest":digest(env),
+                "expiresUnix":value["expiresUnix"],"verifiedUnix":self.now})
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}):
+            result=publish_writer_permits(self.api,Coordinator(),{},TENANT,ALIAS,self.keys["witness"][1],
+                                         receipt_digest,clock=lambda:self.now,receive=receive)
+        self.assertEqual(calls,["sync","history","sync"])
+        self.assertEqual(result["state"],"account_initial_permits_published")
+        self.assertFalse(result["activationAllowed"])
+        state=self.w.status(TENANT)
+        self.assertTrue(all(v["expiresUnix"]>self.now+10 for v in state["writerFence"]["leases"].values()))
+        always_slow=True
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}):
+            with self.assertRaisesRegex(RecoveryError,"account_initial_permit_publication_uncertain"):
+                publish_writer_permits(self.api,Coordinator(),{},TENANT,ALIAS,self.keys["witness"][1],
+                                       receipt_digest,clock=lambda:self.now,receive=receive)
+        self.assertEqual(len(calls),7)  # 2 initial + at most 2 refreshes on retry
+        self.assertEqual(gated_identities(self.api,TENANT,self.plan),self.identities)
     def test_invalid_pair_no_mutation(self):
         p=deepcopy(self.proofs["sync"]["payload"])
         p["startup"]["identity"]["nodeUid"]=self.identities["history"]["nodeUid"]

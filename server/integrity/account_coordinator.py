@@ -71,6 +71,7 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_handoff_enrollment_missing account_handoff_requires_paired_enrollment
     account_handoff_anchor_mismatch account_handoff_watermark_missing account_handoff_read_only account_handoff_close_conflict account_handoff_closed_mismatch
     account_admission_already_reserved account_admission_receipt_conflict invalid_account_admission_plan account_admission_plan_binding_mismatch
+    account_runtime_config_not_current account_runtime_credentials_mismatch account_runtime_sync_key_invalid
     account_gated_namespace_mismatch account_gated_pair_missing account_gated_workload_mismatch account_gated_identity_collision
     account_startup_gated_plan_required account_startup_reservation_mismatch account_startup_binding_mismatch
     account_startup_mount_changed account_startup_state_changed startup_trust_on_tenant_volume
@@ -573,6 +574,39 @@ def close_writer_handoff(alias_client,coordinator,cfg,tenant,alias,witness_publi
     return outcome(confirmed)
 
 
+def prepare_writer_runtime_config(approver,alias_client,coordinator,cfg,tenant,alias,public,
+                                  expected_generation,version,seeds,ca,cert,key,*,clock=time.time,
+                                  receive=call_host_request):
+    """Use two private enrolled hosts, not values supplied by the workload creator."""
+    from account_workload import credentials,prepare_runtime_config
+    from writer_fence import account_handoff_receipt
+    require(type(expected_generation) is int and expected_generation>1 and isinstance(version,str)
+            and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version),"invalid_checkpoint_request")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    existing_enrollment(status,tenant,alias)
+    binding=account_handoff_receipt(status,public)
+    require(binding["generation"]==expected_generation and status.get("accountAdmission") is None
+            and status.get("writerFence") is None and status["challenge"] is None and status["repair"] is None,
+            "account_runtime_config_not_current")
+    watermark=account_watermark(status["accountWatermark"],public,tenant)
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    hosts=enrolled_hosts(status,cfg)
+    request={"tenant":tenant,"alias":alias,"action":"handoff-runtime-config","generation":expected_generation,
+             "engineVersion":version}
+    values=[]
+    for role in ROLES:
+        reply=receive(hosts[role],request)
+        value=credentials(reply["credentials"])
+        require(reply=={"generation":expected_generation,"anchorDigest":binding["anchorDigest"],
+                        "recordDigest":watermark["recordDigest"],"checkpointDigest":binding["checkpointDigest"],
+                        "credentials":value},"account_runtime_config_binding_mismatch")
+        values.append(value)
+    require(values[0]==values[1] and coordinator.call({"action":"status","tenant":tenant})==status,
+            "account_runtime_credentials_mismatch")
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    return prepare_runtime_config(approver,coordinator,public,tenant,status,values[0],seeds,ca,cert,key)
+
+
 def reserve_writer_admission(alias_client,coordinator,cfg,tenant,alias,witness_public,expected_generation,
                              version,receipt_digest,plan,*,clock=time.time,receive=call_host_request):
     """Reserve one exact plan with fresh role-local native evidence; no pods yet."""
@@ -654,7 +688,7 @@ def consume_writer_admission(kube,alias_client,coordinator,cfg,tenant,alias,witn
     return outcome(confirmed)
 
 
-def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,plan,
+def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,
                            *,clock=time.time,receive=call_host_request):
     """Initial paired permits published on role hosts; no gate or route change."""
     from account_workload import gated_identities
@@ -666,21 +700,32 @@ def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_
         receipt=account_admission_consumed(state,public)
         f=state["writerFence"]
         require(receipt["alias"]==alias and digest(state["accountAdmissionConsumed"])==consumption_digest
-                and digest(account_admission_plan(state,plan))==receipt["planDigest"]
+                and digest(account_admission_plan(state,receipt["plan"]))==receipt["planDigest"]
                 and receipt["generation"]==state["generation"] and receipt["anchorDigest"]==state["anchorDigest"]
                 and f["epoch"]==1 and f["phase"]=="open" and f["writers"]==receipt["writers"]
                 and state["challenge"] is None and state["repair"] is None and state.get("providerHandoff") is None
-                and gated_identities(kube,tenant,plan)==f["writers"],
+                and gated_identities(kube,tenant,receipt["plan"])==f["writers"],
                 "account_initial_permit_not_current")
         return state,receipt
     state,receipt=current()
     hosts=enrolled_hosts(state,cfg)
     trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
     request={"tenant":tenant,"alias":alias,"action":"handoff-permit",
-             "consumptionDigest":consumption_digest,"plan":plan}
+             "consumptionDigest":consumption_digest}
     proofs={r:receive(hosts[r],request) for r in ROLES}
-    state,confirmed=current()
-    require(confirmed==receipt,"account_initial_permit_publication_uncertain")
+    # Native verification on the second host can consume much of the first
+    # 60-second lease. Re-observe and, at most twice, ask only the stale role
+    # to renew via its original guarded host action. No local extension, and
+    # no concurrent lease CAS conflict. If no pair overlaps, fail closed.
+    for attempt in range(3):
+        state,confirmed=current()
+        require(confirmed==receipt,"account_initial_permit_publication_uncertain")
+        refresh=[r for r in ROLES if state["writerFence"]["leases"][r]["expiresUnix"]<=clock()+10]
+        if not refresh:
+            break
+        require(attempt<2,"account_initial_permit_publication_uncertain")
+        for role in refresh:
+            proofs[role]=receive(hosts[role],request)
     for role in ROLES:
         proof=verify(proofs[role],trust[role]["publicKey"])
         lease=state["writerFence"]["leases"][role]
@@ -964,6 +1009,9 @@ def main():
     operation.add_argument("--seal-sync-checkpoint",action="store_true")
     operation.add_argument("--prepare-writer-handoff",action="store_true")
     operation.add_argument("--close-writer-handoff",action="store_true")
+    operation.add_argument("--prepare-writer-runtime-config",action="store_true")
+    for field in ("approver-token","runtime-history-seeds","runtime-history-ca","runtime-history-cert","runtime-history-key"):
+        p.add_argument("--"+field)
     operation.add_argument("--reserve-writer-admission",action="store_true")
     operation.add_argument("--consume-writer-admission",action="store_true")
     operation.add_argument("--publish-writer-permits",action="store_true")
@@ -979,7 +1027,22 @@ def main():
         coordinator = Client(a.witness_endpoint,a.witness_ca,a.coordinator_cert,a.coordinator_key)
         args=(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),alias,coordinator,
               inventory(decode(read(a.inventory))),decode(read(a.coordinator_inventory)),a.tenant,a.alias)
-        if a.bootstrap_request_stdin:
+        if a.prepare_writer_runtime_config:
+            import sys
+            trust_file(a.witness_public)
+            for name in ("approver_token","runtime_history_seeds","runtime_history_ca","runtime_history_cert","runtime_history_key"):
+                require(getattr(a,name) is not None,"account_runtime_config_inputs_required")
+                trust_file(getattr(a,name),private=name in ("approver_token","runtime_history_seeds","runtime_history_key"))
+            require(Path(a.approver_token).resolve()!=Path(a.kube_token).resolve(),
+                    "account_admission_actors_not_independent")
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"expectedGeneration","engineVersion"},
+                    "invalid_checkpoint_request")
+            approver=Kube(a.kube_endpoint,a.kube_ca,a.approver_token)
+            result=prepare_writer_runtime_config(approver,alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                request["expectedGeneration"],request["engineVersion"],decode(read(a.runtime_history_seeds)),
+                read(a.runtime_history_ca,65536),read(a.runtime_history_cert,65536),read(a.runtime_history_key,65536))
+        elif a.bootstrap_request_stdin:
             import sys
             trust_file(a.witness_public)
             request=decode(sys.stdin.buffer.read(MAX+1))
@@ -998,10 +1061,10 @@ def main():
             import sys
             trust_file(a.witness_public)
             request=decode(sys.stdin.buffer.read(MAX+1))
-            require(isinstance(request,dict) and set(request)=={"consumptionDigest","plan"},
+            require(isinstance(request,dict) and set(request)=={"consumptionDigest"},
                     "invalid_account_initial_permit_request")
             result=publish_writer_permits(args[0],coordinator,args[4],a.tenant,a.alias,a.witness_public,
-                        request["consumptionDigest"],request["plan"])
+                        request["consumptionDigest"])
         elif a.consume_writer_admission:
             import sys
             trust_file(a.witness_public)

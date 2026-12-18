@@ -126,7 +126,7 @@ def read_bound_checkpoint(repo, anchor, manifest, tenant, version, age_key):
     return payload
 
 
-def initial_summary(payload, version):
+def initial_identity(payload, version):
     """Independently inspect the empty native archive without extracting it."""
     import io
     import tarfile
@@ -148,8 +148,31 @@ def initial_summary(payload, version):
             "invalid_initial_sync_device")
     cfg = {"deviceId":devices[0].get("id"),"folderId":"notes"}
     validate_config(values["config.xml"],cfg)
-    return {**description, **cfg, "payloadSha256":hashlib.sha256(payload).hexdigest(),
-            "identitySha256":{n:hashlib.sha256(v).hexdigest() for n,v in values.items()}}
+    return ({**description, **cfg, "payloadSha256":hashlib.sha256(payload).hexdigest(),
+             "identitySha256":{n:hashlib.sha256(v).hexdigest() for n,v in values.items()}},
+            values["config.xml"])
+
+
+def initial_summary(payload, version):
+    return initial_identity(payload, version)[0]
+
+
+def initial_runtime_credentials(config_xml, technical):
+    """Project only the required native runtime credentials, never user keys."""
+    from tenant_config import validate_technical
+    validate_technical(technical)
+    # initial_identity has already validated the XML, including absence of
+    # plaintext folder keys. Retain the same explicit parser guard here.
+    xml=config_xml.decode("utf-8")
+    require("<!DOCTYPE" not in xml.upper() and "<!ENTITY" not in xml.upper(),
+            "unsupported_identity_xml")
+    keys=ET.fromstring(xml).findall("gui/apikey")
+    require(len(keys)==1 and isinstance(keys[0].text,str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{16,128}",keys[0].text),
+            "account_runtime_sync_key_invalid")
+    passwords=technical["historyPasswords"]
+    return {"api-key":keys[0].text,"admin-pass":passwords["archive"],
+            "sync-pass":passwords["sync"],"reader-pass":passwords["reader"]}
 
 
 def initial_candidate(repo, ch, candidate, tenant, version, age_key):

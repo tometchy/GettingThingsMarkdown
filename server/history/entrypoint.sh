@@ -16,6 +16,14 @@ elif [ "$STRICT" != development ]; then
   echo 'Invalid writer fence mode' >&2
   exit 1
 fi
+# For new account admission, both roles trust the operator-verified CA.
+# Legacy preview mounts its existing self-signed certificate as the CA.
+HISTORY_CA="${GTM_HISTORY_TLS_CA:-/tls/tls.crt}"
+case "$HISTORY_CA" in
+  /tls/ca.crt|/tls/tls.crt) ;;
+  *) echo 'Invalid History TLS trust path' >&2; exit 1 ;;
+esac
+[ -r "$HISTORY_CA" ] || { echo 'History TLS trust missing' >&2; exit 1; }
 /usr/local/bin/docker-setup.sh
 GITEA="/usr/local/bin/gitea -c ${GITEA_APP_INI}"
 $GITEA migrate
@@ -58,7 +66,7 @@ trap 'kill "$server_pid" 2>/dev/null || true' INT TERM EXIT
 # Use the exact Kubernetes Service hostname for correct TLS verification.
 HOST="$GITEA__server__DOMAIN"
 ROOT="https://${HOST}:3000"
-CURL="curl --silent --show-error --fail --cacert /tls/tls.crt --resolve ${HOST}:3000:127.0.0.1 --noproxy '*'"
+CURL="curl --silent --show-error --fail --cacert ${HISTORY_CA} --resolve ${HOST}:3000:127.0.0.1 --noproxy '*'"
 count=0
 until $CURL --user "archive:$GTM_GITEA_ADMIN_PASSWORD" "$ROOT/api/v1/version" >/dev/null 2>&1; do
   count=$((count+1))

@@ -1047,7 +1047,28 @@ native mounts/refs, then publishes the signed lease in that same read-only
 trust directory. A still-fresh committed lease can be republished after a
 lost ACK; expiry is never extended locally. Coordinator checks both signed
 publication proofs and current leases. Scheduling remains disabled until
-a narrowly authorized release with sustained renewal and verified runtime
-configuration exists. No permit can depend solely on reservation/readiness.
+a narrowly authorized release with sustained renewal exists; verify the
+separate runtime projection below before reservation. No permit can depend solely on reservation/readiness.
 Exact-head native E2E is required; the fast synthetic CAS fixture does not
 prove independent providers or running data Pods.
+
+### Runtime credentials binding (development)
+
+The exact admission plan now also includes runtimeCredentialsDigest,
+derived by the approver from the native Syncthing API key and the three
+committed History passwords, after requiring both private enrolled host
+projections and the same sync password in both Secrets. The host checks
+this digest independently against the decrypted current checkpoint and
+account record in both admission and startup proofs. Only the digest and
+immutable Secret UIDs enter the signed witness state, never credentials.
+The same consumed receipt preserves the exact plan (and verifies its digest
+against the signed original); subsequent initial permit calls need only the
+receipt digest, even after lost ACK. If a slow second native host leaves less
+than the required safety margin on the first role lease, the coordinator may
+ask only the stale role for up to two bounded refresh rounds. Final proof
+verification and >10-second expiry margin for both remain unchanged. The approver validates the native History TLS CA/DNS SAN/key, uses the same CA for both roles and mounts the private TLS key only on History; the History startup HTTPS probe uses the validated CA rather than the leaf. The immutable
+runtime inputs before pinning the plan. No witness action or scope is
+expanded. A reservation from the previous development schema without the
+digest cannot be used: stop, do not bypass the closed schema. The older development schema is not supported for production admission. Local checks passed;
+real HTTP/LVM/SSH/Kubernetes verification remains required. A verified
+runtime projection still does not authorize gate removal.

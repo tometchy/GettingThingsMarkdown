@@ -459,7 +459,7 @@ def main():
         else:
             raise AssertionError("old cancellation removed new receipt")
         assert store.read(dynamic_tenant)==after_reopen
-        plan={"namespaceUid":"ci-ns","roles":{}}
+        plan={"namespaceUid":"ci-ns","roles":{},"runtimeCredentialsDigest":"a"*64}
         for role in ("sync","history"):
             a=sealed["accountEnrollment"]["allocations"][role]
             claims={role+"-data":{"pvcUid":a["pvcUid"],"pvUid":role+"-data-pv"}}

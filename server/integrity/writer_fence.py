@@ -194,7 +194,9 @@ def account_admission_plan(s,plan):
     or authorize creation. A later admission check must validate the complete
     manifests against this reservation before creating any workload.
     """
-    require(isinstance(plan,dict) and set(plan)=={"namespaceUid","roles"}
+    require(isinstance(plan,dict) and set(plan)=={"namespaceUid","roles","runtimeCredentialsDigest"}
+            and isinstance(plan["runtimeCredentialsDigest"],str)
+            and re.fullmatch(r"[a-f0-9]{64}",plan["runtimeCredentialsDigest"])
             and identifier(plan["namespaceUid"]) and isinstance(plan["roles"],dict)
             and set(plan["roles"])==set(ROLES),"invalid_account_admission_plan")
     allocations=s["accountEnrollment"]["allocations"]
@@ -288,7 +290,7 @@ def account_admission_consumed(s,key,*,private=False):
     require(isinstance(data,dict) and set(data)=={
         "schema","kind","tenant","alias","generation","anchorDigest","refsDigest",
         "accountWatermarkDigest","enrollmentDigest","trustDigest","checkpointDigest",
-        "reservationDigest","planDigest","writers","startupDigests","proofsDigest",
+        "reservationDigest","plan","planDigest","writers","startupDigests","proofsDigest",
         "consumedUnix","activationAllowed"}
         and type(data["schema"]) is int and data["schema"]==1
         and data["kind"]=="account_admission_consumed" and data["tenant"]==s["tenant"]
@@ -298,6 +300,7 @@ def account_admission_consumed(s,key,*,private=False):
         and all(isinstance(data[k],str) and re.fullmatch(r"[a-f0-9]{64}",data[k])
                 for k in ("anchorDigest","refsDigest","accountWatermarkDigest","enrollmentDigest",
                           "trustDigest","checkpointDigest","reservationDigest","planDigest","proofsDigest"))
+        and isinstance(data["plan"],dict) and digest(data["plan"])==data["planDigest"]
         and isinstance(data["writers"],dict) and set(data["writers"])==set(ROLES)
         and isinstance(data["startupDigests"],dict) and set(data["startupDigests"])==set(ROLES)
         and all(isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v)
@@ -306,6 +309,13 @@ def account_admission_consumed(s,key,*,private=False):
     for role in ROLES:
         identity(data["writers"][role])
     f=state(s)
+    if f["epoch"]==1:
+        account_admission_plan(s,data["plan"])
+        for role in ROLES:
+            entry=data["plan"]["roles"][role]
+            require(data["writers"][role]["nodeUid"]==entry["nodeUid"]
+                    and data["writers"][role]["pvcUids"]==sorted(v["pvcUid"] for v in entry["claims"].values()),
+                    "account_admission_consumption_mismatch")
     require(s.get("accountAdmission") is None and s.get("accountHandoff") is None
             and (f["epoch"]!=1 or f["writers"]==data["writers"]),
             "account_admission_consumption_mismatch")
@@ -379,7 +389,7 @@ def consume_account_admission(w,tenant,reservation_digest,proofs):
         require(writers["sync"]["podUid"]!=writers["history"]["podUid"],
                 "writer_identity_collision")
         receipt=sign({"schema":1,"kind":"account_admission_consumed",**binding,
-                      "reservationDigest":reservation_digest,"planDigest":reservation["planDigest"],
+                      "reservationDigest":reservation_digest,"plan":reservation["plan"],"planDigest":reservation["planDigest"],
                       "writers":writers,"startupDigests":records,"proofsDigest":digest(proofs),
                       "consumedUnix":now,"activationAllowed":False},w.key)
         s["writerFence"]={"epoch":1,"phase":"open","writers":writers,"leases":{},"freeze":None}

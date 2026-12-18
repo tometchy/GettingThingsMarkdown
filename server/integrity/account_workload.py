@@ -6,8 +6,11 @@ current signed witness reservation. A distinct creator can only create the
 exact gated Pods. Neither credential can change a Pod or issue permits.
 """
 import argparse
+import base64
 import json
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
 from recovery_crypto import RecoveryError, decode, digest, read
@@ -24,8 +27,112 @@ CONFIG={
             "gtmd-sync-ca":("Opaque",{"tls.crt"})},
     "history":{"gtmd-history-runtime":("Opaque",{"admin-pass","sync-pass","reader-pass",
                                                "secret-key","internal-token","oauth-jwt"}),
-               "gtmd-history-tls":("kubernetes.io/tls",{"tls.crt","tls.key"})},
+               "gtmd-history-tls":("kubernetes.io/tls",{"tls.crt","tls.key","ca.crt"})},
 }
+
+
+def credentials(value):
+    from tenant_config import validate_technical
+    require(isinstance(value,dict) and set(value)=={"api-key","admin-pass","sync-pass","reader-pass"}
+            and isinstance(value["api-key"],str) and re.fullmatch(r"[A-Za-z0-9_-]{16,128}",value["api-key"]),
+            "account_runtime_credentials_invalid")
+    validate_technical({"historyPasswords":{"archive":value["admin-pass"],"sync":value["sync-pass"],
+                                            "reader":value["reader-pass"]}})
+    return value
+
+
+def runtime_values(sync,history):
+    require(sync["sync-pass"]==history["sync-pass"],"account_runtime_credentials_mismatch")
+    try:
+        value={k:v.decode("ascii") for k,v in {**{k:history[k] for k in ("admin-pass","sync-pass","reader-pass")},
+                                               "api-key":sync["api-key"]}.items()}
+    except UnicodeError:
+        require(False,"account_runtime_credentials_invalid")
+    return credentials(value)
+
+
+def validate_history_tls(tenant,ca,cert,key):
+    """Use the native HTTPS trust path; no CN-only certificate or bypass."""
+    hostname="history."+tenant+".svc.cluster.local"
+    with tempfile.TemporaryDirectory() as d:
+        paths=[Path(d)/n for n in ("ca.crt","tls.crt","tls.key")]
+        for path,raw in zip(paths,(ca,cert,key)):
+            require(isinstance(raw,bytes) and 0<len(raw)<=65536,"account_runtime_tls_invalid")
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        def run(*cmd):
+            try:
+                return subprocess.check_output(["openssl",*map(str,cmd)],stdin=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL,timeout=10)
+            except (OSError,subprocess.SubprocessError):
+                require(False,"account_runtime_tls_invalid")
+        a,b,c=paths
+        sans=run("x509","-in",b,"-noout","-ext","subjectAltName").decode("ascii").splitlines()
+        require(any("DNS:"+hostname in [x.strip() for x in line.split(",")] for line in sans),
+                "account_runtime_tls_hostname_mismatch")
+        run("verify","-x509_strict","-purpose","sslserver","-verify_hostname",hostname,"-CAfile",a,b)
+        require(run("x509","-in",b,"-pubkey","-noout")==run("pkey","-in",c,"-pubout"),
+                "account_runtime_tls_key_mismatch")
+
+
+def validate_runtime_seeds(value):
+    require(isinstance(value,dict) and set(value)=={"secret-key","internal-token","oauth-jwt"}
+            and all(isinstance(v,str) and 24<=len(v)<=4096 and all(33<=ord(c)<=126 for c in v)
+                    for v in value.values()) and len(set(value.values()))==3,
+            "account_runtime_history_secrets_invalid")
+    return value
+
+
+def secret_data(item,tenant,name,kind,keys):
+    m=item["metadata"]
+    require(item.get("immutable") is True and item.get("type")==kind
+            and m.get("namespace")==tenant and m.get("name")==name
+            and not m.get("deletionTimestamp") and identifier(m.get("uid"))
+            and not any(m.get(k) for k in ("ownerReferences","finalizers"))
+            and isinstance(item.get("data"),dict) and set(item["data"])==keys,
+            "account_runtime_config_not_immutable")
+    try:
+        data={k:base64.b64decode(v,validate=True) for k,v in item["data"].items()}
+    except (TypeError,ValueError):
+        require(False,"account_runtime_config_not_immutable")
+    require(all(v and len(v)<=65536 for v in data.values()),"account_runtime_config_not_immutable")
+    return data
+
+
+def prepare_runtime_config(api,witness,public,tenant,state,value,seeds,ca,cert,key):
+    """Project exact independently read credentials. Never update an existing Secret."""
+    from writer_fence import account_handoff_receipt
+    account_handoff_receipt(state,public)
+    require(state["tenant"]==tenant and state.get("accountAdmission") is None
+            and state.get("writerFence") is None and state["challenge"] is None and state["repair"] is None,
+            "account_runtime_config_not_current")
+    value=credentials(value)
+    seeds=validate_runtime_seeds(seeds)
+    validate_history_tls(tenant,ca,cert,key)
+    ns="/api/v1/namespaces/"+tenant
+    namespace=api.get(ns)["metadata"]
+    require(namespace.get("annotations",{}).get(MARKER)==state["accountBootstrapAlias"]
+            and not namespace.get("deletionTimestamp"),"account_namespace_binding_mismatch")
+    expected={
+        "gtmd-sync-runtime":{k:value[k].encode() for k in ("api-key","sync-pass")},
+        "gtmd-sync-ca":{"tls.crt":ca},
+        "gtmd-history-runtime":{k:v.encode() for k,v in {**{k:value[k] for k in ("admin-pass","sync-pass","reader-pass")},**seeds}.items()},
+        "gtmd-history-tls":{"tls.crt":cert,"tls.key":key,"ca.crt":ca}}
+    def guard():
+        require(witness.call({"action":"status","tenant":tenant})==state
+                and api.get(ns)["metadata"]==namespace,"account_runtime_config_state_changed")
+    uids={}
+    for role,config in CONFIG.items():
+        for name,(kind,keys) in config.items():
+            guard()
+            body={"apiVersion":"v1","kind":"Secret","metadata":{"name":name,"namespace":tenant},
+                  "immutable":True,"type":kind,"data":{k:base64.b64encode(v).decode() for k,v in expected[name].items()}}
+            actual=ensure(api,ns+"/secrets",name,body,
+                          lambda item:secret_data(item,tenant,name,kind,keys)==expected[name])
+            uids[name]=actual["metadata"]["uid"]
+    guard()
+    return {"state":"account_runtime_config_prepared","tenant":tenant,
+            "runtimeCredentialsDigest":digest(value),"configUids":uids,"activationAllowed":False}
 
 
 def configuration(value):
@@ -93,7 +200,7 @@ def workload(tenant,role,settings,hostname,node_uid,pvc_uids):
             ("GTM_GITEA_READER_PASSWORD","reader-pass"),("GITEA__security__SECRET_KEY","secret-key"),
             ("GITEA__security__INTERNAL_TOKEN","internal-token"),("GITEA__oauth2__JWT_SECRET","oauth-jwt"))]
         common += [env(k,v) for k,v in {
-            "GTM_WORM_BACKUP_ENABLED":"false","GITEA__server__PROTOCOL":"https",
+            "GTM_WORM_BACKUP_ENABLED":"false","GTM_HISTORY_TLS_CA":"/tls/ca.crt","GITEA__server__PROTOCOL":"https",
             "GITEA__server__DOMAIN":history_host,"GITEA__server__ROOT_URL":"https://"+history_host+":3000/",
             "GITEA__server__CERT_FILE":"/tls/tls.crt","GITEA__server__KEY_FILE":"/tls/tls.key",
             "GITEA__security__INSTALL_LOCK":"true","GITEA__service__DISABLE_REGISTRATION":"true",
@@ -133,6 +240,7 @@ def candidate(api,state,settings):
             and identifier(namespace.get("uid")),"account_namespace_binding_mismatch")
     plan={"namespaceUid":namespace["uid"],"roles":{}}
     pods={}
+    configs={}
     for role in ROLES:
         a=state["accountEnrollment"]["allocations"][role]
         expected={role+"-data":a["pvcUid"]}
@@ -172,17 +280,22 @@ def candidate(api,state,settings):
         for name,(kind,keys) in CONFIG[role].items():
             item=api.get(ns+"/secrets/"+name)
             m=item["metadata"]
-            require(item.get("immutable") is True and item.get("type")==kind
-                    and m.get("namespace")==tenant and m.get("name")==name
-                    and not m.get("deletionTimestamp") and identifier(m.get("uid"))
-                    and isinstance(item.get("data"),dict) and set(item["data"])==keys
-                    and all(isinstance(v,str) and v for v in item["data"].values()),
-                    "account_runtime_config_not_immutable")
+            configs[name]=secret_data(item,tenant,name,kind,keys)
             config_uids[name]=m["uid"]
         pod=workload(tenant,role,settings,hostnames.pop(),a["nodeUid"],list(expected.values()))
         plan["roles"][role]={"nodeUid":a["nodeUid"],"claims":bindings,"configUids":config_uids,
                              "workloadDigest":digest(pod)}
         pods[role]=pod
+    require(configs["gtmd-sync-ca"]["tls.crt"]==configs["gtmd-history-tls"]["ca.crt"],
+            "account_runtime_tls_ca_mismatch")
+    validate_history_tls(tenant,configs["gtmd-history-tls"]["ca.crt"],
+                         configs["gtmd-history-tls"]["tls.crt"],configs["gtmd-history-tls"]["tls.key"])
+    history=configs["gtmd-history-runtime"]
+    try:
+        validate_runtime_seeds({k:history[k].decode("ascii") for k in ("secret-key","internal-token","oauth-jwt")})
+    except UnicodeError:
+        require(False,"account_runtime_history_secrets_invalid")
+    plan["runtimeCredentialsDigest"]=digest(runtime_values(configs["gtmd-sync-runtime"],history))
     return account_admission_plan(state,plan),pods
 
 

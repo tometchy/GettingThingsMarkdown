@@ -34,7 +34,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/"server/integrity"), str(ROOT/"server/storage-controller")]
 from account_enrollment import authorities
-from account_workload import CONFIG, GATE, candidate, admit
+from account_workload import GATE, candidate, admit
 from kube_client import Kube, ApiError
 from witness_client import Client
 from account_ssh_install import install
@@ -224,14 +224,14 @@ def edkey(root, name):
     return str(key), str(pub)
 
 
-def certificate(root, name, ca, ca_key, usage):
+def certificate(root, name, ca, ca_key, usage, *, dns=None):
     key, cert, csr, ext = (root/(name+s) for s in (".key", ".crt", ".csr", ".ext"))
     run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj",
         "/CN="+name, "-keyout", key, "-out", csr)
     ext.write_text("basicConstraints=critical,CA:FALSE\n"
                    "keyUsage=critical,digitalSignature,keyEncipherment\n"
                    "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
-                   "extendedKeyUsage="+usage+"\nsubjectAltName=IP:127.0.0.1,IP:127.0.0.2\n")
+                   "extendedKeyUsage="+usage+"\nsubjectAltName=IP:127.0.0.1,IP:127.0.0.2"+(",DNS:"+dns if dns else "")+"\n")
     run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
         "-set_serial", str(secrets.randbits(120)+1), "-days", "1", "-sha256",
         "-extfile", ext, "-out", cert)
@@ -1051,25 +1051,50 @@ def main(endpoints):
                                   check=False,timeout=420))
             assert ready7.get("state")=="account_handoff_ready",ready7.get("reason")
             before=witness.status(tenant)
-            # Only disposable secrets for the gated-admission test. No runtime
-            # credentials are inferred from these and neither Pod may start.
+            # Real runtime projection: both hosts independently decrypt the
+            # same current account and native checkpoint. The trusted
+            # approver is a one-shot local operator, not the public API.
             ns="/api/v1/namespaces/"+tenant
-            same_sync_pass=secrets.token_hex(32).encode()
-            cert_path,key_path,_=certs["source"]
+            cert_path,key_path,_=certificate(root,"history-runtime",ca,ca_key,"serverAuth",
+                                             dns="history."+tenant+".svc.cluster.local")
+            seeds={"secret-key":secrets.token_hex(32)}
+            for name,kind in (("internal-token","INTERNAL_TOKEN"),("oauth-jwt","JWT_SECRET")):
+                seeds[name]=run("podman","run","--rm","--network","none","--user","1000:1000",
+                                "--entrypoint","gitea",history_image_id,"generate","secret",kind).decode().strip()
+            local_cfg={**cfg,"hosts":{}}
             for role in ROLES:
-                for name,(kind,keys) in CONFIG[role].items():
-                    values={key:secrets.token_hex(32).encode() for key in keys}
-                    if "sync-pass" in keys:
-                        values["sync-pass"]=same_sync_pass
-                    if "tls.crt" in keys:
-                        values["tls.crt"]=Path(cert_path).read_bytes()
-                    if "tls.key" in keys:
-                        values["tls.key"]=Path(key_path).read_bytes()
-                    approver.request("POST",ns+"/secrets",{"apiVersion":"v1","kind":"Secret",
-                        "metadata":{"name":name,"namespace":tenant},"immutable":True,"type":kind,
-                        "data":{key:base64.b64encode(value).decode() for key,value in values.items()}})
+                host,_,_,_,_,uid=host_info[role]
+                known=write(host/"known_hosts",(api_dir/(role+".known")).read_bytes())
+                local_cfg["hosts"][uid]={**cfg["hosts"][uid],"identityFile":str(host/"ssh-client"),
+                                         "knownHostsFile":known}
+            # Exercise the documented one-shot operator CLI with its own
+            # approver token, outside both public API containers.
+            local_inventory=write(root/"operator-storage.json",storage)
+            local_coordinator=write(root/"operator-coordinator.json",local_cfg)
+            local_token=write(root/"operator-allocator.token",api_token)
+            local_seeds=write(root/"operator-history-seeds.json",seeds)
+            project_args=["env","PYTHONPATH="+str(ROOT/"server/integrity")+":"+str(ROOT/"server/storage-controller"),
+                sys.executable,"-B",ROOT/"server/integrity/account_coordinator.py",
+                "--tenant",tenant,"--alias",pinned["accountBootstrapAlias"],
+                "--inventory",local_inventory,"--coordinator-inventory",local_coordinator,
+                "--kube-endpoint",kc["server"],"--kube-ca",admission_ca,"--kube-token",local_token,
+                "--witness-endpoint",witness_url,"--witness-ca",ca,
+                "--alias-cert",certs["alias"][0],"--alias-key",certs["alias"][1],
+                "--coordinator-cert",certs["coordinator"][0],"--coordinator-key",certs["coordinator"][1],
+                "--apply-development-enrollment","--witness-public",witness_pub,"--prepare-writer-runtime-config",
+                "--approver-token",root/"approver.token","--runtime-history-seeds",local_seeds,
+                "--runtime-history-ca",ca,"--runtime-history-cert",cert_path,"--runtime-history-key",key_path]
+            def project():
+                health()
+                return json.loads(run(*project_args,data=json.dumps({"expectedGeneration":7,
+                        "engineVersion":"v2.1.7"}).encode(),check=False,timeout=420))
+            projected=project()
+            assert projected["state"]=="account_runtime_config_prepared" and not projected["activationAllowed"]
+            assert projected==project()
+            assert witness.status(tenant)==before
             settings={"images":pinned_images,"quotaBytes":requests["sync-live"]}
             plan,pods=candidate(approver,before,settings)
+            assert plan["runtimeCredentialsDigest"]==projected["runtimeCredentialsDigest"]
             def rejected(fn):
                 try:
                     fn()
@@ -1088,6 +1113,10 @@ def main(endpoints):
             health()
             assert reserve({**plan,"namespaceUid":"wrong-namespace"}).get("reason")=="host_account_admission_plan_binding_mismatch"
             assert witness.status(tenant)==before
+            health()
+            assert reserve({**plan,"runtimeCredentialsDigest":"0"*64}).get("reason")=="host_account_runtime_credentials_mismatch"
+            assert witness.status(tenant)==before
+            health()
             reserved=reserve(plan)
             assert reserved.get("state")=="account_admission_reserved",reserved.get("reason")
             assert reserved["activationAllowed"] is False
@@ -1210,6 +1239,7 @@ def main(endpoints):
             final=witness.status(tenant)
             receipt=verify(consumed["receipt"],witness_pub)
             assert receipt["writers"]==admitted["identities"] and receipt["reservationDigest"]==reservation_digest
+            assert receipt["plan"]==plan and receipt["planDigest"]==digest(plan)
             assert final["writerFence"]=={"epoch":1,"phase":"open","writers":admitted["identities"],"leases":{},"freeze":None}
             assert final["accountAdmissionConsumed"]==consumed["receipt"]
             assert all(k not in final for k in ("accountAdmission","accountHandoff","accountHandoffClosed","accountCheckpoint"))
@@ -1220,10 +1250,10 @@ def main(endpoints):
             assert witness.status(tenant)==final
             # Real role-local initial permit publication, using the narrow
             # new host mTLS action and the existing signed permit publisher.
-            # Both Pods retain scheduling gates: runtime credentials and
-            # sustained renewal must be integrated before actual activation.
+            # Both Pods retain scheduling gates: sustained renewal and real
+            # runtime preflight must be integrated before actual activation.
             permit_args=[*seal_args[:-1],"--publish-writer-permits"]
-            permit_input={"consumptionDigest":digest(consumed["receipt"]),"plan":plan}
+            permit_input={"consumptionDigest":digest(consumed["receipt"])}
             health()
             permits=json.loads(run(*permit_args,data=json.dumps(permit_input).encode(),check=False,timeout=420))
             assert permits.get("state")=="account_initial_permits_published",permits.get("reason")

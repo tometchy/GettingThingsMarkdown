@@ -388,7 +388,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup","handoff-permit"), gated_plan=gated_plan)
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit"), gated_plan=gated_plan)
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -637,10 +637,11 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
     require(history_image is None or (cfg["role"]=="history"
             and re.fullmatch(r"sha256:[0-9a-f]{64}",history_image)),
             "account_history_image_or_role_invalid")
-    from sync_checkpoint import read_at_anchor, initial_summary
+    from sync_checkpoint import read_at_anchor, initial_identity, initial_runtime_credentials
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
     close=request.get("action")=="handoff-close"
     admission=request.get("action")=="handoff-admission"
+    runtime_config=request.get("action")=="handoff-runtime-config"
     startup=request.get("action")=="handoff-startup"
     require(startup==(gated_plan is not None),"account_startup_gated_plan_required")
     fields={"tenant","alias","action","generation","engineVersion"}
@@ -653,7 +654,7 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
     require(set(request)==fields
             and (not (close or admission) or (isinstance(request["receiptDigest"],str) and re.fullmatch(r"[a-f0-9]{64}",request["receiptDigest"])))
             and request["tenant"]==tenant and request["alias"]==alias
-            and request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup")
+            and request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup")
             and type(request["generation"]) is int and request["generation"]>1
             and isinstance(request["engineVersion"],str)
             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",request["engineVersion"]),
@@ -675,7 +676,7 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
         require(not git(repo,"ls-tree","-r",snap["refs"]["refs/heads/main"]),
                 "account_sync_requires_empty_main")
         payload=read_at_anchor(repo,anchor,snap["refs"],tenant,request["engineVersion"],age)
-        summary=initial_summary(payload,request["engineVersion"])
+        summary,config_xml=initial_identity(payload,request["engineVersion"])
         if role=="sync":
             require(set(cfg["volumes"])=={"sync-data","sync-live"} and isinstance(sync_image,str)
                     and re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image),"checkpoint_requires_paired_enrollment")
@@ -688,7 +689,7 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
         check()
         require(current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)==(anchor,snap),
                 "checkpoint_state_changed")
-        if request["action"] in ("handoff-ready","handoff-close","handoff-admission","handoff-startup"):
+        if request["action"] in ("handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup"):
             from writer_fence import account_handoff_binding,account_handoff_receipt,account_admission_plan
             require(history_image is None,"account_handoff_read_only")
             if role=="history":
@@ -709,6 +710,15 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
             check()
             require(witness.call({"action":"status","tenant":tenant})==state,
                     "checkpoint_state_changed")
+            if runtime_config:
+                require(state.get("accountAdmission") is None
+                        and state.get("accountHandoff") is not None,"account_runtime_config_not_current")
+                account_handoff_receipt(state,witness_public)
+                # Private pinned SSH stdout ONLY; the same credentials must
+                # independently match on both hosts before Secret projection.
+                return {"generation":snap["generation"],"anchorDigest":digest(anchor),
+                        "recordDigest":digest(account),"checkpointDigest":digest(summary),
+                        "credentials":initial_runtime_credentials(config_xml,account["technical"])}
             if startup:
                 from account_workload import gated_identities
                 from writer_fence import account_admission_reservation
@@ -716,6 +726,8 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
                 require(reservation["plan"]==gated_plan
                         and digest(state["accountAdmission"])==request["reservationDigest"],
                         "account_startup_reservation_mismatch")
+                require(gated_plan["runtimeCredentialsDigest"]==digest(initial_runtime_credentials(config_xml,account["technical"])),
+                        "account_runtime_credentials_mismatch")
                 identities=gated_identities(kube,tenant,gated_plan)
                 observed=check()
                 require(observed["namespaceUid"]==gated_plan["namespaceUid"]
@@ -767,6 +779,8 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
                 extra={"kind":"account_handoff_role_closed","receiptDigest":request["receiptDigest"]}
             if admission:
                 plan=account_admission_plan(state,request["plan"])
+                require(plan["runtimeCredentialsDigest"]==digest(initial_runtime_credentials(config_xml,account["technical"])),
+                        "account_runtime_credentials_mismatch")
                 observed=check()
                 expected={name:{k:value[k] for k in ("pvcUid","pvUid")}
                           for name,value in observed["bindings"].items() if name in cfg["volumes"]}
@@ -792,12 +806,12 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
 
 def initial_permit_plan(state,public,request):
     from writer_fence import account_admission_consumed,account_admission_plan
-    require(set(request)=={"tenant","alias","action","consumptionDigest","plan"}
+    require(set(request)=={"tenant","alias","action","consumptionDigest"}
             and request["action"]=="handoff-permit" and state["tenant"]==request["tenant"],
             "invalid_account_initial_permit_request")
     consumed=account_admission_consumed(state,public)
     f=state["writerFence"]
-    plan=account_admission_plan(state,request["plan"])
+    plan=account_admission_plan(state,consumed["plan"])
     require(request["alias"]==consumed["alias"]
             and request["consumptionDigest"]==digest(state["accountAdmissionConsumed"])
             and digest(plan)==consumed["planDigest"]
@@ -1454,7 +1468,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup","handoff-permit")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1516,7 +1530,7 @@ def main():
             if request:
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup","handoff-permit"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1537,7 +1551,7 @@ def main():
                             request,transport["witnessPublic"],gated_plan)
                         print(json.dumps(result,separators=(",",":")),flush=True)
                         return 0
-                    if request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup"):
+                    if request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup"):
                         result=read_checkpoint_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
                             transport["configPublic"],transport["witnessPublic"],transport.get("syncImage"),
                             history_image=a.promote_history_image,gated_plan=gated_plan)
