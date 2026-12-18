@@ -1131,6 +1131,111 @@ def main(endpoints):
             rejected(lambda:approver.request("DELETE",ns+"/secrets/gtmd-sync-runtime"))
             assert len(obj("-n",tenant,"get","pods")["items"])==2 and witness.status(tenant)==after
             print("PASS: immutable configuration, exact paired gated Pods, actual Pod UIDs and no binding/permit",flush=True)
+            # Host-published records are derived from the exact original
+            # three native mounted filesystems and independently decrypted
+            # checkpoint, not from Pod input. The first epoch CAS is exercised
+            # through the real private coordinator CLI and native SSH hosts.
+            from account_workload import TRUST_ROOT
+            from account_coordinator import call_host_request
+            from writer_fence import consume_account_admission,permit
+            from recovery_crypto import sign,public_der
+            reservation_digest=digest(reserved["reservation"])
+            consume_args=[*seal_args[:-1],"--consume-writer-admission"]
+            consume_input={"expectedGeneration":7,"engineVersion":"v2.1.7",
+                           "reservationDigest":reservation_digest}
+            startup_request={"tenant":tenant,"alias":pinned["accountBootstrapAlias"],"action":"handoff-startup",
+                             "generation":7,"engineVersion":"v2.1.7","reservationDigest":reservation_digest}
+            # Obtain one actual signed SSH proof. No record from the other
+            # role, permit, or CAS may be inferred from it.
+            def role_request(role,request):
+                host,_,address,ssh_port,_,_=host_info[role]
+                known=host/"known_hosts"
+                # Use the same previously pinned public SSH key and exact
+                # role endpoint, but root-owned fixture paths outside the API container.
+                known.write_text("["+address+"]:"+str(ssh_port)+" "+" ".join((host/"ssh-host.pub").read_text().split()[:2])+"\n")
+                return call_host_request({"destination":"root@"+address,"port":ssh_port,
+                                          "identityFile":str(host/"ssh-client"),"knownHostsFile":str(known)},request)
+            trust=Path(TRUST_ROOT)/tenant
+            assert not trust.exists()
+            stack.callback(shutil.rmtree,trust,ignore_errors=True)
+            health()
+            sync_proof=role_request("sync",startup_request)
+            assert sync_proof["payload"]["startup"]["identity"]==admitted["identities"]["sync"]
+            assert (trust/"sync"/"startup.json").is_file() and not (trust/"history").exists()
+            def blocked(fn):
+                try:
+                    fn()
+                except RecoveryError:
+                    pass
+                else:
+                    raise AssertionError("invalid startup admission or permit accepted")
+                assert witness.status(tenant)==after
+            blocked(lambda:consume_account_admission(witness,tenant,reservation_digest,{"sync":sync_proof}))
+            blocked(lambda:consume_account_admission(witness,tenant,reservation_digest,
+                          {"sync":sync_proof,"history":sync_proof}))
+            key=host_info["sync"][0]/"keys"/(tenant+".pem")
+            def lease_request(role):
+                return sign({"schema":1,"kind":"writer_permit_request","tenant":tenant,"role":role,
+                          "epoch":1,"identity":admitted["identities"][role],"requestId":secrets.token_hex(24),
+                          "issuedUnix":int(time.time())},host_info[role][0]/"keys"/(tenant+".pem"))
+            blocked(lambda:permit(witness,tenant,"sync",lease_request("sync")))
+            # Failed or repeated proof collection has not removed the gate.
+            assert len(obj("-n",tenant,"get","pods")["items"])==2
+            health()
+            history_proof=role_request("history",startup_request)
+            proofs={"sync":sync_proof,"history":history_proof}
+            for role in ROLES:
+                record=json.loads((trust/role/"startup.json").read_text())
+                proof=proofs[role]["payload"]
+                assert record==proof["startup"] and record["identity"]==admitted["identities"][role]
+                assert record["anchor"]==after["anchor"] and record["refs"]==after["refs"]
+                assert public_der(trust/role/"witness.pub")==public_der(witness_pub)
+                for mount,path in zip(("data","files") if role=="sync" else ("data",),role_mounts[role]):
+                    prefix=["nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt"]
+                    entries=mount_entries(run(*prefix,"cat","/proc/self/mountinfo").decode())
+                    assert record["mounts"][mount]==next(m["device"] for m in entries if m["path"]==str(path))
+                assert not (trust/role/"permit.json").exists()
+            # Even validly signed substitutions and stale observations are denied.
+            wrong={**sync_proof["payload"],"startup":{**sync_proof["payload"]["startup"],
+                          "identity":{**admitted["identities"]["sync"],"nodeUid":admitted["identities"]["history"]["nodeUid"]}}}
+            blocked(lambda:consume_account_admission(witness,tenant,reservation_digest,
+                          {**proofs,"sync":sign(wrong,key)}))
+            stale={**sync_proof["payload"],"verifiedUnix":int(time.time())-601}
+            blocked(lambda:consume_account_admission(witness,tenant,reservation_digest,
+                          {**proofs,"sync":sign(stale,key)}))
+            blocked(lambda:consume_account_admission(witness,tenant,"0"*64,proofs))
+            health()
+            consumed=json.loads(run(*consume_args,data=json.dumps(consume_input).encode(),check=False,timeout=420))
+            assert consumed.get("state")=="account_admission_consumed",consumed.get("reason")
+            final=witness.status(tenant)
+            receipt=verify(consumed["receipt"],witness_pub)
+            assert receipt["writers"]==admitted["identities"] and receipt["reservationDigest"]==reservation_digest
+            assert final["writerFence"]=={"epoch":1,"phase":"open","writers":admitted["identities"],"leases":{},"freeze":None}
+            assert final["accountAdmissionConsumed"]==consumed["receipt"]
+            assert all(k not in final for k in ("accountAdmission","accountHandoff","accountHandoffClosed","accountCheckpoint"))
+            for field in ("anchor","accountWatermark","refs","accountEnrollment"):
+                assert final[field]==after[field]
+            assert receipt["startupDigests"]=={r:digest(proofs[r]["payload"]["startup"]) for r in ROLES}
+            assert json.loads(run(*consume_args,data=json.dumps(consume_input).encode(),check=False,timeout=180))==consumed
+            assert witness.status(tenant)==final
+            # Real role-local initial permit publication, using the narrow
+            # new host mTLS action and the existing signed permit publisher.
+            # Both Pods retain scheduling gates: runtime credentials and
+            # sustained renewal must be integrated before actual activation.
+            permit_args=[*seal_args[:-1],"--publish-writer-permits"]
+            permit_input={"consumptionDigest":digest(consumed["receipt"]),"plan":plan}
+            health()
+            permits=json.loads(run(*permit_args,data=json.dumps(permit_input).encode(),check=False,timeout=420))
+            assert permits.get("state")=="account_initial_permits_published",permits.get("reason")
+            with_permits=witness.status(tenant)
+            for role in ROLES:
+                envelope=json.loads((trust/role/"permit.json").read_text())
+                value=verify(envelope,witness_pub)
+                assert value["identity"]==admitted["identities"][role] and value["epoch"]==1
+                assert with_permits["writerFence"]["leases"][role]["envelope"]==envelope
+                pod=obj("-n",tenant,"get","pod",role+"-0")
+                assert pod["spec"]["schedulingGates"]==[{"name":GATE}] and not pod["spec"].get("nodeName")
+            print("PASS: real gated Pod UIDs, three native mounts, independent startup publication, atomic consumption and host-published scoped permits; no gate release",flush=True)
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite or writer",flush=True)

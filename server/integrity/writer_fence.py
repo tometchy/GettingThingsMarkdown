@@ -282,6 +282,113 @@ def reserve_account_admission(w,tenant,receipt_digest,plan,proofs):
         return reservation
 
 
+def account_admission_consumed(s,key,*,private=False):
+    """Historical signed receipt; current lease/repair state remains authoritative."""
+    data=verify(s["accountAdmissionConsumed"],key,private=private)
+    require(isinstance(data,dict) and set(data)=={
+        "schema","kind","tenant","alias","generation","anchorDigest","refsDigest",
+        "accountWatermarkDigest","enrollmentDigest","trustDigest","checkpointDigest",
+        "reservationDigest","planDigest","writers","startupDigests","proofsDigest",
+        "consumedUnix","activationAllowed"}
+        and type(data["schema"]) is int and data["schema"]==1
+        and data["kind"]=="account_admission_consumed" and data["tenant"]==s["tenant"]
+        and data["alias"]==s["accountBootstrapAlias"] and type(data["generation"]) is int
+        and 0<data["generation"]<=s["generation"] and type(data["consumedUnix"]) is int
+        and data["activationAllowed"] is False
+        and all(isinstance(data[k],str) and re.fullmatch(r"[a-f0-9]{64}",data[k])
+                for k in ("anchorDigest","refsDigest","accountWatermarkDigest","enrollmentDigest",
+                          "trustDigest","checkpointDigest","reservationDigest","planDigest","proofsDigest"))
+        and isinstance(data["writers"],dict) and set(data["writers"])==set(ROLES)
+        and isinstance(data["startupDigests"],dict) and set(data["startupDigests"])==set(ROLES)
+        and all(isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v)
+                for v in data["startupDigests"].values()),
+        "account_admission_consumption_mismatch")
+    for role in ROLES:
+        identity(data["writers"][role])
+    f=state(s)
+    require(s.get("accountAdmission") is None and s.get("accountHandoff") is None
+            and (f["epoch"]!=1 or f["writers"]==data["writers"]),
+            "account_admission_consumption_mismatch")
+    return data
+
+
+def consume_account_admission(w,tenant,reservation_digest,proofs):
+    """One existing watermarked CAS: two published strict records -> epoch 1.
+
+    A reservation is never a permit. The original, distinct enrolled role
+    signers must attest the actual gated Pod UID and native startup record.
+    No scheduling or routing authority is conveyed by the consumption receipt.
+    """
+    from account_alias import store_for,status
+    from sync_startup import configuration as sync_record
+    from history_startup import configuration as history_record
+    store_for(w)
+    require(isinstance(reservation_digest,str) and re.fullmatch(r"[a-f0-9]{64}",reservation_digest)
+            and isinstance(proofs,dict) and set(proofs)==set(ROLES),
+            "invalid_account_startup_proof_pair")
+    with w.transaction(tenant) as s:
+        if s.get("accountAdmissionConsumed") is not None:
+            previous=account_admission_consumed(s,w.key,private=True)
+            require(previous["reservationDigest"]==reservation_digest
+                    and previous["proofsDigest"]==digest(proofs)
+                    and w.now()>=previous["consumedUnix"],
+                    "account_admission_consumption_conflict")
+            return s["accountAdmissionConsumed"]
+        require(s.get("accountAdmission") is not None
+                and digest(s["accountAdmission"])==reservation_digest
+                and s.get("writerFence") is None and s["repair"] is None
+                and s["challenge"] is None and s.get("providerHandoff") is None,
+                "account_startup_reservation_mismatch")
+        reservation=account_admission_reservation(s,w.key,private=True)
+        binding=account_handoff_binding(s,w.key,private=True)
+        alias=status(w,binding["alias"])
+        require(alias.get("tenant")==tenant and alias.get("state")=="bound"
+                and alias.get("routingAllowed") is False,"account_handoff_alias_not_bound")
+        roles=w.trust(tenant,s)
+        now=w.now()
+        writers,records={},{}
+        for role in ROLES:
+            data=verify(proofs[role],roles[role]["publicKey"])
+            record=(sync_record if role=="sync" else history_record)(data["startup"])
+            summary=data["checkpointSummary"]
+            expected={"schema":1,"kind":"account_admission_role_startup",**binding,
+                      "role":role,"reservationDigest":reservation_digest,
+                      "planDigest":reservation["planDigest"],
+                      "allocationDigest":digest(s["accountEnrollment"]["allocations"][role]),
+                      "startup":record,"checkpointSummary":summary,"verifiedUnix":data["verifiedUnix"]}
+            require(data==expected and type(data["schema"]) is int
+                    and type(data["verifiedUnix"]) is int
+                    and now>=reservation["reservedUnix"]
+                    and max(reservation["reservedUnix"],now-STOP_EVIDENCE_TTL)
+                        <=data["verifiedUnix"]<=now+CLOCK_SKEW
+                    and digest(summary)==binding["checkpointDigest"],
+                    "account_startup_proof_mismatch_or_stale")
+            plan=reservation["plan"]["roles"][role]
+            writer=identity(record["identity"])
+            require(record["tenant"]==tenant and record["role"]==role and record["epoch"]==1
+                    and record["refs"]==s["refs"] and record["anchor"]==s["anchor"]
+                    and writer["nodeUid"]==plan["nodeUid"]
+                    and writer["pvcUids"]==sorted(v["pvcUid"] for v in plan["claims"].values()),
+                    "account_startup_record_binding_mismatch")
+            if role=="sync":
+                require(all(record[k]==summary[k] for k in ("deviceId","folderId","identitySha256"))
+                        and all(summary[k]==v for k,v in record["checkpoint"].items()),
+                        "account_startup_checkpoint_mismatch")
+            records[role]=digest(record)
+            writers[role]=writer
+        require(writers["sync"]["podUid"]!=writers["history"]["podUid"],
+                "writer_identity_collision")
+        receipt=sign({"schema":1,"kind":"account_admission_consumed",**binding,
+                      "reservationDigest":reservation_digest,"planDigest":reservation["planDigest"],
+                      "writers":writers,"startupDigests":records,"proofsDigest":digest(proofs),
+                      "consumedUnix":now,"activationAllowed":False},w.key)
+        s["writerFence"]={"epoch":1,"phase":"open","writers":writers,"leases":{},"freeze":None}
+        s["accountAdmissionConsumed"]=receipt
+        for key in ("accountAdmission","accountHandoff","accountHandoffClosed","accountCheckpoint"):
+            s.pop(key,None)
+        return receipt
+
+
 def state(s):
     value = s.get("writerFence")
     require(isinstance(value, dict), "writer_fencing_not_enrolled")
@@ -313,7 +420,7 @@ def enroll(w, tenant, writers):
         return {"epoch": 1, "phase": "open", "activationAllowed": False}
 
 
-def permit(w, tenant, role, envelope):
+def permit(w, tenant, role, envelope, *, initial_account=False):
     require(role in ROLES, "invalid_role")
     # The coordinator certificate alone cannot request a lease for an
     # arbitrary writer: require the independently pinned role key.
@@ -325,6 +432,14 @@ def permit(w, tenant, role, envelope):
             and identifier(data["requestId"]), "lease_request_identity_mismatch")
     with w.transaction(tenant) as s:
         f = state(s)
+        if s.get("accountEnrollment") is not None and f["epoch"]==1:
+            consumed=account_admission_consumed(s,w.key,private=True)
+            if initial_account:
+                require(consumed["generation"]==s["generation"] and consumed["anchorDigest"]==s["anchorDigest"]
+                        and s["challenge"] is None and s.get("providerHandoff") is None,
+                        "account_initial_permit_not_current")
+        else:
+            require(not initial_account,"account_initial_permit_not_current")
         now = w.now()
         require(f["phase"] == "open" and s["repair"] is None, "writer_frozen")
         require(data["epoch"] == f["epoch"] and identity(data["identity"]) == f["writers"][role],

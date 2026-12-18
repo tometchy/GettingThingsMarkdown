@@ -188,6 +188,63 @@ def publish(directory, record):
         Path(tmp).unlink(missing_ok=True)
 
 
+def publish_initial(tenant, role, witness_public, record):
+    """Fixed root-owned, read-only-in-Pod trust path, no private keys.
+
+    Publish the witness public key and existing strict record BEFORE signing
+    the host proof. Missing or changed files never silently overwrite.
+    """
+    from account_workload import TRUST_ROOT
+    from recovery_witness import TENANT, ROLES
+    from recovery_crypto import public_der
+    require(TENANT.fullmatch(tenant) and role in ROLES
+            and record["tenant"]==tenant and record["role"]==role,
+            "startup_trust_identity_mismatch")
+    directory=Path(TRUST_ROOT)/tenant/role
+    for part in reversed((directory,*directory.parents)):
+        if not part.exists() and not part.is_symlink():
+            part.mkdir(mode=0o755)
+            # Host SSH services may run with umask 077. No private file is
+            # installed here; the unprivileged writer must read public data.
+            part.chmod(0o755)
+            fd=os.open(part.parent,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        st=part.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid==0
+                and not st.st_mode&0o022 and part.resolve(strict=True)==part,
+                "untrusted_startup_directory")
+    require(directory.stat().st_mode&0o005==0o005,"startup_trust_not_readable")
+    require(set(p.name for p in directory.iterdir())<={"startup.json","witness.pub"},
+            "unexpected_initial_startup_files")
+    public=directory/"witness.pub"
+    if not public.exists() and not public.is_symlink():
+        data=read(witness_public,4096)
+        public_der(witness_public)
+        fd,tmp=tempfile.mkstemp(prefix=".witness-",dir=directory)
+        try:
+            with os.fdopen(fd,"wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fchmod(stream.fileno(),0o644)
+                os.fsync(stream.fileno())
+            os.link(tmp,public,follow_symlinks=False)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    from startup_mounts import trusted_file
+    require(public_der(trusted_file(public))==public_der(witness_public),
+            "startup_witness_public_key_mismatch")
+    publish(directory,record)
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return directory
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for field in ("inventory","node-name","mount-root","permit-directory",

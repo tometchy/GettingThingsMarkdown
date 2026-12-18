@@ -13,15 +13,20 @@ from recovery_witness import require
 from witness_client import Client
 
 
-def renew(api, tenant, role, identity, epoch, key, public, output, now=None):
+def renew(api, tenant, role, identity, epoch, key, public, output, now=None, *, initial_account=False):
     now=int(time.time()) if now is None else now
     request={"schema":1,"kind":"writer_permit_request","tenant":tenant,"role":role,
              "epoch":epoch,"identity":identity,"requestId":secrets.token_hex(24),"issuedUnix":now}
-    result=api.call({"tenant":tenant,"action":"writer-permit","role":role,"evidence":sign(request,key)})
+    result=api.call({"tenant":tenant,"action":"account-startup-permit" if initial_account else "writer-permit","role":role,"evidence":sign(request,key)})
     value=verify(result,public)
     require(value.get("kind")=="writer_permit" and value.get("tenant")==tenant
             and value.get("role")==role and value.get("identity")==identity and value.get("epoch")==epoch,
             "returned_permit_identity_mismatch")
+    publish_permit(output,result)
+    return {"state":"permit_published","expiresUnix":value["expiresUnix"]}
+
+
+def publish_permit(output,result):
     # The host-owned directory must be mounted read-only into the data pod;
     # permit is not a secret, but role and witness private keys are.
     output=Path(output)
@@ -42,7 +47,11 @@ def renew(api, tenant, role, identity, epoch, key, public, output, now=None):
         os.replace(name,output)
     finally:
         Path(name).unlink(missing_ok=True)
-    return {"state":"permit_published","expiresUnix":value["expiresUnix"]}
+    fd=os.open(output.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def main():

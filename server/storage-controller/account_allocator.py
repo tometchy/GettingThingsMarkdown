@@ -42,7 +42,7 @@ def namespace_spec(tenant, alias):
                          "annotations": {MARKER: alias}}}
 
 
-def namespace_guard(api, tenant, alias):
+def namespace_guard(api, tenant, alias, *, gated_plan=None):
     ns = api.get("/api/v1/namespaces/" + tenant)
     m = metadata(ns)
     require(m.get("name") == tenant and m.get("uid") and not m.get("deletionTimestamp")
@@ -50,9 +50,14 @@ def namespace_guard(api, tenant, alias):
             and m.get("labels", {}).get("gtm.io/managed") == "true"
             and m.get("labels", {}).get("gtm.io/tenant") == tenant,
             "account_namespace_binding_mismatch")
-    require(not list(api.list("/api/v1/namespaces/" + tenant + "/pods"))
-            and not list(api.list("/apis/apps/v1/namespaces/" + tenant + "/statefulsets")),
+    require(not list(api.list("/apis/apps/v1/namespaces/" + tenant + "/statefulsets")),
             "account_writers_present")
+    if gated_plan is None:
+        require(not list(api.list("/api/v1/namespaces/" + tenant + "/pods")),
+                "account_writers_present")
+    else:
+        from account_workload import gated_identities
+        gated_identities(api,tenant,gated_plan)
     return m["uid"]
 
 
@@ -164,8 +169,9 @@ def choose(choices, config):
 
 
 def reconcile(api, witness, config, storage_class, tenant, alias, clouds, requests,
-              *, apply=False, clock=time.time, bound_only=False):
-    require(not (apply and bound_only), "account_bound_allocation_read_only")
+              *, apply=False, clock=time.time, bound_only=False, gated_plan=None):
+    require(not (apply and bound_only) and (gated_plan is None or bound_only),
+            "account_bound_allocation_read_only")
     require(isinstance(tenant, str) and TENANT.fullmatch(tenant), "invalid_account_tenant")
     check_alias(alias)
     require(set(clouds) == {"sync", "history"} and all(name(c) for c in clouds.values())
@@ -181,7 +187,7 @@ def reconcile(api, witness, config, storage_class, tenant, alias, clouds, reques
     ns_path = "/api/v1/namespaces/" + tenant
     claim_base = ns_path + "/persistentvolumeclaims"
     ns = optional(api, ns_path)
-    ns_uid = namespace_guard(api, tenant, alias) if ns is not None else None
+    ns_uid = namespace_guard(api, tenant, alias, gated_plan=gated_plan) if ns is not None else None
     actual = ({ident(c): c for c in api.list(claim_base)} if ns_uid else {})
     require(set(actual) <= set(requests), "unexpected_account_claim")
     if bound_only:
@@ -215,7 +221,7 @@ def reconcile(api, witness, config, storage_class, tenant, alias, clouds, reques
         require(reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only) == initial,
                 "account_reservation_changed_during_allocation")
         if ns_uid is not None:
-            require(namespace_guard(api, tenant, alias) == ns_uid, "account_namespace_changed")
+            require(namespace_guard(api, tenant, alias, gated_plan=gated_plan) == ns_uid, "account_namespace_changed")
     if ns_uid is None:
         guard()
         try:
@@ -223,7 +229,7 @@ def reconcile(api, witness, config, storage_class, tenant, alias, clouds, reques
         except ApiError as exc:
             if exc.code != 409:
                 raise
-        ns_uid = namespace_guard(api, tenant, alias)
+        ns_uid = namespace_guard(api, tenant, alias, gated_plan=gated_plan)
     for claim, pv in selected.items():
         expected = claim_spec(tenant, alias, claim, pv, storage_class, requests[claim])
         if claim not in actual:

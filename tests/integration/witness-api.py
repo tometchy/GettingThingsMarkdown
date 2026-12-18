@@ -172,7 +172,7 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
                 c.call(request)
 
-    def test_account_host_certificate_read_only(self):
+    def test_account_host_certificate_status_and_narrow_initial_permit_scope(self):
         c=self.connect("host")
         self.assertEqual(c.call({"action":"status","tenant":TENANT})["generation"],7)
         with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
@@ -181,6 +181,11 @@ class Tests(unittest.TestCase):
                        "freeze-writers","retention-intent-open"):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 c.call({"action":action,"tenant":TENANT,"alias":"e-"+"a"*52})
+
+        # The new action reaches validation but cannot authorize a static
+        # tenant, unbound identity or missing role signature.
+        with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):
+            c.call({"action":"account-startup-permit","tenant":TENANT,"role":"sync","evidence":{}})
 
     def test_frozen_anchor_commit_requires_explicit_review_digest(self):
         c=self.connect("coordinator")

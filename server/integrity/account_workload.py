@@ -186,6 +186,42 @@ def candidate(api,state,settings):
     return account_admission_plan(state,plan),pods
 
 
+def gated_identities(api, tenant, plan):
+    """Review the actual API-created pair against the signed workload digests.
+
+    Only called with a plan from an authenticated witness reservation. No
+    Secret data is needed by the independent host reader: those names/UIDs
+    are pinned by the approver and their objects cannot be updated/deleted.
+    """
+    ns="/api/v1/namespaces/"+tenant
+    namespace=api.get(ns)["metadata"]
+    require(namespace.get("uid")==plan["namespaceUid"]
+            and not namespace.get("deletionTimestamp")
+            and "gtmd.io/freeze-digest" not in namespace.get("annotations",{}),
+            "account_gated_namespace_mismatch")
+    actual=list(api.list(ns+"/pods"))
+    require(len(actual)==2 and {p["metadata"]["name"] for p in actual}=={r+"-0" for r in ROLES},
+            "account_gated_pair_missing")
+    identities={}
+    for pod in actual:
+        m,s=pod["metadata"],pod["spec"]
+        role=m["name"][:-2]
+        entry=plan["roles"][role]
+        body={"apiVersion":"v1","kind":"Pod","metadata":{"name":m["name"],
+              "namespace":tenant,"labels":m.get("labels")},"spec":s}
+        require(m.get("namespace")==tenant and identifier(m.get("uid"))
+                and not any(m.get(k) for k in ("deletionTimestamp","ownerReferences","finalizers","annotations"))
+                and not s.get("nodeName") and s.get("schedulingGates")==[{"name":GATE}]
+                and not pod.get("status",{}).get("containerStatuses")
+                and digest(body)==entry["workloadDigest"],
+                "account_gated_workload_mismatch")
+        identities[role]={"podUid":m["uid"],"nodeUid":entry["nodeUid"],
+                          "pvcUids":sorted(c["pvcUid"] for c in entry["claims"].values())}
+    require(identities["sync"]["podUid"]!=identities["history"]["podUid"],
+            "account_gated_identity_collision")
+    return identities
+
+
 def ensure(api,path,name,body,check):
     """No updates, deletes, substitutions or implicit repair."""
     try:

@@ -38,14 +38,14 @@ def dispatch(witness, data):
     tenant = data["tenant"]
     operation = data.get("action")
     base = {"tenant", "action"}
-    fields = {"account-enroll": {"alias", "allocations"}, "account-handoff-ready": {"proofs"}, "account-handoff-close": {"receiptDigest","proofs"}, "account-admission-reserve": {"receiptDigest","plan","proofs"}, "status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
+    fields = {"account-enroll": {"alias", "allocations"}, "account-handoff-ready": {"proofs"}, "account-handoff-close": {"receiptDigest","proofs"}, "account-admission-reserve": {"receiptDigest","plan","proofs"}, "account-admission-consume": {"reservationDigest","proofs"}, "status": set(), "challenge": {"kind", "targetRole", "targetPvcUid"},
               "anchor": {"sync", "history"},
               "frozen-anchor-challenge": set(),
               "frozen-anchor-commit": {"challenge","sync","history","expectedRefsDigest"},
               "start-repair": {"evidence"},
               "ticket": {"operation"}, "receipt": {"operation", "evidence"},
               "retire-attempt": {"operation", "evidence"},
-              "abort": {"operation"}, "writer-permit": {"role","evidence"},
+              "abort": {"operation"}, "writer-permit": {"role","evidence"}, "account-startup-permit": {"role","evidence"},
               "freeze-writers": {"incident"}, "confirm-writer-stop": {"role","evidence"},
               "cutover-status": set(), "plan-repair": {"incident","targetRole","targetPvcUid"},
               "resume-challenge": set(), "resume-freeze": set(),
@@ -73,6 +73,9 @@ def dispatch(witness, data):
     if operation == "account-admission-reserve":
         from writer_fence import reserve_account_admission
         return reserve_account_admission(witness,tenant,data["receiptDigest"],data["plan"],data["proofs"])
+    if operation == "account-admission-consume":
+        from writer_fence import consume_account_admission
+        return consume_account_admission(witness,tenant,data["reservationDigest"],data["proofs"])
     if operation == "account-handoff-close":
         from writer_fence import close_account_handoff
         return close_account_handoff(witness,tenant,data["receiptDigest"],data["proofs"])
@@ -111,6 +114,9 @@ def dispatch(witness, data):
         ch = witness.status(tenant).get("challenge")
         require(ch is not None and witness.now() < ch["expiresUnix"], "no_active_challenge")
         return sign(ch,witness.key)
+    if operation=="account-startup-permit":
+        from writer_fence import permit
+        return permit(witness,tenant,data["role"],data["evidence"],initial_account=True)
     if operation in ("writer-permit","freeze-writers","confirm-writer-stop","cutover-status","plan-repair"):
         import writer_fence as fence
         if operation == "writer-permit":
@@ -135,7 +141,7 @@ def dispatch(witness, data):
                 "accountEnrollment": s.get("accountEnrollment"),
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False,
-                **{k:s[k] for k in ("accountCheckpoint","accountHandoff","accountHandoffClosed","accountAdmission") if k in s}}
+                **{k:s[k] for k in ("accountCheckpoint","accountHandoff","accountHandoffClosed","accountAdmission","accountAdmissionConsumed") if k in s}}
     if operation == "frozen-anchor-challenge":
         from frozen_anchor import challenge
         return challenge(witness,tenant)
@@ -246,7 +252,7 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                 action = data.get("action") if isinstance(data,dict) else None
                 is_alias = isinstance(action,str) and action in ACCOUNT_ALIAS_ACTIONS
                 if fp in account_host_fingerprints:
-                    if action not in ("status","alias-status"):
+                    if action not in ("status","alias-status","account-startup-permit"):
                         self.send_json(403,{"error":"account_host_scope_denied"})
                         return
                 elif (fp in alias_fingerprints) != is_alias:

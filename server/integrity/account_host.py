@@ -216,10 +216,11 @@ def check_history_root(root, *, bound_only):
 
 @contextmanager
 def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
-                *, clock=time.time, prepare_volumes=False, enrolled=None, bound_only=False):
+                *, clock=time.time, prepare_volumes=False, enrolled=None, bound_only=False, gated_plan=None):
     """The same native allocation/mount checks and pinned FDs for enrollment and Git."""
 
     require(not bound_only or enrolled is not None, "account_bound_requires_enrollment")
+    require(gated_plan is None or bound_only, "account_gated_requires_bound_allocation")
     require(isinstance(cfg, dict) and set(cfg) == {"tenant", "alias", "role", "storageClass",
             "clouds", "requests", "volumes", "sourceUrl"}, "invalid_account_host_inventory")
     tenant, alias, role = cfg["tenant"], cfg["alias"], cfg["role"]
@@ -256,7 +257,7 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
 
     def check_allocation():
         result = reconcile(kube, witness, storage, cfg["storageClass"], tenant, alias,
-                           cfg["clouds"], cfg["requests"], apply=False, clock=clock, bound_only=bound_only)
+                           cfg["clouds"], cfg["requests"], apply=False, clock=clock, bound_only=bound_only, gated_plan=gated_plan)
         require(result["state"] == "allocated" and not result["activationAllowed"],
                 "account_final_allocation_not_verified")
         require(reservation_guard(witness, tenant, alias, clock(), bound_only=bound_only) == initial,
@@ -309,14 +310,17 @@ def locked_role(kube, witness, storage, cfg, lvm, cri, machine_id,
             require(result == observed, "account_host_binding_changed")
             raw = Path("/proc/self/mountinfo").read_text()
             entries = mount_entries(raw)
+            devices={}
             for claim, v in volumes.items():
                 mounted = verify_target(kube, storage, {"target_cloud":cloud}, v, lvm, raw)
                 require(sum(e["device"] == mounted["device"] for e in entries) == 1
                         and mounted["mountId"] == fd_mount_id(fds[claim])
                         and os.fstat(fds[claim]).st_ino == Path(v["mount"]).stat().st_ino,
                         "account_host_mount_alias")
-            return result
-        observed = check()
+                devices[claim]=mounted["device"]
+            require(len(set(devices.values()))==len(devices),"account_host_mount_alias")
+            return {**result,"mountDevices":devices} if gated_plan is not None else result
+        check()
         def check_pre_writer_layout():
             if "sync-live" in volumes:
                 check_live_root(volumes, bound_only=bound_only)
@@ -362,7 +366,7 @@ def pool_node(pool,storage,machine_id):
     return node
 
 
-def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time.time):
+def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time.time, gated_plan=None):
     """Derive one role's exact final bindings from the native binder.
 
     The host's preconfigured PV slot table pins paths and VG UUIDs. The
@@ -384,7 +388,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission"))
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup","handoff-permit"), gated_plan=gated_plan)
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -576,7 +580,7 @@ def bootstrap_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
 
 @contextmanager
 def committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
-                   *,clock=time.time,prepare_volumes=True,account_challenge=None):
+                   *,clock=time.time,prepare_volumes=True,account_challenge=None,gated_plan=None):
     """Reuse the exact committed pre-writer mount and signed witness guard."""
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
     def snapshot():
@@ -593,7 +597,7 @@ def committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,wit
         return state
     roles=bootstrap_trust(enrolled(),{"tenant":tenant,"alias":alias})
     with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
-                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=True) as (volumes,_,check):
+                     prepare_volumes=prepare_volumes,enrolled=enrolled,bound_only=True,gated_plan=gated_plan) as (volumes,_,check):
         root=Path(volumes[role+"-data"]["mount"])
         repo=root/REPOSITORY[role]
         check_repository(root,repo)
@@ -628,7 +632,7 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
 
 
 def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
-                         config_public,witness_public,sync_image,*,clock=time.time,history_image=None):
+                         config_public,witness_public,sync_image,*,clock=time.time,history_image=None,gated_plan=None):
     """Exact checkpoint read; optional promotion is an explicit LOCAL operation only."""
     require(history_image is None or (cfg["role"]=="history"
             and re.fullmatch(r"sha256:[0-9a-f]{64}",history_image)),
@@ -637,21 +641,25 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
     tenant,alias,role=cfg["tenant"],cfg["alias"],cfg["role"]
     close=request.get("action")=="handoff-close"
     admission=request.get("action")=="handoff-admission"
+    startup=request.get("action")=="handoff-startup"
+    require(startup==(gated_plan is not None),"account_startup_gated_plan_required")
     fields={"tenant","alias","action","generation","engineVersion"}
     if close or admission:
         fields.add("receiptDigest")
     if admission:
         fields.add("plan")
+    if startup:
+        fields.add("reservationDigest")
     require(set(request)==fields
             and (not (close or admission) or (isinstance(request["receiptDigest"],str) and re.fullmatch(r"[a-f0-9]{64}",request["receiptDigest"])))
             and request["tenant"]==tenant and request["alias"]==alias
-            and request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission")
+            and request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup")
             and type(request["generation"]) is int and request["generation"]>1
             and isinstance(request["engineVersion"],str)
             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",request["engineVersion"]),
             "invalid_checkpoint_read_request")
     with committed_role(kube,witness,storage,cfg,lvm,cri,machine_id,config_public,witness_public,
-                        clock=clock) as (roles,read_current,check):
+                        clock=clock,gated_plan=gated_plan) as (roles,read_current,check):
         replica=existing_identity(key_root,tenant,".pem")
         age=existing_identity(key_root,tenant,".age")
         require(fingerprint(replica,True)==roles[role]["fingerprint"]
@@ -680,7 +688,7 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
         check()
         require(current(witness,witness_public,tenant,include_account_watermark=True,clock=clock)==(anchor,snap),
                 "checkpoint_state_changed")
-        if request["action"] in ("handoff-ready","handoff-close","handoff-admission"):
+        if request["action"] in ("handoff-ready","handoff-close","handoff-admission","handoff-startup"):
             from writer_fence import account_handoff_binding,account_handoff_receipt,account_admission_plan
             require(history_image is None,"account_handoff_read_only")
             if role=="history":
@@ -701,6 +709,55 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
             check()
             require(witness.call({"action":"status","tenant":tenant})==state,
                     "checkpoint_state_changed")
+            if startup:
+                from account_workload import gated_identities
+                from writer_fence import account_admission_reservation
+                reservation=account_admission_reservation(state,witness_public)
+                require(reservation["plan"]==gated_plan
+                        and digest(state["accountAdmission"])==request["reservationDigest"],
+                        "account_startup_reservation_mismatch")
+                identities=gated_identities(kube,tenant,gated_plan)
+                observed=check()
+                require(observed["namespaceUid"]==gated_plan["namespaceUid"]
+                        and {name:{k:value[k] for k in ("pvcUid","pvUid")}
+                             for name,value in observed["bindings"].items() if name in cfg["volumes"]}
+                        ==gated_plan["roles"][role]["claims"],"account_startup_binding_mismatch")
+                # locked_role has independently validated the native LV UUID, tags and
+                # exact mount ID under pinned FDs. Sample the mount devices from
+                # those same paths (not from the Pod or coordinator).
+                mounts={"data":observed["mountDevices"][role+"-data"]}
+                if role=="sync":
+                    mounts["files"]=observed["mountDevices"]["sync-live"]
+                record={"schema":1,"tenant":tenant,"role":role,"identity":identities[role],
+                        "epoch":1,"mounts":mounts,"refs":snap["refs"],"anchor":state["anchor"]}
+                if role=="sync":
+                    from sync_startup import configuration
+                    record.update({k:summary[k] for k in ("deviceId","folderId","identitySha256")})
+                    record["checkpoint"]={k:summary[k] for k in ("engineVersion","homeDigest","markerDigest","filesDigest")}
+                else:
+                    from history_startup import configuration
+                configuration(record)
+                from sync_startup_record import publish_initial
+                from account_workload import TRUST_ROOT
+                destination=Path(TRUST_ROOT)/tenant/role
+                require(all(destination!=Path(v["mount"]) and destination not in Path(v["mount"]).parents
+                            and Path(v["mount"]) not in destination.parents for v in cfg["volumes"].values()),
+                        "startup_trust_on_tenant_volume")
+                require(check()==observed,"account_startup_mount_changed")
+                require(witness.call({"action":"status","tenant":tenant})==state
+                        and gated_identities(kube,tenant,gated_plan)==identities,
+                        "account_startup_state_changed")
+                publish_initial(tenant,role,witness_public,record)
+                require(check()==observed,"account_startup_mount_changed")
+                require(witness.call({"action":"status","tenant":tenant})==state
+                        and gated_identities(kube,tenant,gated_plan)==identities,
+                        "account_startup_state_changed")
+                return sign({"schema":1,"kind":"account_admission_role_startup",**binding,
+                             "role":role,"reservationDigest":request["reservationDigest"],
+                             "planDigest":reservation["planDigest"],
+                             "allocationDigest":digest(state["accountEnrollment"]["allocations"][role]),
+                             "startup":record,"checkpointSummary":summary,
+                             "verifiedUnix":int(clock())},replica)
             require(state.get("accountAdmission") is None,"account_admission_already_reserved")
             extra={}
             if close or admission:
@@ -731,6 +788,89 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
                     "checkpoint_state_changed")
             result["state"]="account_history_metadata_promoted"
         return result
+
+
+def initial_permit_plan(state,public,request):
+    from writer_fence import account_admission_consumed,account_admission_plan
+    require(set(request)=={"tenant","alias","action","consumptionDigest","plan"}
+            and request["action"]=="handoff-permit" and state["tenant"]==request["tenant"],
+            "invalid_account_initial_permit_request")
+    consumed=account_admission_consumed(state,public)
+    f=state["writerFence"]
+    plan=account_admission_plan(state,request["plan"])
+    require(request["alias"]==consumed["alias"]
+            and request["consumptionDigest"]==digest(state["accountAdmissionConsumed"])
+            and digest(plan)==consumed["planDigest"]
+            and state["generation"]==consumed["generation"] and state["anchorDigest"]==consumed["anchorDigest"]
+            and f["epoch"]==1 and f["phase"]=="open" and f["writers"]==consumed["writers"]
+            and state["challenge"] is None and state["repair"] is None and state.get("providerHandoff") is None,
+            "account_initial_permit_not_current")
+    return plan
+
+
+def publish_initial_permit(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+                           public,gated_plan,*,clock=time.time):
+    """First gated permit only, using the existing host key and publisher.
+
+    Reconcile a lost issuance ACK from the signed witness lease. Never take
+    the coordinator's word for a permit or start a writer here.
+    """
+    from account_workload import TRUST_ROOT,gated_identities
+    from writer_fence import account_admission_consumed
+    from writer_guard import Guard
+    from writer_permit_agent import renew,publish_permit
+    tenant,role=cfg["tenant"],cfg["role"]
+    def enrolled():
+        status=witness.call({"action":"status","tenant":tenant})
+        require(initial_permit_plan(status,public,request)==gated_plan,
+                "account_initial_permit_not_current")
+        return status
+    initial=enrolled()
+    receipt=account_admission_consumed(initial,public)
+    ids=receipt["writers"]
+    roles=bootstrap_trust(initial,{"tenant":tenant,"alias":cfg["alias"]})
+    key=existing_identity(key_root,tenant,".pem")
+    require(fingerprint(key,True)==roles[role]["fingerprint"],"bootstrap_local_identity_mismatch")
+    with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
+                     prepare_volumes=True,enrolled=enrolled,bound_only=True,gated_plan=gated_plan) as (_,__,check):
+        directory=Path(TRUST_ROOT)/tenant/role
+        require(directory.resolve(strict=True)==directory
+                and all(p.stat().st_uid==0 and not p.stat().st_mode&0o022 for p in (directory,*directory.parents)),
+                "untrusted_startup_directory")
+        record=decode(read(trusted_file(directory/"startup.json")))
+        require(digest(record)==receipt["startupDigests"][role] and record["identity"]==ids[role]
+                and public_der(trusted_file(directory/"witness.pub"))==public_der(public),
+                "account_initial_startup_record_changed")
+        require(set(p.name for p in directory.iterdir())<={"startup.json","witness.pub","permit.json"},
+                "unexpected_initial_startup_files")
+        observed=check()
+        expected={"data":observed["mountDevices"][role+"-data"]}
+        if role=="sync":
+            expected["files"]=observed["mountDevices"]["sync-live"]
+        require(record["mounts"]==expected and gated_identities(kube,tenant,gated_plan)==ids
+                and refs(Path(cfg["volumes"][role+"-data"]["mount"])/REPOSITORY[role])==record["refs"],
+                "account_initial_startup_record_changed")
+        guard=Guard(tenant,role,ids[role],public,wall=clock)
+        previous=enrolled()["writerFence"]["leases"].get(role)
+        # Reuse a still-fresh signed lease if its response was lost. Never
+        # extend a lease locally, including an exact retry.
+        if previous is not None and previous["expiresUnix"]>clock()+20:
+            envelope=previous["envelope"]
+            guard.check(envelope)
+            publish_permit(directory/"permit.json",envelope)
+        else:
+            renew(witness,tenant,role,ids[role],1,key,public,directory/"permit.json",
+                  now=int(clock()),initial_account=True)
+            envelope=decode(read(trusted_file(directory/"permit.json")))
+            guard.check(envelope)
+        confirmed=enrolled()["writerFence"]["leases"].get(role)
+        require(confirmed and confirmed["envelope"]==envelope and check()==observed
+                and gated_identities(kube,tenant,gated_plan)==ids,
+                "account_initial_permit_publication_uncertain")
+        return sign({"schema":1,"kind":"account_initial_permit_published","tenant":tenant,"role":role,
+                     "consumptionDigest":request["consumptionDigest"],"startupDigest":digest(record),
+                     "permitDigest":digest(envelope),"expiresUnix":confirmed["expiresUnix"],
+                     "verifiedUnix":int(clock())},key)
 
 
 def native_sync_candidate(image, home, files, *, verify_only=False):
@@ -1233,6 +1373,7 @@ IO_MODULES = frozenset((
     "account_host", "account_volume", "account_allocator", "local_lvm_fence", "startup_mounts", "stage_mount_guard",
     "lvm_mount_binding", "host_runtime_fence", "kube_client", "witness_client", "recovery_crypto", "recovery_source",
     "anchored_git", "tenant_config", "git_integrity", "controller", "recovery_binding", "recovery_witness",
+    "sync_startup_record","writer_permit_agent",
 ))
 IO_KINDS = frozenset((
     "eacces", "enoent", "eperm", "eio", "ebusy", "eagain", "etimedout",
@@ -1313,7 +1454,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup","handoff-permit")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1354,12 +1495,28 @@ def main():
                     Lvm(),cri,machine,key_root,decode(read(a.bootstrap_inventory)),paths)
                 print(json.dumps(result,separators=(",",":")))
                 return 0
-            cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine) if request else decode(read(a.host_inventory))
+            gated_plan=None
+            if request and request.get("action") in ("handoff-startup","handoff-permit"):
+                # Authenticate the reservation before any exception to the
+                # empty API namespace guard. The host still requires empty CRI.
+                from writer_fence import account_admission_reservation
+                public=host_file(decode(read(a.bootstrap_inventory))["witnessPublic"])
+                state=witness.call({"action":"status","tenant":request["tenant"]})
+                if request["action"]=="handoff-startup":
+                    reserved=account_admission_reservation(state,public)
+                    require(reserved["alias"]==request["alias"]
+                            and digest(state["accountAdmission"])==request.get("reservationDigest"),
+                            "account_startup_reservation_mismatch")
+                    gated_plan=reserved["plan"]
+                else:
+                    gated_plan=initial_permit_plan(state,public,request)
+            cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine,
+                            gated_plan=gated_plan) if request else decode(read(a.host_inventory))
             host_paths_outside_volumes(cfg,paths,key_root if request else None)
             if request:
                 runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup","handoff-permit"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1375,10 +1532,15 @@ def main():
                             recovery_identity=a.recovery_identity)
                         print(json.dumps({"state":result,"activationAllowed":False}))
                         return 0
-                    if request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission"):
+                    if request["action"]=="handoff-permit":
+                        result=publish_initial_permit(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,
+                            request,transport["witnessPublic"],gated_plan)
+                        print(json.dumps(result,separators=(",",":")),flush=True)
+                        return 0
+                    if request["action"] in ("checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-startup"):
                         result=read_checkpoint_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
                             transport["configPublic"],transport["witnessPublic"],transport.get("syncImage"),
-                            history_image=a.promote_history_image)
+                            history_image=a.promote_history_image,gated_plan=gated_plan)
                         print(json.dumps(result,separators=(",",":")),flush=True)
                         return 0
                     if request["action"]=="read":

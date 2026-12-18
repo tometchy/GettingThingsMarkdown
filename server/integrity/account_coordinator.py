@@ -71,6 +71,14 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_handoff_enrollment_missing account_handoff_requires_paired_enrollment
     account_handoff_anchor_mismatch account_handoff_watermark_missing account_handoff_read_only account_handoff_close_conflict account_handoff_closed_mismatch
     account_admission_already_reserved account_admission_receipt_conflict invalid_account_admission_plan account_admission_plan_binding_mismatch
+    account_gated_namespace_mismatch account_gated_pair_missing account_gated_workload_mismatch account_gated_identity_collision
+    account_startup_gated_plan_required account_startup_reservation_mismatch account_startup_binding_mismatch
+    account_startup_mount_changed account_startup_state_changed startup_trust_on_tenant_volume
+    untrusted_startup_directory startup_trust_not_readable unexpected_initial_startup_files
+    startup_witness_public_key_mismatch conflicting_startup_record
+    invalid_account_initial_permit_request account_initial_permit_not_current
+    account_initial_startup_record_changed account_initial_permit_publication_uncertain
+    writer_permit_expired_or_invalid writer_permit_identity_mismatch returned_permit_identity_mismatch
     invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
     invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
     insecure_host_lock account_host_identity_mismatch account_host_node_mismatch
@@ -113,7 +121,7 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
 # The stable IO failure prefix can carry only a known source location and
 # fixed errno category, not arbitrary remote exception text or paths.
 HOST_IO_DIAGNOSTIC = re.compile(
-    r"account_host_io_failed_(?:account_host|account_volume|account_allocator|local_lvm_fence|startup_mounts|stage_mount_guard|lvm_mount_binding|host_runtime_fence|kube_client|witness_client|recovery_crypto|recovery_source|anchored_git|tenant_config|git_integrity|controller|recovery_binding|recovery_witness)"
+    r"account_host_io_failed_(?:account_host|account_volume|account_allocator|local_lvm_fence|startup_mounts|stage_mount_guard|lvm_mount_binding|host_runtime_fence|kube_client|witness_client|recovery_crypto|recovery_source|anchored_git|tenant_config|git_integrity|controller|recovery_binding|recovery_witness|sync_startup_record|writer_permit_agent)"
     r"_l[1-9][0-9]{0,4}_(?:eacces|enoent|eperm|eio|ebusy|eagain|etimedout|econnrefused|econnreset|enospc|erofs|einval|epipe|enodev|estale|emfile|enomem|tls|timeout|unknown)"
 )
 
@@ -603,6 +611,92 @@ def reserve_writer_admission(alias_client,coordinator,cfg,tenant,alias,witness_p
     return outcome(confirmed)
 
 
+def consume_writer_admission(kube,alias_client,coordinator,cfg,tenant,alias,witness_public,
+                             expected_generation,version,reservation_digest,*,clock=time.time,
+                             receive=call_host_request):
+    """Both independently published records and actual gated Pod UIDs, or no CAS."""
+    from account_workload import gated_identities
+    from writer_fence import account_admission_reservation,account_admission_consumed
+    require(type(expected_generation) is int and expected_generation>1 and isinstance(version,str)
+            and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version)
+            and isinstance(reservation_digest,str) and re.fullmatch(r"[a-f0-9]{64}",reservation_digest),
+            "invalid_account_startup_request")
+    status=coordinator.call({"action":"status","tenant":tenant})
+    def outcome(state):
+        value=account_admission_consumed(state,witness_public)
+        require(value["alias"]==alias and value["generation"]==expected_generation
+                and value["reservationDigest"]==reservation_digest,
+                "account_admission_consumption_conflict")
+        return {"state":"account_admission_consumed","tenant":tenant,"generation":expected_generation,
+                "receipt":state["accountAdmissionConsumed"],"activationAllowed":False}
+    if status.get("accountAdmissionConsumed") is not None:
+        return outcome(status)
+    existing_enrollment(status,tenant,alias)
+    reserved=account_admission_reservation(status,witness_public)
+    require(reserved["generation"]==expected_generation and digest(status["accountAdmission"])==reservation_digest,
+            "account_startup_reservation_mismatch")
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    identities=gated_identities(kube,tenant,reserved["plan"])
+    hosts=enrolled_hosts(status,cfg)
+    request={"tenant":tenant,"alias":alias,"action":"handoff-startup","generation":expected_generation,
+             "engineVersion":version,"reservationDigest":reservation_digest}
+    proofs={role:receive(hosts[role],request) for role in ROLES}
+    require(all(proofs[role]["payload"]["startup"]["identity"]==identities[role] for role in ROLES)
+            and gated_identities(kube,tenant,reserved["plan"])==identities
+            and coordinator.call({"action":"status","tenant":tenant})==status,
+            "account_startup_state_changed")
+    result=coordinator.call({"action":"account-admission-consume","tenant":tenant,
+                             "reservationDigest":reservation_digest,"proofs":proofs})
+    confirmed=coordinator.call({"action":"status","tenant":tenant})
+    require(confirmed.get("accountAdmissionConsumed")==result
+            and account_admission_consumed(confirmed,witness_public)["proofsDigest"]==digest(proofs),
+            "account_admission_consumption_uncertain")
+    return outcome(confirmed)
+
+
+def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,plan,
+                           *,clock=time.time,receive=call_host_request):
+    """Initial paired permits published on role hosts; no gate or route change."""
+    from account_workload import gated_identities
+    from writer_fence import account_admission_consumed,account_admission_plan
+    from tenant_config import bootstrap_trust
+    from writer_guard import Guard
+    def current():
+        state=coordinator.call({"action":"status","tenant":tenant})
+        receipt=account_admission_consumed(state,public)
+        f=state["writerFence"]
+        require(receipt["alias"]==alias and digest(state["accountAdmissionConsumed"])==consumption_digest
+                and digest(account_admission_plan(state,plan))==receipt["planDigest"]
+                and receipt["generation"]==state["generation"] and receipt["anchorDigest"]==state["anchorDigest"]
+                and f["epoch"]==1 and f["phase"]=="open" and f["writers"]==receipt["writers"]
+                and state["challenge"] is None and state["repair"] is None and state.get("providerHandoff") is None
+                and gated_identities(kube,tenant,plan)==f["writers"],
+                "account_initial_permit_not_current")
+        return state,receipt
+    state,receipt=current()
+    hosts=enrolled_hosts(state,cfg)
+    trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
+    request={"tenant":tenant,"alias":alias,"action":"handoff-permit",
+             "consumptionDigest":consumption_digest,"plan":plan}
+    proofs={r:receive(hosts[r],request) for r in ROLES}
+    state,confirmed=current()
+    require(confirmed==receipt,"account_initial_permit_publication_uncertain")
+    for role in ROLES:
+        proof=verify(proofs[role],trust[role]["publicKey"])
+        lease=state["writerFence"]["leases"][role]
+        envelope=lease["envelope"]
+        guard=Guard(tenant,role,receipt["writers"][role],public,wall=clock)
+        guard.check(envelope)
+        require(proof=={"schema":1,"kind":"account_initial_permit_published","tenant":tenant,"role":role,
+                       "consumptionDigest":consumption_digest,"startupDigest":receipt["startupDigests"][role],
+                       "permitDigest":digest(envelope),"expiresUnix":lease["expiresUnix"],
+                       "verifiedUnix":proof["verifiedUnix"]}
+                and type(proof["verifiedUnix"]) is int and clock()-60<=proof["verifiedUnix"]<=clock()+5
+                and lease["expiresUnix"]>clock()+10,"account_initial_permit_publication_uncertain")
+    return {"state":"account_initial_permits_published","tenant":tenant,
+            "consumptionDigest":consumption_digest,"proofs":proofs,"activationAllowed":False}
+
+
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
     """Finish only a signed candidate already on Sync; never allocate or mint credentials."""
     enrollment=existing_enrollment(state,tenant,alias)
@@ -871,6 +965,8 @@ def main():
     operation.add_argument("--prepare-writer-handoff",action="store_true")
     operation.add_argument("--close-writer-handoff",action="store_true")
     operation.add_argument("--reserve-writer-admission",action="store_true")
+    operation.add_argument("--consume-writer-admission",action="store_true")
+    operation.add_argument("--publish-writer-permits",action="store_true")
     p.add_argument("--witness-public")
     a = p.parse_args()
     try:
@@ -898,6 +994,22 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
+        elif a.publish_writer_permits:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"consumptionDigest","plan"},
+                    "invalid_account_initial_permit_request")
+            result=publish_writer_permits(args[0],coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                        request["consumptionDigest"],request["plan"])
+        elif a.consume_writer_admission:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"expectedGeneration","engineVersion","reservationDigest"},
+                    "invalid_account_startup_request")
+            result=consume_writer_admission(args[0],alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                       request["expectedGeneration"],request["engineVersion"],request["reservationDigest"])
         elif a.seal_sync_checkpoint or a.prepare_writer_handoff or a.close_writer_handoff or a.reserve_writer_admission:
             import sys
             trust_file(a.witness_public)

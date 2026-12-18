@@ -1021,3 +1021,33 @@ The existing coordinator-scoped challenge operation accepts the explicit purpose
 The existing `account_sync_checkpoint` anchor transaction additionally signs `accountCheckpoint` over the common independently attested summary digest, current generation/anchor, refs, account watermark, trust and complete dynamic allocation. Private `--prepare-writer-handoff` on the existing coordinator obtains role-local `handoff-ready` proofs through the existing restricted SSH transport. Both original replica keys must sign the exact binding and their own allocation digest after native verification on the final volumes; History must already be promoted. `account-handoff-ready` verifies both under the same signed/watermarked witness CAS and persists an idempotent `accountHandoff` receipt. While both original proofs remain fresh (600 seconds, 5-second clock skew), a retry with a valid current pair returns the identical receipt. If either expires, the same CAS requires both fresh signed observations and rejects observation or clock rollback before replacing the receipt; generation, refs, enrollment and watermark are unchanged. New ordinary anchor challenges are then denied until an explicit verified admission/closure transition. A fresh receipt alone is not authorization. No writer enrollment, pod creation, admission relaxation, routing or permit is authorized by this receipt; the next guarded admission transition is mandatory. This prepared development increment requires exact-head integration CI before any claim of success.
 
 Development 2026-12-15 — pre-admission handoff cancellation: private --close-writer-handoff uses the existing restricted SSH and coordinator mTLS path, requires the exact receipt digest and fresh independent native stopped-role proofs with a distinct signed purpose. The same watermarked CAS closes only the active receipt, preserves the anchor/checkpoint/watermark/allocation, records one signed closure bound to the anchor, and rejects old proof replay including clock skew. Exact lost-ACK retry returns the closure; a subsequent ordinary anchor removes the obsolete checkpoint and closure. No writer enrollment, admission release, permit, routing, new service/store, permanent replica or price change. Native HTTP E2E now exercises closure, wrong digest, retry, stale readiness replay and a real password change afterwards; real quorum test covers expiry, swapped proofs, reopening and old cancellation. New tests are unverified until exact-head CI. This is cancellation before admission, not successful admission consumption; the future reservation/consumption CAS must exclude cancellation once workload admission begins.
+
+### Initial admission consumption and gated permit publication (development)
+
+Prior exact-head CI 50143419685 passed 10/10. The new coordinator-only
+`account-admission-consume` operation takes the digest of the complete signed
+reservation and an exact pair of original role signatures. Each signs its
+strict startup record, checkpoint summary, reservation, original role
+allocation and current anchor binding after checking the actual immutable
+gated Pod and native final volumes with empty CRI. Only a fresh independent
+pair can atomically exchange the reservation/handoff for the signed
+`accountAdmissionConsumed` receipt and epoch 1 with empty leases inside the
+existing watermarked CAS. No separate database or third authority; no gate
+release. The historical receipt is not a routing or lease authorization.
+Exact lost-response retry is a readback, not enrollment reset.
+
+The existing account-host mTLS credential can call `status`, `alias-status`
+and only the new `account-startup-permit` action. It still cannot invoke
+generic `writer-permit`, enrollment, alias mutation, freeze, anchor or
+retention. The new action uses the ordinary independently signed role
+request and the existing permit CAS, restricted to the original consumed
+generation/anchor, open first epoch and no repair/challenge. The host checks
+the digest of the already published startup file, actual gated UID and
+native mounts/refs, then publishes the signed lease in that same read-only
+trust directory. A still-fresh committed lease can be republished after a
+lost ACK; expiry is never extended locally. Coordinator checks both signed
+publication proofs and current leases. Scheduling remains disabled until
+a narrowly authorized release with sustained renewal and verified runtime
+configuration exists. No permit can depend solely on reservation/readiness.
+Exact-head native E2E is required; the fast synthetic CAS fixture does not
+prove independent providers or running data Pods.

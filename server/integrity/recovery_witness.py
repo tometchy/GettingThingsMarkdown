@@ -240,6 +240,9 @@ class Witness:
         if state.get("accountAdmission") is not None:
             from writer_fence import account_admission_reservation
             account_admission_reservation(state,self.key,private=True)
+        if state.get("accountAdmissionConsumed") is not None:
+            from writer_fence import account_admission_consumed
+            account_admission_consumed(state,self.key,private=True)
         return state
 
     def read_state(self, path, tenant):

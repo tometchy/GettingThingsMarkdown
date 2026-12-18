@@ -991,3 +991,39 @@ For an unadmitted receipt only, use the same private coordinator flags as --prep
 
 Exact-head CI [49515462136](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/49515462136) at ba3932192ee0399f92fb5c12cac014e9c0c8e7b8 passed all 10 jobs, including native HTTP pre-admission cancellation and quorum. No admission or live writer activation yet. The next implementation increment accepts independently pinned PV UID and canonical slot path in the existing LVM inventory and mount binding, requires them for account namespaces, checks immutable PVC allocation annotations, and preserves the original PVC-UID path for legacy recovery. No unpinned account fallback. Tests cover substitution and symlinks. The existing HTTP E2E now uses role-specific shared data-pool mount roots in a disposable kind configuration and compares exact device, filesystem and inode on the assigned node, with separate Sync data/live devices and no peer-node mount. This is node visibility, not yet a pod-mount or activation proof. New checks await CI. No requirements, pricing, storage-copy count or admission policy change.
 For pinned inventory, compare the independently trusted PV UID and slot path with the actual bound PV and claim annotations; do not repair a mismatch by trusting mutable API paths. A missing, symlinked, overlapping or substituted mount is a stop condition. Do not remove admission restrictions to diagnose it.
+
+### 2026-12-18 — paired initial startup and permit publication
+
+After the existing `--reserve-writer-admission` and immutable approver/creator
+operations, keep both Pods scheduling-gated. Verify their exact reserved
+PodSpecs and UIDs; the host checks the original three bound devices, role
+keys, namespace, and stopped native checkpoint with empty CRI. Use the same
+trusted coordinator CLI arguments as `--reserve-writer-admission`, replacing
+the operation with `--consume-writer-admission`, and pass JSON on stdin:
+`{"expectedGeneration":N,"engineVersion":"v2.1.7","reservationDigest":"<canonical SHA-256 of signed reservation>"}`.
+The host writes only `startup.json` and `witness.pub` below the fixed
+root-owned `/var/lib/gtmd/writer-trust/<tenant>/<role>`. No private key may
+be placed there. Read back `accountAdmissionConsumed` and epoch 1: the
+receipt's startup digests/identities must match the published records and
+actual gated Pod UIDs. Retry the same request if the final ACK is lost;
+never overwrite an existing conflicting startup file or reconstruct missing
+evidence from mutable API information.
+
+With both records published and the signed consumption verified, invoke
+`--publish-writer-permits` with the same trusted coordinator flags and JSON
+`{"consumptionDigest":"<canonical SHA-256 of signed consumption>","plan":<exact reserved plan>}`.
+Each original role signs its own initial permit request and publishes the
+witness-signed response as `permit.json`. Read-only diagnosis: compare
+the role/epoch/UID and expiry with the current witness lease, verify the
+signature and startup digest, and check Pod scheduling gate, node selector
+and original PVC/PV/LV identities. Stable reasons:
+`account_gated_workload_mismatch`, `account_startup_mount_changed`,
+`account_startup_proof_mismatch_or_stale`, `account_initial_permit_not_current`,
+`account_initial_permit_publication_uncertain`. A partial or expired pair
+does not authorize release. Exact fresh retries reuse committed leases;
+expired leases require a new signed request. Never remove scheduling gates
+manually, weaken the native admission policy, change identities or delete
+claims. Sustained renewal, actual writer runtime config and gate release are
+not yet implemented here; do not activate or route. Reproduce in
+`python3 tests/integration/account-admission.py` (fixture CAS) and the existing
+`storage-controller-kind` Actions job (native HTTP/LVM/SSH/Kubernetes).
