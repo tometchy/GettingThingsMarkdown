@@ -20,7 +20,7 @@ from contextlib import ExitStack
 
 from git_integrity import IntegrityError, refs, scan, git as transfer_git
 from recovery_crypto import RecoveryError, canonical, decode, digest, read
-from sync_checkpoint_state import capture_archive, verify_state, engine_version
+from sync_checkpoint_state import capture_archive, verify_state, engine_version, parse_archive
 from worktree_integrity import verify as verify_worktree
 from diagnose_replicas import prepare_worktree_commit
 from recovery_witness import require
@@ -92,8 +92,17 @@ def read_at_anchor(repo, anchor, manifest, tenant, version, age_key):
     and rechecks it afterwards (frozen load or enrolled host publisher).
     Not a standalone authority; never accept an operator-supplied old anchor.
     """
-    require(anchor.get("tenant")==tenant and anchor.get("refsDigest")==digest(manifest)
-            and refs(repo)==manifest, "checkpoint_anchor_manifest_mismatch")
+    require(refs(repo)==manifest, "checkpoint_anchor_manifest_mismatch")
+    payload=read_bound_checkpoint(repo,anchor,manifest,tenant,version,age_key)
+    require(refs(repo)==manifest, "checkpoint_state_changed")
+    return payload
+
+
+def read_bound_checkpoint(repo, anchor, manifest, tenant, version, age_key):
+    # Also used before the receiving role's ref CAS; the objects are already
+    # fetched but the previous generation remains published.
+    require(anchor.get("tenant")==tenant and anchor.get("refsDigest")==digest(manifest),
+            "checkpoint_anchor_manifest_mismatch")
     obj = manifest[TENANT]+":"+BLOB
     require(git(repo,"cat-file","-t",obj).strip()==b"blob","checkpoint_not_blob")
     size = int(git(repo,"cat-file","-s",obj))
@@ -114,8 +123,150 @@ def read_at_anchor(repo, anchor, manifest, tenant, version, age_key):
                 "payloadSha256":hashlib.sha256(payload).hexdigest()}
     require(header==expected and header_raw==canonical(expected),
             "checkpoint_binding_mismatch")
-    require(refs(repo)==manifest, "checkpoint_state_changed")
     return payload
+
+
+def initial_identity(payload, version):
+    """Independently inspect the empty native archive without extracting it."""
+    import io
+    import tarfile
+    from sync_identity import DEVICE_ID, validate_config
+    raw, metadata, description = parse_archive(payload, version)
+    require(not metadata, "account_sync_requires_empty_main")
+    values = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        for name in ("config.xml", "cert.pem", "key.pem"):
+            member = archive.getmember("home/"+name)
+            require(member.isfile() and 0<member.size<=4*1024*1024,
+                    "invalid_sync_identity_size")
+            values[name] = archive.extractfile(member).read()
+    xml = values["config.xml"].decode("utf-8", errors="strict")
+    require("<!DOCTYPE" not in xml.upper() and "<!ENTITY" not in xml.upper(),
+            "unsupported_identity_xml")
+    devices = ET.fromstring(xml).findall("device")
+    require(len(devices)==1 and DEVICE_ID.fullmatch(devices[0].get("id","")),
+            "invalid_initial_sync_device")
+    cfg = {"deviceId":devices[0].get("id"),"folderId":"notes"}
+    validate_config(values["config.xml"],cfg)
+    return ({**description, **cfg, "payloadSha256":hashlib.sha256(payload).hexdigest(),
+             "identitySha256":{n:hashlib.sha256(v).hexdigest() for n,v in values.items()}},
+            values["config.xml"])
+
+
+def initial_summary(payload, version):
+    return initial_identity(payload, version)[0]
+
+
+def initial_runtime_credentials(config_xml, technical):
+    """Project only the required native runtime credentials, never user keys."""
+    from tenant_config import validate_technical
+    validate_technical(technical)
+    # initial_identity has already validated the XML, including absence of
+    # plaintext folder keys. Retain the same explicit parser guard here.
+    xml=config_xml.decode("utf-8")
+    require("<!DOCTYPE" not in xml.upper() and "<!ENTITY" not in xml.upper(),
+            "unsupported_identity_xml")
+    keys=ET.fromstring(xml).findall("gui/apikey")
+    require(len(keys)==1 and isinstance(keys[0].text,str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{16,128}",keys[0].text),
+            "account_runtime_sync_key_invalid")
+    passwords=technical["historyPasswords"]
+    return {"api-key":keys[0].text,"admin-pass":passwords["archive"],
+            "sync-pass":passwords["sync"],"reader-pass":passwords["reader"]}
+
+
+def initial_candidate(repo, ch, candidate, tenant, version, age_key):
+    old=ch["previousRefs"]
+    require(set(candidate)==set(old) and candidate[TENANT]!=old[TENANT]
+            and all(candidate[k]==old[k] for k in old if k!=TENANT),
+            "checkpoint_candidate_refs_invalid")
+    head=candidate[TENANT]
+    require(git(repo,"rev-list","--parents","-n","1",head).decode().split()==[head,old[TENANT]]
+            and git(repo,"diff-tree","--no-commit-id","--name-only","-r","-z",
+                    old[TENANT],head)==BLOB.encode()+b"\0"
+            and not git(repo,"ls-tree","-r",candidate[MAIN]),
+            "checkpoint_candidate_commit_invalid")
+    prospective={"tenant":tenant,"generation":ch["generation"]+1,
+                 "previousDigest":ch["anchorDigest"],"refsDigest":digest(candidate)}
+    return initial_summary(read_bound_checkpoint(repo,prospective,candidate,tenant,version,age_key),version)
+
+
+def initial_account(repo, anchor, snap, head, tenant, config_public, age_key, roles):
+    from tenant_config import read_record, check_account_watermark
+    record=read_record(repo,head,anchor,tenant,config_public,age_key)
+    check_account_watermark(record,snap)
+    require(record["account"]["emailVerifiedUnix"] is not None
+            and record["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+            "checkpoint_account_not_verified")
+    return record
+
+
+def initial_source(repo,api,public,challenge,tenant,config_public,age_key,replica_key,
+                   version,home,files,native,guard,*,clock=time.time):
+    from tenant_config import update_context
+    from replica_evidence import attest
+    ch,anchor,snap,roles,check=update_context(api,public,challenge,tenant,clock,
+                                             purpose="account_sync_checkpoint")
+    old=snap["refs"]
+    initial_account(repo,anchor,snap,old[TENANT],tenant,config_public,age_key,roles)
+    require(not git(repo,"ls-tree","-r",old[MAIN]),"account_sync_requires_empty_main")
+    require(native["checkpoint"]["engineVersion"]==version,"checkpoint_engine_version_mismatch")
+    guard()
+    payload,description=capture_archive(home,files,version,time.monotonic()+120)
+    summary=initial_summary(payload,version)
+    require(description==native["checkpoint"] and
+            all(summary[k]==native[k] for k in ("deviceId","folderId","identitySha256")),
+            "checkpoint_native_identity_changed")
+    def stable():
+        guard()
+        check()
+        verify_state(home,files,description,120)
+        return True
+    if refs(repo)==old:
+        stage_payload(repo,anchor,old,tenant,version,
+                      sorted(v["ageRecipient"] for v in roles.values()),payload,stable)
+    candidate=refs(repo)
+    require(initial_candidate(repo,ch,candidate,tenant,version,age_key)==summary,
+            "checkpoint_retry_conflict")
+    proof=attest(repo,challenge,public,replica_key,tenant,"sync",roles["sync"]["cloud"],
+                 clock,120,config_public=config_public,age_key=age_key,checkpoint_version=version)
+    require(proof["payload"]["syncCheckpoint"]==summary,"checkpoint_source_changed")
+    stable()
+    return proof
+
+
+def initial_target(repo,api,public,challenge,tenant,config_public,age_key,replica_key,
+                   version,source_proof,guard,*,clock=time.time):
+    from tenant_config import update_context, fetch_candidate
+    from recovery_witness import verify_scan_evidence
+    from replica_evidence import attest
+    ch,anchor,snap,roles,check=update_context(api,public,challenge,tenant,clock,
+                                             purpose="account_sync_checkpoint")
+    old=snap["refs"]
+    candidate=verify_scan_evidence(ch,tenant,"sync",roles["sync"],source_proof,clock())
+    account=initial_account(repo,anchor,snap,old[TENANT],tenant,config_public,age_key,roles)
+    require(source_proof["payload"]["accountConfig"]["recordDigest"]==digest(account),
+            "checkpoint_account_watermark_changed")
+    before=refs(repo)
+    require(before in (old,candidate),"checkpoint_target_diverged")
+    scan(repo,before,120)
+    guard()
+    check()
+    if before==old:
+        fetch_candidate(repo,roles["sync"]["sourceUrl"],candidate[TENANT],120)
+    require(initial_candidate(repo,ch,candidate,tenant,version,age_key)==source_proof["payload"]["syncCheckpoint"],
+            "checkpoint_attestations_disagree")
+    guard()
+    check()
+    if before==old:
+        publish_existing_refs(repo,old,candidate)
+    proof=attest(repo,challenge,public,replica_key,tenant,"history",roles["history"]["cloud"],
+                 clock,120,config_public=config_public,age_key=age_key,checkpoint_version=version)
+    require(all(proof["payload"][k]==source_proof["payload"][k]
+                for k in ("refs","accountConfig","syncCheckpoint")), "checkpoint_attestations_disagree")
+    guard()
+    check()
+    return proof
 
 
 def stage_stopped(repo,api,public,tenant,version,recipients,home,files,guard,timeout=86400,

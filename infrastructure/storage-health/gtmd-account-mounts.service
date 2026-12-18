@@ -1,0 +1,21 @@
+[Unit]
+Description=GTMD restore existing committed pre-writer account mounts
+Wants=network-online.target gtmd-disk-report.service
+After=network-online.target containerd.service kubelet.service gtmd-disk-report.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=/etc/gtmd/account-host/boot.env
+Environment=PYTHONPATH=/opt/gtmd/server/integrity:/opt/gtmd/server/storage-controller
+ExecStart=/usr/bin/python3 -s -B /opt/gtmd/server/integrity/account_host.py --inventory /etc/gtmd/account-host/storage.json --pool-inventory /etc/gtmd/account-host/pool.json --bootstrap-inventory /etc/gtmd/account-host/bootstrap.json --authority-key /etc/gtmd/account-host/authority.pem --replica-key-root /etc/gtmd/account-host/keys --kube-endpoint ${GTM_KUBE_ENDPOINT} --kube-ca /etc/gtmd/account-host/kube.ca --kube-token /etc/gtmd/account-host/kube.token --witness-endpoint ${GTM_WITNESS_ENDPOINT} --witness-ca /etc/gtmd/account-host/witness.ca --witness-cert /etc/gtmd/account-host/witness.crt --witness-key /etc/gtmd/account-host/witness.key --cri-socket ${GTM_CRI_SOCKET} --prepare-development-volumes --apply-development-enrollment --restore-committed-mounts
+TimeoutStartSec=600
+# Must use the host mount namespace, not PrivateTmp/ProtectSystem/PrivateMounts.
+# The same LVM guard verifies fresh allocation, witness and absence of writers.
+PrivateMounts=no
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

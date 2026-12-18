@@ -13,8 +13,7 @@ public sealed class MailArchiveMigrationTests
     public async Task UpgradingExistingQueuePreservesCiphertextAndAddsNullableAckTime()
     {
         var dbPath = Path.Combine(Path.GetTempPath(), "gtm-pre-ack-" + Guid.NewGuid() + ".db");
-        var provPath = Path.Combine(Path.GetTempPath(), "gtm-provision-" + Guid.NewGuid() + ".db");
-        var keys = new[] { "GTM_DB", "GTM_PROVISIONING_DB", "GTM_JWT_SECRET", "GTM_KUBE_ENABLED" };
+        var keys = new[] { "GTM_DB", "GTM_JWT_SECRET", "GTM_KUBE_ENABLED" };
         var old = keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
         var mailId = Guid.NewGuid();
         var accountId = Guid.NewGuid();
@@ -40,7 +39,6 @@ public sealed class MailArchiveMigrationTests
                     "ALTER TABLE EncryptedInboundMails DROP COLUMN AcknowledgedUtc");
             }
             Environment.SetEnvironmentVariable("GTM_DB", "Data Source=" + dbPath);
-            Environment.SetEnvironmentVariable("GTM_PROVISIONING_DB", "Data Source=" + provPath);
             Environment.SetEnvironmentVariable("GTM_JWT_SECRET",
                 "this-is-a-long-enough-development-key-for-test");
             Environment.SetEnvironmentVariable("GTM_KUBE_ENABLED", "false");
@@ -58,7 +56,7 @@ public sealed class MailArchiveMigrationTests
         finally
         {
             foreach (var k in keys) Environment.SetEnvironmentVariable(k, old[k]);
-            foreach (var file in new[] { dbPath, provPath })
+            foreach (var file in new[] { dbPath })
                 foreach (var suffix in new[] { "", "-wal", "-shm" })
                     if (File.Exists(file + suffix)) File.Delete(file + suffix);
         }

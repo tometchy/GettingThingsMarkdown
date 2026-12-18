@@ -94,8 +94,6 @@ spec:
               value: gtm/history:dev
             - name: GTM_DB
               value: Data Source=/app/data/accounts.sqlite
-            - name: GTM_PROVISIONING_DB
-              value: Data Source=/app/data/tenants.sqlite
             - name: GTM_JWT_SECRET
               valueFrom:
                 secretKeyRef:

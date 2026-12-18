@@ -64,8 +64,6 @@ spec:
               value: {{ .Values.adminApi.enabled | quote }}
             - name: GTM_DB
               value: "Data Source=/app/data/accounts.sqlite"
-            - name: GTM_PROVISIONING_DB
-              value: "Data Source=/app/data/tenants.sqlite"
             - name: GTM_PUBLIC_URL
               value: {{ printf "https://%s" .Values.api.host | quote }}
             - name: GTM_WEB_ORIGIN

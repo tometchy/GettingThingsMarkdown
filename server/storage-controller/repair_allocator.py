@@ -7,10 +7,10 @@ The existing witness stores the immutable target UID set after binding.
 """
 import argparse
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import time
 
-from controller import inventory, mapping, report_states, metadata, ident, name, reserve_patch
+from controller import inventory, mapping, report_states, metadata, ident, name, reserve_patch, overlapping_local_path
 from recovery_binding import bound, size
 from kube_client import Kube, ApiError
 from recovery_crypto import RecoveryError, digest, decode, read, verify
@@ -115,18 +115,7 @@ def compatible(api, config, repair_class, context, pv, volumes, now, health_cach
             and not metadata(live).get("deletionTimestamp") and not live.get("spec", {}).get("unschedulable") else {})
     if cache[node["name"]].get(where[1]) != "healthy":
         return False
-    # Never use two local PV definitions of overlapping paths on one node.
-    path = PurePosixPath(spec["local"]["path"])
-    for v in volumes:
-        if metadata(v).get("uid") == m["uid"]:
-            continue
-        loc = mapping(v, nodes)
-        other_path = v.get("spec", {}).get("local", {}).get("path")
-        if other_path and (loc is None or loc[0] == where[0]):
-            p = PurePosixPath(other_path)
-            if p == path or p in path.parents or path in p.parents:
-                return False
-    return True
+    return not overlapping_local_path(pv, volumes, nodes)
 
 
 def claim_spec(pv, tenant, role, ch, context, repair_class, *, live=False):

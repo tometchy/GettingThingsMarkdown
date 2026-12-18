@@ -30,11 +30,22 @@ class GitMailWriterTests(unittest.TestCase):
             spec.loader.exec_module(writer)
             digest = "a" * 64
             payload = b'{"ciphertext":"opaque-original"}'
-            # A failed remote push must raise instead of confirming success.
+            # A failed remote push after the local commit must not ACK.
+            from unittest.mock import patch
+            real_git = writer.git
+            def reject_mail_push(*args, **kwargs):
+                if args[:2] == ("push", "origin") and args[-1].endswith(":refs/heads/gtm-mail"):
+                    raise subprocess.CalledProcessError(1, ["git", "push"])
+                return real_git(*args, **kwargs)
+            with patch.object(writer, "git", side_effect=reject_mail_push):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    writer.store(digest, payload)
+            first = git("rev-parse", "gtm-mail")
+            # With B unavailable, new messages cannot accumulate in A.
             git("remote", "set-url", "origin", str(root / "missing.git"))
             with self.assertRaises(subprocess.CalledProcessError):
-                writer.store(digest, payload)
-            first = git("rev-parse", "gtm-mail")
+                writer.store("c"*64, b"unreplicated")
+            self.assertEqual(first, git("rev-parse", "gtm-mail"))
             git("remote", "set-url", "origin", str(remote))
             self.assertEqual(writer.store(digest, b"different retry"), payload)
             self.assertEqual(first, git("rev-parse", "gtm-mail"))
@@ -57,6 +68,32 @@ class GitMailWriterTests(unittest.TestCase):
                 with self.assertRaises(writer.RateExceeded):
                     writer.store("b"*64, b"new message")
             self.assertEqual(first, git("rev-parse", "gtm-mail"))
+            # Technical queue limits are separate from user plan quota;
+            # retry of already committed data still succeeds at the limit.
+            with patch.object(writer, "MAX_PENDING", 1):
+                self.assertEqual(writer.store(digest, b"retry"), payload)
+                with self.assertRaises(writer.QuotaExceeded):
+                    writer.store("d"*64, b"new")
+            with patch.object(writer, "MAX_QUEUE_BYTES", len(payload)):
+                with self.assertRaises(writer.QuotaExceeded):
+                    writer.store("e"*64, b"new")
+            self.assertEqual(first, git("rev-parse", "gtm-mail"))
+            # User working tree at its plan limit must not itself block SMTP
+            # (the independent queue/disk limits still apply).
+            with patch.object(writer, "quota", return_value=1):
+                self.assertEqual(writer.store("f"*64, b"another"), b"another")
+            current = git("rev-parse", "gtm-mail")
+            self.assertEqual(current, subprocess.check_output(["git", "--git-dir", str(remote),
+                "rev-parse", "gtm-mail"]).strip())
+            # B-only/divergent refs must be preserved, not repaired by mail ingest.
+            subprocess.run(["git", "--git-dir", str(remote), "update-ref",
+                "refs/heads/gtm-mail", main.decode()], check=True)
+            # main is not an ancestor of the separate mail history.
+            with self.assertRaises(ValueError):
+                writer.store("9"*64, b"new")
+            self.assertEqual(current, git("rev-parse", "gtm-mail"))
+            self.assertEqual(main, subprocess.check_output(["git", "--git-dir", str(remote),
+                "rev-parse", "gtm-mail"]).strip())
 
     def test_create_once_vault_and_partial_replication(self):
         import base64, json

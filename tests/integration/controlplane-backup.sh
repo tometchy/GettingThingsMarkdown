@@ -32,9 +32,9 @@ import pathlib, sqlite3, sys
 p=pathlib.Path(sys.argv[1])
 for who in ("a","b"):
     restored=p/("restored-"+who)
-    for name in ("accounts.sqlite","tenants.sqlite"):
-        with sqlite3.connect(restored/name) as db:
-            assert db.execute("SELECT value FROM preserved").fetchone()[0]=="sensitive-test-state-"+name
+    assert not (restored/"tenants.sqlite").exists()
+    with sqlite3.connect(restored/"accounts.sqlite") as db:
+        assert db.execute("SELECT value FROM preserved").fetchone()[0]=="sensitive-test-state-accounts.sqlite"
     assert (restored/"config--account--jwt").read_text()=="sensitive-test-secret"
 PY
 echo "PASS: encrypted shared state can be restored with either independent age key, refuses live overwrite"

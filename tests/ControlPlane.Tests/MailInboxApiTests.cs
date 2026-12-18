@@ -17,14 +17,12 @@ public sealed class MailInboxApiTests
     public async Task SmtpGatewayAcceptsOnlyPlusProAndQueuesDecryptableCiphertextUntilLocalAck()
     {
         var path = Path.Combine(Path.GetTempPath(), "gtm-mail-" + Guid.NewGuid() + ".sqlite");
-        var states = Path.Combine(Path.GetTempPath(), "gtm-mail-state-" + Guid.NewGuid() + ".sqlite");
-        string[] keys = ["GTM_DB", "GTM_PROVISIONING_DB", "GTM_JWT_SECRET",
+        string[] keys = ["GTM_DB", "GTM_JWT_SECRET",
             "GTM_INBOUND_MAIL_DOMAIN", "GTM_MAIL_INGRESS_TOKEN", "GTM_KUBE_ENABLED"];
         var previous = keys.ToDictionary(x => x, Environment.GetEnvironmentVariable);
         try
         {
             Environment.SetEnvironmentVariable("GTM_DB", "Data Source=" + path);
-            Environment.SetEnvironmentVariable("GTM_PROVISIONING_DB", "Data Source=" + states);
             Environment.SetEnvironmentVariable("GTM_JWT_SECRET", "mail-api-tests-use-a-random-32-plus-character-secret");
             Environment.SetEnvironmentVariable("GTM_INBOUND_MAIL_DOMAIN", "inbox.example.test");
             Environment.SetEnvironmentVariable("GTM_MAIL_INGRESS_TOKEN",
@@ -148,7 +146,7 @@ public sealed class MailInboxApiTests
         finally
         {
             foreach (var key in keys) Environment.SetEnvironmentVariable(key, previous[key]);
-            foreach (var name in new[] { path, states })
+            foreach (var name in new[] { path })
                 foreach (var suffix in new[] { "", "-wal", "-shm" })
                     if (File.Exists(name + suffix)) File.Delete(name + suffix);
         }

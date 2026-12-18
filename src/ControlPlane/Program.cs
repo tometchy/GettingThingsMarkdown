@@ -1,4 +1,3 @@
-using System.ComponentModel.DataAnnotations;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -20,11 +19,30 @@ if (string.IsNullOrWhiteSpace(jwtSecret))
 var tokenService = new TokenService(jwtSecret);
 builder.Services.AddSingleton(tokenService);
 builder.Services.AddSingleton<IPasswordHasher<Account>, PasswordHasher<Account>>();
-builder.Services.AddDbContext<AppDb>(o => o.UseSqlite(
-    builder.Configuration["GTM_DB"] ?? "Data Source=gtm.sqlite"));
-builder.Services.AddDbContext<ProvisioningDb>(o => o.UseSqlite(
-    builder.Configuration["GTM_PROVISIONING_DB"] ?? "Data Source=gtm-provisioning.sqlite"));
-builder.Services.AddHostedService<ProvisioningWorker>();
+// The pre-writer Git auth path is deliberately exclusive: no SQLite or
+// provisioning worker is initialized, and unfinished live endpoints are not mapped.
+var gitAccountMode = !string.IsNullOrWhiteSpace(builder.Configuration["GTM_GIT_ACCOUNT_CONFIG"]);
+byte[]? verificationKey = null;
+if (gitAccountMode)
+{
+    if (!builder.Environment.IsDevelopment())
+        throw new InvalidOperationException("Git pre-writer account mode is development-only.");
+    if (!EmailVerificationService.IsConfigured(builder.Configuration))
+        throw new InvalidOperationException("Git account tests require an isolated verification SMTP configuration.");
+    verificationKey = AccountRegistration.ReadVerificationKey(builder.Configuration["GTM_VERIFICATION_TOKEN_KEY"]);
+    builder.Services.AddHttpContextAccessor();
+    builder.Services.AddScoped<IAccountAuthStore, GitAccountAuthStore>();
+    // Verification URLs contain a token. Do not log request query strings.
+    builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
+}
+else
+{
+    builder.Services.AddDbContext<AppDb>(o => o.UseSqlite(
+        builder.Configuration["GTM_DB"] ?? "Data Source=gtm.sqlite"));
+    builder.Services.AddScoped<IAccountAuthStore, PreviewAccountAuthStore>();
+    builder.Services.AddScoped<TenantProjection>();
+    builder.Services.AddHostedService<ProvisioningWorker>();
+}
 // Mail is user history. Never auto-expire acknowledged ciphertext.
 builder.Services.AddHttpClient<StripeGateway>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddSingleton<EmailVerificationService>();
@@ -56,7 +74,7 @@ if (!builder.Environment.IsDevelopment() &&
         "GTM_SMTP_USERNAME, GTM_SMTP_PASSWORD and an HTTPS GTM_PUBLIC_URL.");
 var app = builder.Build();
 // Validate explicitly enabled retention credentials on startup.
-_ = app.Services.GetRequiredService<RetentionWitnessClient>();
+if (!gitAccountMode) _ = app.Services.GetRequiredService<RetentionWitnessClient>();
 if (!app.Environment.IsDevelopment()) app.UseHsts();
 app.UseHttpsRedirection();
 app.UseCors("browser");
@@ -65,9 +83,22 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-
-using (var scope = app.Services.CreateScope())
+app.Use(async (context, next) =>
 {
+    try { await next(); }
+    catch (AccountRateLimitedException) when (!context.Response.HasStarted)
+    {
+        await Results.Problem("Too many account requests.", statusCode: 429).ExecuteAsync(context);
+    }
+    catch (AccountStoreUnavailableException) when (!context.Response.HasStarted)
+    {
+        await Results.Problem("Account temporarily unavailable.", statusCode: 503).ExecuteAsync(context);
+    }
+});
+
+if (!gitAccountMode)
+{
+    using var scope = app.Services.CreateScope();
     var accountsDb = scope.ServiceProvider.GetRequiredService<AppDb>();
     await accountsDb.Database.EnsureCreatedAsync();
     // EnsureCreated does not migrate pre-existing SQLite schemas. On an old
@@ -204,7 +235,6 @@ using (var scope = app.Services.CreateScope())
             "UPDATE EncryptedInboundMails SET StoredInGit = 1 WHERE length(Ciphertext) = 0");
     }
     await accountsDb.Database.CloseConnectionAsync();
-    await scope.ServiceProvider.GetRequiredService<ProvisioningDb>().Database.EnsureCreatedAsync();
 }
 
 var clock = TimeProvider.System;
@@ -214,12 +244,14 @@ var localPreview = builder.Environment.IsDevelopment() &&
     builder.Configuration.GetValue<bool>("GTM_LOCAL_PREVIEW_VAULT");
 app.MapGet("/healthz", () => Results.Ok(new { status = "alive" }));
 // Liveness must not be mistaken for a database-backed readiness signal.
-app.MapGet("/readyz", async (AppDb accounts, ProvisioningDb tenants, CancellationToken ct) =>
+if (gitAccountMode)
+    app.MapGet("/readyz", () => Results.Json(new { status = "pre_writer_only" }, statusCode: 503));
+else
+app.MapGet("/readyz", async (AppDb accounts, CancellationToken ct) =>
 {
     try
     {
-        var ready = await accounts.Database.CanConnectAsync(ct) &&
-                    await tenants.Database.CanConnectAsync(ct);
+        var ready = await accounts.Database.CanConnectAsync(ct);
         return ready ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503);
     }
     catch (Exception) { return Results.StatusCode(503); }
@@ -229,13 +261,20 @@ app.MapGet("/api/plans", () => Results.Ok(PlanCatalog.Tiers.Values.Select(p =>
         currency = "usd", monthlyCents = p.MonthlyUsdCents,
         annualCents = p.AnnualUsdCents, trialMonths = 1 })));
 
-app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
+AccountView AuthView(Account account, DateTimeOffset now)
+{
+    var view = PlanCatalog.View(account, now);
+    return gitAccountMode ? view with { CanWrite = false,
+        Entitlement = view.EmailVerified ? "pre_writer" : view.Entitlement } : view;
+}
+
+app.MapPost("/api/auth/register", async (RegisterRequest input, IAccountAuthStore store,
     IPasswordHasher<Account> hasher, TokenService tokens,
     EmailVerificationService emailer, CancellationToken ct) =>
 {
-    var email = (input.Email ?? "").Trim().ToLowerInvariant();
+    var email = AccountEmail.Canonicalize(input.Email);
     var plan = (input.Plan ?? "").Trim().ToLowerInvariant();
-    if (!new EmailAddressAttribute().IsValid(email) || email.Length > 254 ||
+    if (email is null ||
         input.Password is null || input.Password.Length < 12 || input.Password.Length > 1024 ||
         !PlanCatalog.IsValid(plan))
         return Results.BadRequest(new { error = "Invalid email, plan or password (minimum 12 characters)." });
@@ -243,26 +282,10 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
     var now = clock.GetUtcNow();
     bool longTrial = app.Environment.IsDevelopment() &&
         builder.Configuration.GetValue<bool>("GTM_DEV_LONG_TRIAL");
-    var account = new Account
-    {
-        Email = email, Plan = plan, CreatedUtc = now,
-        EmailVerifiedUtc = app.Environment.IsDevelopment() ? now : null,
-        TrialUntilUtc = app.Environment.IsDevelopment()
-            ? TrialPolicy.NewTrialEnd(now, true, longTrial)
-            : DateTimeOffset.MinValue
-    };
-    string? verificationToken = null;
-    if (account.EmailVerifiedUtc is null)
-    {
-        verificationToken = EmailVerificationService.NewToken();
-        account.VerificationTokenHash = EmailVerificationService.Hash(verificationToken);
-        account.VerificationExpiresUtc = now.AddHours(24);
-        account.VerificationSentUtc = now;
-    }
-    account.PasswordHash = hasher.HashPassword(account, input.Password);
-    db.Accounts.Add(account);
-    try { await db.SaveChangesAsync(ct); }
-    catch (DbUpdateException) { return Results.Conflict(new { error = "Account already exists." }); }
+    var (account, verificationToken) = AccountRegistration.Create(Guid.NewGuid(), email, plan,
+        input.Password, now, app.Environment.IsDevelopment() && !gitAccountMode, longTrial, hasher, verificationKey);
+    if (!await store.CreateAsync(account, ct))
+        return Results.Conflict(new { error = "Account already exists." });
     if (verificationToken is not null)
     {
         try { await emailer.SendAsync(account.Email, verificationToken, ct); }
@@ -274,74 +297,118 @@ app.MapPost("/api/auth/register", async (RegisterRequest input, AppDb db,
         }
     }
     return Results.Created("/api/account", new AuthResponse(tokens.Issue(account),
-        PlanCatalog.View(account, now)));
+        AuthView(account, now)));
 }).RequireRateLimiting("auth");
 
 app.MapGet("/api/auth/verify-email", async (string email, string token,
-    AppDb db, CancellationToken ct) =>
+    IAccountAuthStore store, CancellationToken ct) =>
 {
-    var normalized = email.Trim().ToLowerInvariant();
-    var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == normalized, ct);
+    var normalized = AccountEmail.Canonicalize(email);
+    if (normalized is null) return Results.BadRequest(new { error = "Link expired or invalid." });
+    var stored = await store.FindByEmailAsync(normalized, ct);
+    var account = stored?.Account;
     var now = clock.GetUtcNow();
-    if (account is null || account.EmailVerifiedUtc is not null ||
-        account.VerificationTokenHash is null || account.VerificationExpiresUtc <= now ||
-        !EmailVerificationService.Matches(token, account.VerificationTokenHash))
+    if (account is null || !AccountRegistration.TryVerify(account, token, now))
         return Results.BadRequest(new { error = "Link expired or invalid." });
-    account.EmailVerifiedUtc = now;
-    account.TrialUntilUtc = TrialPolicy.NewTrialEnd(now, false, false);
-    account.VerificationTokenHash = null;
-    account.VerificationExpiresUtc = null;
-    await db.SaveChangesAsync(ct);
+    await store.SaveAsync(stored!, ct);
     return Results.Redirect("/app/?verified=1");
 }).RequireRateLimiting("auth");
 
 app.MapPost("/api/auth/resend-verification", async (ResendVerificationRequest request,
-    AppDb db, EmailVerificationService emailer, CancellationToken ct) =>
+    IAccountAuthStore store, EmailVerificationService emailer, CancellationToken ct) =>
 {
-    var email = (request.Email ?? "").Trim().ToLowerInvariant();
-    var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == email, ct);
+    var email = AccountEmail.Canonicalize(request.Email);
+    if (email is null) return Results.Ok(new { message = "Check your inbox if verification is needed." });
+    var stored = await store.FindByEmailAsync(email, ct);
+    var account = stored?.Account;
     if (account is null || account.EmailVerifiedUtc is not null)
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
     var now = clock.GetUtcNow();
     if (account.VerificationSentUtc is { } last && now - last < TimeSpan.FromMinutes(10))
         return Results.Ok(new { message = "Check your inbox if verification is needed." });
-    var token = EmailVerificationService.NewToken();
-    account.VerificationTokenHash = EmailVerificationService.Hash(token);
-    account.VerificationExpiresUtc = now.AddHours(24);
-    account.VerificationSentUtc = now;
-    await db.SaveChangesAsync(ct);
+    var token = AccountRegistration.IssueVerification(account, now, verificationKey);
+    await store.SaveAsync(stored!, ct);
     try { await emailer.SendAsync(account.Email, token, ct); }
     catch (Exception) { return Results.Problem("Verification mail unavailable.", statusCode: 503); }
     return Results.Ok(new { message = "Check your inbox if verification is needed." });
 }).RequireRateLimiting("auth");
 
-app.MapPost("/api/auth/login", async (LoginRequest input, AppDb db,
+app.MapPost("/api/auth/login", async (LoginRequest input, IAccountAuthStore store,
     IPasswordHasher<Account> hasher, TokenService tokens, CancellationToken ct) =>
 {
-    var email = (input.Email ?? "").Trim().ToLowerInvariant();
-    var account = await db.Accounts.SingleOrDefaultAsync(a => a.Email == email, ct);
+    var email = AccountEmail.Canonicalize(input.Email);
+    if (email is null) return Results.Unauthorized();
+    var account = (await store.FindByEmailAsync(email, ct))?.Account;
     if (account is null || input.Password is null ||
         hasher.VerifyHashedPassword(account, account.PasswordHash, input.Password)
             == PasswordVerificationResult.Failed)
         return Results.Unauthorized();
     return Results.Ok(new AuthResponse(tokens.Issue(account),
-        PlanCatalog.View(account, clock.GetUtcNow())));
+        AuthView(account, clock.GetUtcNow())));
 }).RequireRateLimiting("auth");
 
 var authenticated = app.MapGroup("/api").RequireAuthorization();
-authenticated.MapGet("/account", async (ClaimsPrincipal user, AppDb db, CancellationToken ct) =>
+// Git mode never authorizes an old credential stamp against a newer
+// committed password. Load once per request; never cache across requests.
+if (gitAccountMode)
 {
-    var id = AdminSecurity.UserId(user);
-    var account = id is null ? null : await db.Accounts.FindAsync([id.Value], ct);
+    authenticated.AddEndpointFilter(async (invocation, next) =>
+    {
+        var context = invocation.HttpContext;
+        var id = AdminSecurity.UserId(context.User);
+        if (id is null) return Results.Unauthorized();
+        var store = context.RequestServices.GetRequiredService<IAccountAuthStore>();
+        var reauthenticate = context.GetEndpoint()?.Metadata.GetMetadata<PasswordReauthentication>() is not null;
+        var record = reauthenticate
+            ? await store.FindForReauthenticationAsync(id.Value, context.RequestAborted)
+            : await store.FindByIdAsync(id.Value, context.RequestAborted);
+        if (record is null || !tokenService.IsCurrent(context.User, record.Account))
+            return Results.Unauthorized();
+        context.Items[typeof(AuthAccountRecord)] = record;
+        return await next(invocation);
+    });
+}
+authenticated.MapGet("/account", async (HttpContext context, IAccountAuthStore store, CancellationToken ct) =>
+{
+    var id = AdminSecurity.UserId(context.User);
+    var account = gitAccountMode ? ((AuthAccountRecord)context.Items[typeof(AuthAccountRecord)]!).Account
+        : id is null ? null : (await store.FindByIdAsync(id.Value, ct))?.Account;
     return account is null ? Results.NotFound() :
-        Results.Ok(PlanCatalog.View(account, clock.GetUtcNow()));
+        Results.Ok(AuthView(account, clock.GetUtcNow()));
 });
 
-authenticated.MapGet("/tenant", async (ClaimsPrincipal user, ProvisioningDb db, CancellationToken ct) =>
+// The verified account exists, but no live writer or route is authorized.
+// Keep readiness false until the remaining stage-2 operations are integrated.
+if (gitAccountMode)
+{
+    authenticated.MapGet("/tenant", () => Results.Ok(new TenantStatusView(
+        "Pending", null, "Writer activation not started.", TenantNames.FolderId, null)));
+    authenticated.MapPost("/account/password", async (ChangePasswordRequest input, HttpContext context,
+        IAccountAuthStore store, IPasswordHasher<Account> hasher, TokenService tokens, CancellationToken ct) =>
+    {
+        var record = (AuthAccountRecord)context.Items[typeof(AuthAccountRecord)]!;
+        var account = record.Account;
+        if (input.CurrentPassword is not { Length: >= 1 and <= 1024 } ||
+            input.NewPassword is not { Length: >= 12 and <= 1024 } ||
+            input.CurrentPassword == input.NewPassword)
+            return Results.BadRequest();
+        if (account.EmailVerifiedUtc is null ||
+            hasher.VerifyHashedPassword(account, account.PasswordHash, input.CurrentPassword)
+                == PasswordVerificationResult.Failed)
+            return Results.Unauthorized();
+        account.PasswordHash = hasher.HashPassword(account, input.NewPassword);
+        await store.ChangePasswordAsync(record, ct);
+        return Results.Ok(new AuthResponse(tokens.Issue(account), AuthView(account, clock.GetUtcNow())));
+    }).WithMetadata(new PasswordReauthentication()).RequireRateLimiting("auth");
+    app.Run();
+    return;
+}
+
+authenticated.MapGet("/tenant", async (ClaimsPrincipal user, TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
-    var tenant = await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = await db.FindAsync(id.Value, ct);
     return Results.Ok(tenant is null
         ? new TenantStatusView("Pending", null, "Provisioning not started.", TenantNames.FolderId, null)
         : new TenantStatusView(tenant.Status, tenant.ServerDeviceId,
@@ -349,12 +416,12 @@ authenticated.MapGet("/tenant", async (ClaimsPrincipal user, ProvisioningDb db, 
             builder.Configuration["GTM_SYNC_PUBLIC_ADDRESS"]));
 });
 
-authenticated.MapGet("/storage", async (ClaimsPrincipal user, ProvisioningDb states,
+authenticated.MapGet("/storage", async (ClaimsPrincipal user, TenantProjection states,
     AppDb accounts, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct);
     var account = await accounts.Accounts.FindAsync([id.Value], ct);
     if (tenant is null || account is null || !KubeApi.Available) return Results.StatusCode(503);
     using var kube = new KubeApi();
@@ -367,10 +434,10 @@ authenticated.MapGet("/storage", async (ClaimsPrincipal user, ProvisioningDb sta
 });
 
 authenticated.MapPost("/devices", async (AddDeviceRequest input, ClaimsPrincipal user,
-    ProvisioningDb db, CancellationToken ct) =>
+    TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var tenant = id is null ? null : await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = id is null ? null : await db.FindAsync(id.Value, ct);
     if (tenant is null || tenant.Status != "Ready") return Results.Problem(
         "Tenant not yet ready.", statusCode: 409);
     if (!builder.Configuration.GetValue<bool>("GTM_KUBE_ENABLED"))
@@ -392,10 +459,10 @@ authenticated.MapPost("/devices", async (AddDeviceRequest input, ClaimsPrincipal
 });
 
 authenticated.MapGet("/devices", async (ClaimsPrincipal user,
-    ProvisioningDb db, CancellationToken ct) =>
+    TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var tenant = id is null ? null : await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = id is null ? null : await db.FindAsync(id.Value, ct);
     if (tenant is null || tenant.Status != "Ready")
         return Results.Problem("Tenant not ready.", statusCode: 409);
     if (!KubeApi.Available) return Results.Problem("Kubernetes unavailable.", statusCode: 503);
@@ -407,10 +474,10 @@ authenticated.MapGet("/devices", async (ClaimsPrincipal user,
 });
 
 authenticated.MapDelete("/devices/{deviceId}", async (string deviceId,
-    ClaimsPrincipal user, ProvisioningDb db, CancellationToken ct) =>
+    ClaimsPrincipal user, TenantProjection db, CancellationToken ct) =>
 {
     var id = AdminSecurity.UserId(user);
-    var tenant = id is null ? null : await db.Tenants.FindAsync([id.Value], ct);
+    var tenant = id is null ? null : await db.FindAsync(id.Value, ct);
     if (tenant is null || tenant.Status != "Ready")
         return Results.Problem("Tenant not ready.", statusCode: 409);
     if (!KubeApi.Available) return Results.Problem("Kubernetes unavailable.", statusCode: 503);
@@ -426,11 +493,11 @@ authenticated.MapDelete("/devices/{deviceId}", async (string deviceId,
 // Gitea is never reachable directly from untrusted clients. The API exposes
 // only bounded read-only encrypted Git objects belonging to the current account.
 async Task<IResult> GetHistoryAsync(ClaimsPrincipal user, string? sha, string kind,
-    ProvisioningDb states, CancellationToken ct)
+    TenantProjection states, CancellationToken ct)
 {
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct, historyOnly: true);
     if (tenant is null || tenant.Status is not ("Ready" or "Suspended"))
         return Results.Problem("History tenant not ready.", statusCode: 409);
     if (sha is not null && !GitHistoryProxy.ValidGitOid(sha))
@@ -466,27 +533,27 @@ async Task<IResult> GetHistoryAsync(ClaimsPrincipal user, string? sha, string ki
 }
 
 authenticated.MapGet("/history/commits", (ClaimsPrincipal user,
-    ProvisioningDb states, CancellationToken ct) =>
+    TenantProjection states, CancellationToken ct) =>
     GetHistoryAsync(user, null, "commits", states, ct));
 authenticated.MapGet("/history/tree/{sha}", (ClaimsPrincipal user, string sha,
-    ProvisioningDb states, CancellationToken ct) =>
+    TenantProjection states, CancellationToken ct) =>
     GetHistoryAsync(user, sha, "tree", states, ct));
 authenticated.MapGet("/history/blob/{sha}", (ClaimsPrincipal user, string sha,
-    ProvisioningDb states, CancellationToken ct) =>
+    TenantProjection states, CancellationToken ct) =>
     GetHistoryAsync(user, sha, "blob", states, ct));
 
 
 // Stage 1 development-only, create-once encrypted vault. Authentication
 // and recovery code remain separate; the API never receives a recovery key.
 async Task<IResult> PreviewVaultAsync(HttpContext context, ClaimsPrincipal user,
-    ProvisioningDb states, AppDb accounts, CancellationToken ct)
+    TenantProjection states, AppDb accounts, CancellationToken ct)
 {
     if (!localPreview || !KubeApi.Available)
         return Results.NotFound();
     var id = AdminSecurity.UserId(user);
     if (id is null) return Results.Unauthorized();
     var account = await accounts.Accounts.FindAsync([id.Value], ct);
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct);
     if (account is null || tenant is null || tenant.Status is not ("Ready" or "Suspended"))
         return Results.Problem("Vault tenant not ready.", statusCode: 409);
     string? ciphertext = null;
@@ -750,7 +817,7 @@ authenticated.MapPost("/mail/inbox/rotate-address", async (RotateMailAddress req
 // Discover new mail directly from the same tenant Git history used for notes.
 // The authenticated account determines the repository; clients never receive
 // Git writer credentials or read an arbitrary tenant/path.
-async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, ProvisioningDb states,
+async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, TenantProjection states,
     string? revision, int page, string? digest, CancellationToken ct)
 {
     var id = AdminSecurity.UserId(user);
@@ -763,7 +830,7 @@ async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, ProvisioningDb states
         return builder.Environment.IsDevelopment() && digest is null
             ? Results.Ok(new GitMailPage(null, [], false))
             : Results.StatusCode(503);
-    var tenant = await states.Tenants.FindAsync([id.Value], ct);
+    var tenant = await states.FindAsync(id.Value, ct, historyOnly: true);
     if (tenant is null || tenant.Status is not ("Ready" or "Suspended"))
         return Results.StatusCode(409);
     if (!KubeApi.Available) return Results.StatusCode(503);
@@ -785,10 +852,10 @@ async Task<IResult> ReadGitMailAsync(ClaimsPrincipal user, ProvisioningDb states
     { return Results.StatusCode(503); }
 }
 
-authenticated.MapGet("/history/mail", (ClaimsPrincipal user, ProvisioningDb states,
+authenticated.MapGet("/history/mail", (ClaimsPrincipal user, TenantProjection states,
     string? revision, int? page, CancellationToken ct) =>
     ReadGitMailAsync(user, states, revision, page ?? 1, null, ct));
-authenticated.MapGet("/history/mail/{digest}", (ClaimsPrincipal user, ProvisioningDb states,
+authenticated.MapGet("/history/mail/{digest}", (ClaimsPrincipal user, TenantProjection states,
     string digest, string? revision, CancellationToken ct) =>
     ReadGitMailAsync(user, states, revision, 1, digest, ct));
 
@@ -989,7 +1056,8 @@ app.MapGet("/api/admin/accounts", async (string? email, HttpContext context,
     var query = db.Accounts.AsNoTracking();
     if (!string.IsNullOrWhiteSpace(email))
     {
-        var normalized = email.Trim().ToLowerInvariant();
+        var normalized = AccountEmail.Canonicalize(email);
+        if (normalized is null) return Results.BadRequest(new { error = "Invalid email." });
         query = query.Where(a => a.Email == normalized);
     }
     var accounts = await query.OrderBy(x => x.Email).Take(50).ToListAsync(ct);
@@ -1072,12 +1140,11 @@ app.MapDelete("/api/admin/accounts/{id:guid}/temporary-quota", async (
 //// OPERATIONS: administrators see aggregate status, not ciphertext or tenant
 // filesystem access. Incident holds can only be extended, never shortened.
 app.MapGet("/api/admin/observability", async (
-    HttpContext context, AppDb accounts, ProvisioningDb states, CancellationToken ct) =>
+    HttpContext context, AppDb accounts, TenantProjection states, CancellationToken ct) =>
 {
     if (!AdminSecurity.IsAuthorized(context, builder.Configuration)) return Results.Unauthorized();
     var now = clock.GetUtcNow();
-    var tenants = await states.Tenants.AsNoTracking()
-        .Select(t => new { t.Status, t.UpdatedUtc }).ToListAsync(ct);
+    var tenants = await states.ReadAllAsync(ct);
     var pendingTimes = await accounts.HistoryDeletionIntents.AsNoTracking()
         .Where(x => x.State == "Pending").Select(x => x.PurgeNotBeforeUtc).ToListAsync(ct);
     var holds = await accounts.Accounts.AsNoTracking()
@@ -1097,7 +1164,8 @@ app.MapGet("/api/admin/observability", async (
             failed = tenants.Count(t => t.Status == "Failed"),
             provisioning = tenants.Count(t => t.Status is "Pending" or "Provisioning"),
             suspended = tenants.Count(t => t.Status == "Suspended"),
-            staleReconciliation = tenants.Count(t => t.UpdatedUtc < now.AddMinutes(-5))
+            staleReconciliation = (int?)null, // No durable reconciliation timestamp in the preview.
+            source = "live_kubernetes_and_native_services"
         },
         encryptedMail = new {
             awaitingTrustedImport = mailPending.Count,
@@ -1177,105 +1245,130 @@ app.MapPost("/api/admin/accounts/{id:guid}/history-hold", async (
 app.MapPost("/api/webhooks/stripe", async (HttpContext context,
     AppDb db, StripeGateway stripe, CancellationToken ct) =>
 {
-    if (context.Request.ContentLength is > 1048576)
+    const int limit = 1048576;
+    if (context.Request.ContentLength is > limit)
         return Results.StatusCode(413);
-    using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
-    var payload = await reader.ReadToEndAsync(ct);
+    // Also bound chunked requests. Verify the exact UTF-8 bytes before parsing.
+    using var body = new MemoryStream();
+    var buffer = new byte[8192];
+    int read;
+    while ((read = await context.Request.Body.ReadAsync(buffer.AsMemory(), ct)) != 0)
+    {
+        if (body.Length + read > limit) return Results.StatusCode(413);
+        body.Write(buffer, 0, read);
+    }
+    string payload;
+    try { payload = new UTF8Encoding(false, true).GetString(body.ToArray()); }
+    catch (DecoderFallbackException) { return Results.BadRequest(); }
     var signature = context.Request.Headers["Stripe-Signature"].ToString();
     if (!stripe.VerifySignature(payload, signature, clock.GetUtcNow()))
         return Results.Unauthorized();
 
-    using var document = JsonDocument.Parse(payload);
+    JsonDocument document;
+    try { document = JsonDocument.Parse(payload); }
+    catch (JsonException) { return Results.BadRequest(); }
+    using var parsedDocument = document;
     var root = document.RootElement;
     string? eventId = StripeGateway.String(root, "id");
     string? type = StripeGateway.String(root, "type");
     var data = StripeGateway.Nested(root, "data", "object");
-    if (string.IsNullOrEmpty(eventId) || eventId.Length > 255 || data.ValueKind != JsonValueKind.Object)
+    if (!StripeGateway.ValidId(eventId, "evt_") || data.ValueKind != JsonValueKind.Object)
         return Results.BadRequest();
-    if (await db.HandledStripeEvents.AnyAsync(x => x.Id == eventId, ct))
-        return Results.Ok(new { duplicate = true });
+    bool checkout = type == "checkout.session.completed";
+    bool invoice = type is "invoice.paid" or "invoice.payment_failed";
+    if (!checkout && !invoice && type is not ("customer.subscription.created" or
+        "customer.subscription.updated" or "customer.subscription.deleted"))
+        return Results.Ok(new { ignored = true });
 
-    string? customerId = StripeGateway.String(data, "customer");
-    string? subscriptionId = type == "checkout.session.completed"
-        ? StripeGateway.String(data, "subscription")
-        : StripeGateway.String(data, "id");
-    var metadataId = StripeGateway.String(StripeGateway.Nested(data, "metadata"), "gtm_account_id");
-    var checkoutId = type == "checkout.session.completed"
-        ? StripeGateway.String(data, "client_reference_id") : null;
-    Guid? accountId = Guid.TryParse(metadataId ?? checkoutId, out var parsed) ? parsed : null;
-    Account? account = accountId is not null
-        ? await db.Accounts.FindAsync([accountId.Value], ct) : null;
-    if (account is null && subscriptionId is not null)
-        account = await db.Accounts.FirstOrDefaultAsync(x => x.StripeSubscriptionId == subscriptionId, ct);
-    if (account is null && customerId is not null)
-        account = await db.Accounts.FirstOrDefaultAsync(x => x.StripeCustomerId == customerId, ct);
+    var customerId = StripeGateway.String(data, "customer");
+    var parent = StripeGateway.String(StripeGateway.Nested(data, "parent", "subscription_details"), "subscription");
+    var direct = StripeGateway.String(data, "subscription");
+    if (invoice && direct is not null && parent is not null && direct != parent)
+        return Results.Conflict(new { error = "stripe_subscription_reference_conflict" });
+    var subscriptionId = checkout || invoice ? direct ?? parent : StripeGateway.String(data, "id");
+    // A one-off invoice has no subscription and cannot affect entitlement.
+    if (invoice && subscriptionId is null) return Results.Ok(new { ignored = true });
+    if (!StripeGateway.ValidId(customerId, "cus_") || !StripeGateway.ValidId(subscriptionId, "sub_"))
+        return Results.BadRequest(new { error = "stripe_identity_invalid" });
 
-    if (account is not null)
+    try
     {
-        if (type == "checkout.session.completed")
-        {
-            account.StripeCustomerId = customerId ?? account.StripeCustomerId;
-            account.StripeSubscriptionId = subscriptionId ?? account.StripeSubscriptionId;
-            // No entitlement granted by an unverified payment / mere checkout completion.
-        }
-        if (type is "customer.subscription.created" or "customer.subscription.updated")
-        {
-            account.StripeCustomerId = customerId ?? account.StripeCustomerId;
-            account.StripeSubscriptionId = subscriptionId ?? account.StripeSubscriptionId;
-            account.StripeStatus = StripeGateway.String(data, "status") ?? "unknown";
-            if (account.StripeStatus == "active" && StripeGateway.PeriodEnd(data) is { } end)
-                account.PaidUntilUtc = end;
-            // A paid plan is selected only by a signed Stripe subscription event.
-            var items = StripeGateway.Nested(data, "items", "data");
-            if (account.StripeStatus == "active" && account.PaidUntilUtc > clock.GetUtcNow() &&
-                items.ValueKind == JsonValueKind.Array)
-                foreach (var item in items.EnumerateArray())
-                {
-                    var price = StripeGateway.String(StripeGateway.Nested(item, "price"), "id");
-                    foreach (var plan in PlanCatalog.Quotas.Keys)
-                        if (price is not null && (price == builder.Configuration["GTM_STRIPE_PRICE_" + plan.ToUpperInvariant()] ||
-                            price == builder.Configuration["GTM_STRIPE_PRICE_" + plan.ToUpperInvariant() + "_MONTH"] ||
-                            price == builder.Configuration["GTM_STRIPE_PRICE_" + plan.ToUpperInvariant() + "_YEAR"]))
-                            account.Plan = plan;
-                }
-        }
-        if (type == "customer.subscription.deleted")
-        {
-            account.StripeStatus = "canceled";
-            account.PaidUntilUtc = clock.GetUtcNow();
-        }
-        if (type == "invoice.payment_failed")
-            account.StripeStatus = "past_due";
-        if (type == "invoice.paid")
-        {
-            // Also accept older and newer invoice subscription-reference shapes.
-            var parentSubscription = StripeGateway.String(
-                StripeGateway.Nested(data, "parent", "subscription_details"), "subscription");
-            var invoiceSubscription = StripeGateway.String(data, "subscription") ?? parentSubscription;
-            if (invoiceSubscription == account.StripeSubscriptionId)
-            {
-                var lines = StripeGateway.Nested(data, "lines", "data");
-                if (lines.ValueKind == JsonValueKind.Array)
-                    foreach (var line in lines.EnumerateArray())
-                    {
-                        var endJson = StripeGateway.Nested(line, "period", "end");
-                        if (endJson.ValueKind == JsonValueKind.Number && endJson.TryGetInt64(out var unix))
-                        {
-                            var until = DateTimeOffset.FromUnixTimeSeconds(unix);
-                            if (until > clock.GetUtcNow())
-                            {
-                                account.PaidUntilUtc = until;
-                                account.StripeStatus = "active";
-                            }
-                        }
-                    }
-            }
-        }
-    }
+        // Preview only: serialize lookup + write + idempotency in the existing
+        // SQLite transaction. Stage 2 replaces this with per-tenant dual Git CAS.
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (await db.HandledStripeEvents.AnyAsync(x => x.Id == eventId, ct))
+            return Results.Ok(new { duplicate = true });
 
-    db.HandledStripeEvents.Add(new HandledStripeEvent { Id = eventId, HandledUtc = clock.GetUtcNow() });
-    await db.SaveChangesAsync(ct);
-    return Results.Ok();
+        var current = await stripe.SubscriptionAsync(subscriptionId!, ct);
+        var metadata = StripeGateway.String(StripeGateway.Nested(data, "metadata"), "gtm_account_id");
+        var reference = checkout ? StripeGateway.String(data, "client_reference_id") : null;
+        if (current.CustomerId != customerId ||
+            (metadata is not null && (!Guid.TryParse(metadata, out var m) || m != current.AccountId)) ||
+            (reference is not null && (!Guid.TryParse(reference, out var v) || v != current.AccountId)))
+            return Results.Conflict(new { error = "stripe_ownership_conflict" });
+
+        var account = current.AccountId is { } owner
+            ? await db.Accounts.FindAsync([owner], ct) : null;
+        Guid? resolvedId = account?.Id;
+        var otherOwner = await db.Accounts.AnyAsync(x =>
+            x.Id != resolvedId &&
+            (x.StripeCustomerId == customerId || x.StripeSubscriptionId == subscriptionId), ct);
+        if (otherOwner || (account is not null && account.StripeCustomerId is not null &&
+            account.StripeCustomerId != customerId))
+            return Results.Conflict(new { error = "stripe_ownership_conflict" });
+        if (account is null)
+        {
+            // Unrelated Stripe subscriptions are ignored; a GTMD UUID that is
+            // temporarily unavailable is retried rather than acknowledged/lost.
+            return current.AccountId is null
+                ? Results.Ok(new { ignored = true })
+                : Results.StatusCode(503);
+        }
+
+        if (account.StripeSubscriptionId is { } previous && previous != current.Id)
+        {
+            // Never replace a live subscription or rebind on a delayed event
+            // for a canceled subscription. A replacement must have the same
+            // owner/customer and the former subscription must actually be ended.
+            if (current.Status is "canceled" or "incomplete_expired")
+                return Results.Ok(new { ignored = true });
+            var prior = await stripe.SubscriptionAsync(previous, ct);
+            if (prior.AccountId != account.Id || prior.CustomerId != customerId ||
+                prior.Status is not ("canceled" or "incomplete_expired"))
+                return Results.Conflict(new { error = "stripe_subscription_conflict" });
+        }
+
+        bool newBinding = account.StripeSubscriptionId != current.Id;
+        account.StripeCustomerId = current.CustomerId;
+        account.StripeSubscriptionId = current.Id;
+        if (!checkout)
+        {
+            account.StripeStatus = current.Status;
+            account.PaidUntilUtc = current.PaidUntil;
+            if (current.Plan is not null && current.PaidUntil > clock.GetUtcNow())
+                account.Plan = current.Plan;
+        }
+        else if (newBinding)
+        {
+            // Checkout is not payment confirmation. Do not retain paid status
+            // from a previous subscription when binding its replacement.
+            account.StripeStatus = "none";
+            account.PaidUntilUtc = null;
+        }
+
+        db.HandledStripeEvents.Add(new HandledStripeEvent { Id = eventId!, HandledUtc = clock.GetUtcNow() });
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return Results.Ok();
+    }
+    catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException or
+        DbUpdateException or Microsoft.Data.Sqlite.SqliteException ||
+        (ex is OperationCanceledException && !ct.IsCancellationRequested))
+    {
+        // Do not log event bodies, billing identifiers or provider responses.
+        // A non-2xx asks Stripe to retry; no acknowledgement on partial failure.
+        return Results.Json(new { error = "stripe_reconciliation_unavailable" }, statusCode: 503);
+    }
 });
 
 app.Run();

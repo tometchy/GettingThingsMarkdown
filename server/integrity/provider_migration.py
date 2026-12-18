@@ -93,7 +93,7 @@ def snapshot(s,*,frozen=False,retention_hash=None):
 def check_target(w,tenant,s,role,target):
     require(role in ROLES,"invalid_migration_role")
     target_config(target,role)
-    entries=w.cfg[tenant]
+    entries=w.trust(tenant, s)
     require(target["cloud"] not in {e["cloud"] for e in entries.values()}
             and endpoint(target["sourceUrl"]) not in {endpoint(e["sourceUrl"]) for e in entries.values()},
             "migration_target_not_distinct")
@@ -113,8 +113,8 @@ def plan(w,tenant,role,target,expected_generation,*,frozen=False):
         check_target(w,tenant,s,role,target)
         now=w.now()
         payload={"schema":1,"kind":"provider_migration_frozen" if frozen else "provider_migration_preflight","tenant":tenant,
-                 "role":role,"oldCloud":w.cfg[tenant][role]["cloud"],
-                 "survivingCloud":w.cfg[tenant]["history" if role=="sync" else "sync"]["cloud"],
+                 "role":role,"oldCloud":w.trust(tenant, s)[role]["cloud"],
+                 "survivingCloud":w.trust(tenant, s)["history" if role=="sync" else "sync"]["cloud"],
                  "target":target,**current,"issuedUnix":now,"expiresUnix":now+TTL,
                  "activationAllowed":False}
         return sign(payload,w.key)
@@ -200,8 +200,8 @@ def review(w,tenant,envelope,evidence,new_public):
                 "migration_plan_stale")
         role,target=p["role"],p["target"]
         check_target(w,tenant,s,role,target)
-        require(p["oldCloud"]==w.cfg[tenant][role]["cloud"] and
-                p["survivingCloud"]==w.cfg[tenant]["history" if role=="sync" else "sync"]["cloud"],
+        require(p["oldCloud"]==w.trust(tenant, s)[role]["cloud"] and
+                p["survivingCloud"]==w.trust(tenant, s)["history" if role=="sync" else "sync"]["cloud"],
                 "migration_source_changed")
         verify_candidate(p,evidence,new_public,w.now())
         return {"state":"candidate_git_verified","tenant":tenant,"role":role,
