@@ -770,11 +770,14 @@ def live_git_read(repo_fd,*args):
          "GIT_NO_REPLACE_OBJECTS":"1","GIT_NO_LAZY_FETCH":"1","GIT_TERMINAL_PROMPT":"0","GIT_OPTIONAL_LOCKS":"0"}
     command=["/usr/bin/setpriv","--reuid=1000","--regid=1000","--clear-groups",
              "--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all",
-             "/usr/bin/git","--no-pager","--git-dir=.","-c","protocol.allow=never",
+             "/usr/bin/git","--no-pager","--git-dir=.","--work-tree=.","-c","protocol.allow=never",
              "-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false",*args]
     # Enter the pinned directory before dropping privileges. Git uses a
     # relative path, so the role UID needs no access through root-owned
-    # pool ancestors. The directory FD is not inherited by Git.
+    # pool ancestors. --work-tree=. explicitly overrides the Sync
+    # container's /data/files setting (which is not a host path). None
+    # of the allowed Git commands uses the worktree or mutates it.
+    # The directory FD is not inherited by Git.
     deadline=time.monotonic()+15
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                           stdin=subprocess.DEVNULL,env=env,cwd=f"/proc/self/fd/{repo_fd}") as proc:

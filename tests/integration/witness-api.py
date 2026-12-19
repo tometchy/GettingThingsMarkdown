@@ -182,6 +182,12 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
                 c.call({"action":action,"tenant":TENANT,"alias":"e-"+"a"*52})
 
+        # Only the role-host mTLS scope may even reach startup-permit
+        # validation; the general coordinator cannot substitute its cert.
+        for name in ("coordinator","retention","alias","other"):
+            with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_403"):
+                self.connect(name).call({"action":"account-startup-permit","tenant":TENANT,
+                                         "role":"sync","evidence":{}})
         # The new action reaches validation but cannot authorize a static
         # tenant, unbound identity or missing role signature.
         with self.assertRaisesRegex(crypto.RecoveryError,"witness_http_409"):

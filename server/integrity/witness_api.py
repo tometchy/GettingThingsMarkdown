@@ -255,6 +255,9 @@ def make_server(address, tls, witness, fingerprints, retention_fingerprints=None
                     if action not in ("status","alias-status","account-startup-permit"):
                         self.send_json(403,{"error":"account_host_scope_denied"})
                         return
+                elif action=="account-startup-permit":
+                    self.send_json(403,{"error":"account_host_scope_required"})
+                    return
                 elif (fp in alias_fingerprints) != is_alias:
                     self.send_json(403,{"error":"alias_client_scope_denied"})
                     return

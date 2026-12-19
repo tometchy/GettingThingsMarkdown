@@ -1131,3 +1131,63 @@ role. Retry a read only once both roles and their current leases agree;
 do not change refs, force a new anchor, extend expiry or use pre-writer
 repair as a live bypass. The command accepts only the existing private
 host inventory and signed consumption, not arbitrary paths.
+
+### 2026-12-19 — resumable initial writer operator command (development)
+
+The existing private account_coordinator.py now combines the first
+checkpoint, native handoff, independently decrypted immutable runtime
+configuration, signed reservation, gated pair creation, strict startup
+records, atomic consumption and first permits via `--start-initial-writers`.
+Use the same explicit private inventory and witness mTLS inputs as the
+existing operations, plus the distinct `--approver-token`,
+`--creator-token`, `--releaser-token`, runtime History seeds, CA/cert/key
+files. The four Kubernetes credentials must be distinct; none of these
+operator credentials belongs in the public API. The command accepts JSON
+stdin only:
+```json
+{"expectedGeneration":6,"engineVersion":"v2.1.7","settings":{"images":{"sync":"registry.example.invalid/sync@sha256:<exact digest>","history":"registry.example.invalid/history@sha256:<exact digest>"},"quotaBytes":10737418240}}
+```
+Before calling, perform the existing independent root-only native
+preparation on both enrolled hosts (the --prepare-history-image and
+--prepare-sync-image steps above). If the command returns
+account_initial_history_promotion_required, the checkpoint is committed
+but the History host is not yet locally promoted. Perform the existing
+local --promote-history-image operation for the returned checkpoint
+generation, then repeat the exact original input. Never expose the
+root-only promotion through the forced SSH command.
+
+Replace the illustrative generation, version, image digests and quota
+with the reviewed actual initial values. expectedGeneration is the
+signed account generation **before** the initial checkpoint, not the
+checkpoint generation. Re-run the exact input after a failed/lost ACK;
+the command reuses already committed checkpoint/reservation/consumption,
+checks the same immutable Secret materials and workload digest, never
+creates a replacement pair. Success `account_initial_writers_prepared`
+returns only the exact consumption digest and leaves both gates closed.
+
+Install/enable the independent role-local renewal timers as described
+above with that digest. Only once both original host renewal paths are
+arranged, repeat the same JSON with `"confirmConsumptionDigest":"<returned digest>"`.
+The command rechecks the signed consumption, pair, immutable runtime
+materials and overlapping leases, releases the gates with the distinct
+native releaser, and waits with a four-minute review deadline (individual bounded host calls may finish later) for both signed runtime
+mount observations. `account_initial_writer_mounts_verified` proves
+only the exact native tasks/mounts, not app readiness, public routing or
+general live restart. If a valid role is still not running, inspect
+the Pod phase, strict startup logs and time from the signed lease; a
+wrong mount, identity or stale generation fails immediately. After
+uncertain release, retry the same confirmation, never change digest,
+manually patch gates or bypass the signed permit. The initial command
+does not install the optional systemd units remotely, nor substitute a
+local coordinator for independent host renewal.
+
+The fast fixture exercises the complete stage ordering using actual
+signed witness records, exact reserved/consumed retries, wrong digest,
+changed runtime material and wrong generation. Native account E2E
+exercises the same command from a consumed pair, then actual signed
+mount observations and the private synthetic E2EE test. Neither is
+a production two-provider test.
+
+For `account_writer_requires_initial_permit` or `account_host_scope_required`, do not switch to a general coordinator token or the generic permit route. Check the original role-local mTLS fingerprint and exact consumed receipt; obtain only a new signed account-startup-permit.
+
+Exact head 58432d3386921f58452b5c348569a94a323acb91, [CI 50488166426](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/50488166426), final 9/10 PASS. Native image import, HTTP/SMTP recovery, native preparation/checkpoint, gated UID binding, CAS and permit assertions succeeded; gate release returned success but first subsequent live renewal failed with live_renewal_host_account_live_git_read_failed. Local Git reproduces failure (exit 128) with a container-only core.worktree path and missing intermediate host directory. The pinned read-only Git invocation now sets explicit --work-tree=. while retaining the role UID/GID, cleared capabilities/groups, no network protocol and closed commands. Added real native privilege-drop preflight, local regression, synthetic note UID ownership and bounded startup diagnostics; full native running mount proof/E2EE transfer/live account read must still pass on the new exact head. No routing activation or stage-2 gate accepted.

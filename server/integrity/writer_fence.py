@@ -462,11 +462,12 @@ def permit(w, tenant, role, envelope, *, initial_account=False):
     with w.transaction(tenant) as s:
         f = state(s)
         if s.get("accountEnrollment") is not None and f["epoch"]==1:
-            consumed=account_admission_consumed(s,w.key,private=True)
-            if initial_account:
-                require(consumed["generation"]==s["generation"] and consumed["anchorDigest"]==s["anchorDigest"]
-                        and s["challenge"] is None and s.get("providerHandoff") is None,
-                        "account_initial_permit_not_current")
+            # The generic coordinator writer-permit route must never
+            # bypass the first-epoch account consumption/anchor checks,
+            # even if a valid role signature is supplied to that route.
+            require(initial_account,"account_writer_requires_initial_permit")
+            first_account_writer_state(s,w.key,tenant,s["accountBootstrapAlias"],
+                                       digest(s["accountAdmissionConsumed"]),private=True)
         else:
             require(not initial_account,"account_initial_permit_not_current")
         now = w.now()

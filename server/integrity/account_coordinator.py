@@ -869,6 +869,135 @@ def release_writer_gates(kube,releaser,coordinator,cfg,tenant,alias,public,consu
 
 
 
+def start_initial_writers(kube,approver,creator,releaser,alias_client,coordinator,cfg,tenant,alias,public,
+                          expected_generation,version,settings,materials,*,confirm_consumption=None,clock=time.time,
+                          receive=call_host_request,open_source=source_session):
+    """Operator-only resumable initial account startup, never public route.
+
+    expected_generation identifies the verified account before the initial
+    checkpoint. No generation guesses, replacement, cancellation, or
+    intervention into a live non-initial epoch. Each stage keeps its
+    existing distinct native principal and signed/physical checks.
+    """
+    from account_workload import (admit,candidate,configuration,secret_data,CONFIG,
+                                  validate_history_tls,validate_runtime_seeds,paired_workloads)
+    from writer_fence import (account_handoff_binding,account_admission_reservation,
+                              first_account_writer_state)
+    require(type(expected_generation) is int and expected_generation>0 and
+            isinstance(version,str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",version),
+            "invalid_checkpoint_request")
+    settings=configuration(settings)
+    require(confirm_consumption is None or (isinstance(confirm_consumption,str) and
+            re.fullmatch(r"[a-f0-9]{64}",confirm_consumption)),"invalid_account_initial_permit_request")
+    seeds,ca,cert,key=materials
+    validate_runtime_seeds(seeds)
+    validate_history_tls(tenant,ca,cert,key)
+    require(len({id(v) for v in (kube,approver,creator,releaser)})==4,
+            "account_admission_actors_not_independent")
+    target=expected_generation+1
+    def status():
+        s=coordinator.call({"action":"status","tenant":tenant})
+        require(s["tenant"]==tenant and s.get("accountBootstrapAlias")==alias
+                and s["generation"] in (expected_generation,target)
+                and s.get("repair") is None and s.get("providerHandoff") is None,
+                "account_initial_start_generation_conflict")
+        return s
+    def verify_materials():
+        # Immutable TLS and infrastructure seeds must match even on an
+        # exact retry. Never rotate or replace a reservation's Secrets.
+        ns="/api/v1/namespaces/"+tenant+"/secrets/"
+        for role,name,expected in (
+                ("history","gtmd-history-tls",{"ca.crt":ca,"tls.crt":cert,"tls.key":key}),
+                ("sync","gtmd-sync-ca",{"tls.crt":ca}),
+                ("history","gtmd-history-runtime",{k:v.encode() for k,v in seeds.items()})):
+            kind,keys=CONFIG[role][name]
+            actual=secret_data(approver.get(ns+name),tenant,name,kind,keys)
+            require(all(actual[k]==v for k,v in expected.items()),"account_initial_start_materials_conflict")
+    s=status()
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    if confirm_consumption is not None:
+        require(s.get("accountAdmissionConsumed") is not None
+                and digest(s["accountAdmissionConsumed"])==confirm_consumption,
+                "account_initial_start_consumption_conflict")
+    if s.get("accountAdmissionConsumed") is None:
+        require(s.get("writerFence") is None,"account_initial_start_generation_conflict")
+        if s["generation"]==expected_generation:
+            seal_sync_checkpoint(alias_client,coordinator,cfg,tenant,alias,public,
+                                 expected_generation,version,clock=clock,open_source=open_source,receive=receive)
+            s=status()
+        require(s["generation"]==target,"account_initial_start_generation_conflict")
+        account_handoff_binding(s,public)
+        if s.get("accountAdmission") is None:
+            # Fresh independent ready proofs (or exact lost ACK) precede
+            # approving immutable inputs and binding the native manifest.
+            try:
+                handoff=prepare_writer_handoff(alias_client,coordinator,cfg,tenant,alias,public,
+                                               target,version,clock=clock,receive=receive)
+            except RecoveryError as exc:
+                # The fixed role-host SSH command cannot promote native
+                # metadata. Preserve that root-only trust boundary. A
+                # checkpoint can already be durable even if History's
+                # local promotion or its acknowledgement is absent.
+                if str(exc)!="host_account_history_not_promoted":
+                    raise
+                unchanged=status()
+                require(unchanged==s,"account_handoff_state_changed")
+                return {"state":"account_initial_history_promotion_required","tenant":tenant,
+                        "generation":target,"activationAllowed":False}
+            prepare_writer_runtime_config(approver,alias_client,coordinator,cfg,tenant,alias,public,
+                                          target,version,*materials,clock=clock,receive=receive)
+            s=status()
+            plan,_=candidate(approver,s,settings)
+            reserve_writer_admission(alias_client,coordinator,cfg,tenant,alias,public,target,version,
+                                     digest(handoff["receipt"]),plan,clock=clock,receive=receive)
+            s=status()
+        verify_materials()
+        reserved=account_admission_reservation(s,public)
+        require(candidate(approver,s,settings)[0]==reserved["plan"],
+                "account_admission_reservation_conflict")
+        admitted=admit(approver,creator,coordinator,public,tenant,settings)
+        require(admitted["state"]=="account_workloads_gated","account_initial_start_admission_uncertain")
+        consume_writer_admission(kube,alias_client,coordinator,cfg,tenant,alias,public,target,version,
+                                  digest(s["accountAdmission"]),clock=clock,receive=receive)
+        s=status()
+    consumption_digest=digest(s["accountAdmissionConsumed"])
+    receipt=first_account_writer_state(s,public,tenant,alias,consumption_digest)
+    require(receipt["generation"]==target,"account_initial_start_generation_conflict")
+    verify_materials()
+    require(candidate(approver,s,settings)[0]==receipt["plan"],"account_admission_reservation_conflict")
+    pair,phases=paired_workloads(kube,tenant,receipt["plan"],released=True)
+    require(pair==receipt["writers"],"account_live_identity_mismatch")
+    # Initial permit publication remains a separate explicit review while
+    # both Pods are gated. On a partial/lost release ACK, it is not legal
+    # to use the stopped-only path; release rechecks the live pair.
+    if confirm_consumption is None:
+        require(all(v=="gated" for v in phases.values()),"account_initial_start_already_released")
+        publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,
+                              clock=clock,receive=receive)
+        # Expose only the receipt digest (not tokens or credentials). The
+        # operator installs the independent role-local renewal timers with
+        # this exact digest BEFORE confirming release. This is the existing
+        # runbook's prerequisite, not a way to restart a dead role.
+        return {"state":"account_initial_writers_prepared","tenant":tenant,"generation":target,
+                "consumptionDigest":consumption_digest,"activationAllowed":False}
+    release_writer_gates(kube,releaser,coordinator,cfg,tenant,alias,public,consumption_digest,
+                         clock=clock,receive=receive)
+    # A successful gate patch is not a successful runtime mount. Keep
+    # reviewing both signed role proofs; no logs/readiness inference or
+    # manual Pod exec. A concrete bad identity/mount fails immediately;
+    # only not-yet-running tasks are allowed the bounded wait.
+    deadline=time.monotonic()+240
+    while time.monotonic()<deadline:
+        observed=publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,
+                                        clock=clock,receive=receive,released=True)
+        if time.monotonic()<=deadline and all(observed["proofs"][role]["payload"]["runtimeVerified"] is True for role in ROLES):
+            return {"state":"account_initial_writer_mounts_verified","tenant":tenant,"generation":target,
+                    "consumptionDigest":consumption_digest,"activationAllowed":False}
+        time.sleep(2)
+    require(False,"account_initial_start_runtime_timeout")
+
+
+
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
     """Finish only a signed candidate already on Sync; never allocate or mint credentials."""
     enrollment=existing_enrollment(state,tenant,alias)
@@ -1145,6 +1274,8 @@ def main():
     operation.add_argument("--publish-writer-permits",action="store_true")
     operation.add_argument("--renew-writer-permits",action="store_true")
     operation.add_argument("--release-writer-gates",action="store_true")
+    operation.add_argument("--start-initial-writers",action="store_true")
+    p.add_argument("--creator-token")
     p.add_argument("--releaser-token")
     p.add_argument("--witness-public")
     a = p.parse_args()
@@ -1158,7 +1289,34 @@ def main():
         coordinator = Client(a.witness_endpoint,a.witness_ca,a.coordinator_cert,a.coordinator_key)
         args=(Kube(a.kube_endpoint,a.kube_ca,a.kube_token),alias,coordinator,
               inventory(decode(read(a.inventory))),decode(read(a.coordinator_inventory)),a.tenant,a.alias)
-        if a.prepare_writer_runtime_config:
+        if a.start_initial_writers:
+            import sys
+            trust_file(a.witness_public)
+            names=("approver_token","creator_token","releaser_token","runtime_history_seeds",
+                   "runtime_history_ca","runtime_history_cert","runtime_history_key")
+            for name in names:
+                require(getattr(a,name) is not None,"account_runtime_config_inputs_required")
+                trust_file(getattr(a,name),private=name.endswith("_token") or name in
+                           ("runtime_history_seeds","runtime_history_key"))
+            # Path independence alone is insufficient if the same token is
+            # copied to different files. All four native credentials must
+            # be distinct, including the existing coordinator credential.
+            token_paths=[a.kube_token,a.approver_token,a.creator_token,a.releaser_token]
+            require(len({Path(t).resolve() for t in token_paths})==4
+                    and len({digest(read(t,65536).decode().strip()) for t in token_paths})==4,
+                    "account_admission_actors_not_independent")
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request) in (
+                    {"expectedGeneration","engineVersion","settings"},
+                    {"expectedGeneration","engineVersion","settings","confirmConsumptionDigest"}),
+                    "invalid_checkpoint_request")
+            approver,creator,releaser=(Kube(a.kube_endpoint,a.kube_ca,t) for t in token_paths[1:])
+            result=start_initial_writers(args[0],approver,creator,releaser,alias,coordinator,args[4],
+                a.tenant,a.alias,a.witness_public,request["expectedGeneration"],request["engineVersion"],
+                request["settings"],(decode(read(a.runtime_history_seeds)),read(a.runtime_history_ca,65536),
+                                     read(a.runtime_history_cert,65536),read(a.runtime_history_key,65536)),
+                confirm_consumption=request.get("confirmConsumptionDigest"))
+        elif a.prepare_writer_runtime_config:
             import sys
             trust_file(a.witness_public)
             for name in ("approver_token","runtime_history_seeds","runtime_history_ca","runtime_history_cert","runtime_history_key"):

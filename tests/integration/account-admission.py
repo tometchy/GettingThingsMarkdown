@@ -157,16 +157,19 @@ class Tests(unittest.TestCase):
                 evidence[r]=self.sign(r,data)
             self.w.anchor(TENANT,evidence["sync"],evidence["history"])
         anchor()
+        self.pre_checkpoint=self.w.status(TENANT)
         self.now+=1
         refs["refs/heads/gtm-tenant"]="3"*40
         anchor("account_sync_checkpoint")
         current=self.w.status(TENANT)
+        self.pre_handoff=current
         self.binding=fence.account_handoff_binding(current,keys["witness"][1])
         def readiness(extra):
             return {r:self.sign(r,{"schema":1,"kind":"account_handoff_role_ready",**self.binding,
                       "role":r,"allocationDigest":digest(claims[r]),"nativeReady":True,
                       "verifiedUnix":self.now,**extra}) for r in ROLES}
         receipt=fence.prepare_account_handoff(self.w,TENANT,readiness({}))
+        self.pre_reservation=self.w.status(TENANT)
         self.plan={"namespaceUid":str(uuid.uuid4()),"roles":{},"runtimeCredentialsDigest":"a"*64}
         pods=[]
         settings={"images":{r:"example/"+r+"@sha256:"+"a"*64 for r in ROLES},"quotaBytes":1024}
@@ -232,6 +235,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(state["accountWatermark"],self.before["accountWatermark"])
         self.assertEqual(self.consume(restarted),receipt)
         self.assertEqual(restarted.status(TENANT),state)
+        # A real independently signed account writer request cannot be
+        # replayed on the generic coordinator permit endpoint after consume.
+        generic={"action":"writer-permit","tenant":TENANT,"role":"sync",
+                 "evidence":self.sign("sync",{"schema":1,"kind":"writer_permit_request",
+                 "tenant":TENANT,"role":"sync","epoch":1,"identity":self.identities["sync"],
+                 "requestId":"generic-bypass","issuedUnix":self.now})}
+        with self.assertRaisesRegex(RecoveryError,"account_writer_requires_initial_permit"):
+            dispatch(restarted,generic)
+        self.assertEqual(restarted.status(TENANT),state)
         for r in ROLES:
             lease=verify(self.permit(r),self.keys["witness"][1])
             self.assertEqual(lease["identity"],self.identities[r])
@@ -278,6 +290,135 @@ class Tests(unittest.TestCase):
                                        receipt_digest,clock=lambda:self.now,receive=receive)
         self.assertEqual(len(calls),7)  # 2 initial + at most 2 refreshes on retry
         self.assertEqual(gated_identities(self.api,TENANT,self.plan),self.identities)
+    def test_initial_start_calls_existing_checked_stages_in_order(self):
+        from account_coordinator import start_initial_writers
+        owner=self
+        class Coordinator:
+            state=owner.pre_checkpoint
+            def call(self,request):
+                return self.state
+        class Approver:
+            def get(self,path):
+                return path.rsplit("/",1)[1]
+        coordinator=Coordinator()
+        calls=[]
+        seeds={k:char*32 for k,char in zip(("secret-key","internal-token","oauth-jwt"),"abc")}
+        ca,cert,key=b"ca",b"cert",b"key"
+        def secret_data(name,*_):
+            return {"gtmd-history-tls":{"ca.crt":ca,"tls.crt":cert,"tls.key":key},
+                    "gtmd-sync-ca":{"tls.crt":ca},
+                    "gtmd-history-runtime":{k:v.encode() for k,v in seeds.items()}}[name]
+        def step(name,state=None,result=None):
+            def run(*_,**__):
+                calls.append(name)
+                if state is not None:
+                    coordinator.state=state
+                return result
+            return run
+        def consume(*_,**__):
+            calls.append("consume")
+            self.consume()
+            coordinator.state=self.w.status(TENANT)
+        promoted=False
+        def handoff(*_,**__):
+            if not promoted:
+                calls.append("needs-local-promotion")
+                raise RecoveryError("host_account_history_not_promoted")
+            return step("handoff",self.pre_reservation,{"receipt":self.pre_reservation["accountHandoff"]})()
+        settings={"images":{r:"example/"+r+"@sha256:"+"a"*64 for r in ROLES},"quotaBytes":1024}
+        with patch("account_coordinator.reservation_guard"), \
+                patch("account_workload.validate_history_tls"), \
+                patch("account_workload.secret_data",side_effect=secret_data), \
+                patch("account_workload.candidate",return_value=(self.plan,{})), \
+                patch("account_coordinator.seal_sync_checkpoint",side_effect=step("checkpoint",self.pre_handoff)), \
+                patch("account_coordinator.prepare_writer_handoff",side_effect=handoff), \
+                patch("account_coordinator.prepare_writer_runtime_config",side_effect=step("runtime")), \
+                patch("account_coordinator.reserve_writer_admission",side_effect=step("reserve",self.before)), \
+                patch("account_workload.admit",side_effect=step("admit",result={"state":"account_workloads_gated"})), \
+                patch("account_coordinator.consume_writer_admission",side_effect=consume), \
+                patch("account_coordinator.publish_writer_permits",side_effect=step("permit")), \
+                patch("account_coordinator.release_writer_gates") as release:
+            def start():
+                return start_initial_writers(self.api,Approver(),object(),object(),object(),coordinator,{},
+                    TENANT,ALIAS,self.keys["witness"][1],self.pre_checkpoint["generation"],"v2.1.7",settings,
+                    (seeds,ca,cert,key),clock=lambda:self.now)
+            pending=start()
+            self.assertEqual(pending,{"state":"account_initial_history_promotion_required","tenant":TENANT,
+                                      "generation":self.pre_handoff["generation"],"activationAllowed":False})
+            self.assertEqual(calls,["checkpoint","needs-local-promotion"])
+            self.assertEqual(coordinator.state,self.pre_handoff)
+            release.assert_not_called()
+            promoted=True
+            result=start()
+            self.assertEqual(result["state"],"account_initial_writers_prepared")
+            self.assertEqual(calls,["checkpoint","needs-local-promotion","handoff","runtime","reserve","admit","consume","permit"])
+            self.assertEqual(result["consumptionDigest"],digest(coordinator.state["accountAdmissionConsumed"]))
+            release.assert_not_called()
+
+    def test_initial_start_resumes_reserved_pair_and_requires_release_digest(self):
+        from account_coordinator import start_initial_writers
+        owner=self
+        class Coordinator:
+            def call(self,request):
+                return owner.w.status(TENANT)
+        class Approver:
+            def get(self,path):
+                return path.rsplit("/",1)[1]
+        api=self.api
+        approver,creator,releaser=Approver(),object(),object()
+        calls=[]
+        seeds={k:char*32 for k,char in zip(("secret-key","internal-token","oauth-jwt"),"abc")}
+        ca,cert,key=b"ca",b"cert",b"key"
+        materials=(seeds,ca,cert,key)
+        settings={"images":{r:"example/"+r+"@sha256:"+"a"*64 for r in ROLES},"quotaBytes":1024}
+        def secret_data(name,*_):
+            return {"gtmd-history-tls":{"ca.crt":ca,"tls.crt":cert,"tls.key":key},
+                    "gtmd-sync-ca":{"tls.crt":ca},
+                    "gtmd-history-runtime":{k:v.encode() for k,v in seeds.items()}}[name]
+        def admit(*_):
+            calls.append("admit")
+            return {"state":"account_workloads_gated"}
+        def consume(*_,**__):
+            calls.append("consume")
+            return {"receipt":self.consume()}
+        def publish(*_,**kw):
+            calls.append("publish")
+            if kw.get("released"):
+                return {"proofs":{r:{"payload":{"runtimeVerified":True}} for r in ROLES}}
+        def release(*_,**__):
+            calls.append("release")
+            return {"state":"account_writer_gates_released","activationAllowed":False}
+        def start(confirm=None,selected=settings,material=materials,generation=None):
+            return start_initial_writers(api,approver,creator,releaser,object(),Coordinator(),{},
+                TENANT,ALIAS,self.keys["witness"][1],self.before["generation"]-1 if generation is None else generation,
+                "v2.1.7",selected,material,confirm_consumption=confirm,clock=lambda:self.now)
+        with patch("account_coordinator.reservation_guard"), \
+                patch("account_workload.validate_history_tls"), \
+                patch("account_workload.secret_data",side_effect=secret_data), \
+                patch("account_workload.candidate",return_value=(self.plan,{})), \
+                patch("account_workload.admit",side_effect=admit), \
+                patch("account_coordinator.consume_writer_admission",side_effect=consume), \
+                patch("account_coordinator.publish_writer_permits",side_effect=publish), \
+                patch("account_coordinator.release_writer_gates",side_effect=release):
+            with self.assertRaisesRegex(RecoveryError,"account_initial_start_consumption_conflict"):
+                start("0"*64)
+            self.assertEqual(calls,[])
+            prepared=start()
+            self.assertEqual(prepared["state"],"account_initial_writers_prepared")
+            self.assertFalse(prepared["activationAllowed"])
+            self.assertEqual(calls,["admit","consume","publish"])
+            self.assertEqual(start(),prepared)
+            self.assertEqual(calls,["admit","consume","publish","publish"])
+            with self.assertRaisesRegex(RecoveryError,"account_initial_start_consumption_conflict"):
+                start("0"*64)
+            with self.assertRaisesRegex(RecoveryError,"account_initial_start_materials_conflict"):
+                start(prepared["consumptionDigest"],material=(seeds,b"altered",cert,key))
+            with self.assertRaisesRegex(RecoveryError,"account_initial_start_generation_conflict"):
+                start(prepared["consumptionDigest"],generation=99)
+            self.assertEqual(calls,["admit","consume","publish","publish"])
+            self.assertEqual(start(prepared["consumptionDigest"])["state"],"account_initial_writer_mounts_verified")
+            self.assertEqual(calls[-2:],["release","publish"])
+
     def test_release_lost_ack_and_retry(self):
         from account_coordinator import release_writer_gates
         from account_workload import paired_workloads
@@ -466,6 +607,59 @@ class Tests(unittest.TestCase):
                 with self.assertRaisesRegex(RecoveryError,"account_live_repository_path_mismatch"):
                     with pinned_live_repository(root,"sync"):
                         self.fail("followed a role-controlled symlink")
+
+    def test_live_git_read_pinned_relative_path_and_bound(self):
+        import os
+        from account_host import live_git_read,pinned_live_repository
+        if os.getgid()!=os.getuid():
+            self.skipTest("fixture requires same uid/gid")
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/"private"
+            root=base/"volume"
+            root.mkdir(parents=True)
+            repo=root/"git"
+            subprocess.run(["git","init","-q","--bare",str(repo)],check=True)
+            def git(*args,data=None):
+                return subprocess.check_output(["git","--git-dir="+str(repo),"-c","user.name=fixture",
+                    "-c","user.email=fixture@example.invalid",*args],input=data).strip()
+            tree=git("mktree",data=b"")
+            head=git("commit-tree",tree.decode(),data=b"fixture\n")
+            git("update-ref","refs/heads/gtm-tenant",head.decode())
+            git("config","core.bare","false")
+            # A missing intermediate directory reproduces the real role host
+            # failure after Sync sets core.worktree=/data/files. A missing
+            # final component alone does not reproduce Git's path error.
+            invisible=base/"missing-parent"/"files"
+            git("config","core.worktree",str(invisible))
+            real_popen=subprocess.Popen
+            calls=[]
+            def run(command,**kwargs):
+                # Native CI executes the actual setpriv command as root;
+                # here exercise the real Git/FD/pipe logic as the already
+                # unprivileged fixture owner and verify every required flag.
+                self.assertEqual(command[:8],["/usr/bin/setpriv","--reuid=1000","--regid=1000",
+                    "--clear-groups","--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all"])
+                self.assertEqual(command[8:12],["/usr/bin/git","--no-pager","--git-dir=.","--work-tree=."])
+                self.assertNotIn("pass_fds",kwargs)
+                calls.append(kwargs["cwd"])
+                return real_popen(command[8:],**kwargs)
+            with patch("account_host.UID",os.getuid()),patch("account_host.subprocess.Popen",side_effect=run):
+                with pinned_live_repository(root,"sync") as fd:
+                    base.chmod(0)
+                    try:
+                        self.assertEqual(live_git_read(fd,"symbolic-ref","-q","refs/heads/gtm-tenant"),b"")
+                        self.assertEqual(live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant").strip(),head)
+                        self.assertEqual(live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").strip(),
+                                         b"refs/heads/gtm-tenant "+head)
+                        self.assertIn(b"fixture",live_git_read(fd,"cat-file","-p",head.decode()))
+                        with self.assertRaisesRegex(RecoveryError,"account_live_git_read_only"):
+                            live_git_read(fd,"update-ref","refs/heads/gtm-tenant","0"*40)
+                        with patch("account_host.MAX",10):
+                            with self.assertRaisesRegex(RecoveryError,"account_live_git_read_failed"):
+                                live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant")
+                    finally:
+                        base.chmod(0o700)
+                    self.assertEqual(calls,[f"/proc/self/fd/{fd}"]*5)
 
     def test_live_snapshot_ignores_only_lease_churn(self):
         from tenant_config import live_account_snapshot,load_live_account

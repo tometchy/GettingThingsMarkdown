@@ -350,6 +350,35 @@ def http(p, path, expected, payload=None, token=None):
         return json.loads(raw) if raw and response.headers.get_content_type().endswith("json") else None
 
 
+def native_live_git_preflight():
+    """Exercise the real root-to-role privilege drop, before the long E2E."""
+    from account_host import live_git_read,pinned_live_repository
+    with tempfile.TemporaryDirectory(prefix="gtmd-live-git-preflight-",dir="/run") as tmp:
+        base=Path(tmp)
+        root=base/"volume"
+        root.mkdir()
+        repo=root/"git"
+        run("git","init","--bare","--template=","--initial-branch=main",repo)
+        tree=run("git","--git-dir",repo,"mktree",data=b"").decode().strip()
+        head=run("git","--git-dir",repo,"-c","user.name=CI","-c","user.email=ci@example.invalid",
+                 "commit-tree",tree,data=b"synthetic role\n").decode().strip()
+        run("git","--git-dir",repo,"update-ref","refs/heads/gtm-tenant",head)
+        run("git","--git-dir",repo,"config","core.bare","false")
+        run("git","--git-dir",repo,"config","core.worktree",base/"absent"/"files")
+        for path in (repo,*repo.rglob("*")):
+            os.chown(path,1000,1000)
+        # Both ancestors remain root-only, exactly as with the private
+        # role-local pool. Only the pinned repository itself is accessible
+        # to Git running as UID/GID 1000, with no supplementary groups.
+        with pinned_live_repository(root,"sync") as fd:
+            assert live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").strip()==(
+                "refs/heads/gtm-tenant "+head).encode()
+            assert live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant").strip()==head.encode()
+            assert b"synthetic role" in live_git_read(fd,"cat-file","-p",head)
+        assert not (base/"absent").exists()
+    print("PASS: real UID/GID 1000 Git read from a pinned role directory with container-only worktree",flush=True)
+
+
 def native_history_preflight(image,root):
     """Fast regression using the exact same Podman entrypoint and empty main."""
     source=root/"source.git"
@@ -397,6 +426,7 @@ def main(endpoints):
     assert run("kubectl", "config", "current-context").strip() == b"kind-gtm"
     assert set(run("kind", "get", "nodes", "--name", "gtm").decode().split()) >= {"gtm-worker","gtm-worker2"}
     os.umask(0o077)
+    native_live_git_preflight()
     # Fail before allocating disks if the runner's role roots are not
     # distinct shared peer groups. The node device/inode checks below
     # still prove actual propagation of the three native LV mounts.
@@ -1295,6 +1325,13 @@ def main(endpoints):
             assert receipt["startupDigests"]=={r:digest(proofs[r]["payload"]["startup"]) for r in ROLES}
             assert json.loads(run(*consume_args,data=json.dumps(consume_input).encode(),check=False,timeout=180))==consumed
             assert witness.status(tenant)==final
+            try:
+                permit(witness,tenant,"sync",lease_request("sync"))
+            except RecoveryError as exc:
+                assert str(exc)=="account_writer_requires_initial_permit"
+            else:
+                raise AssertionError("generic permit bypassed first account epoch")
+            assert witness.status(tenant)==final
             # Real role-local initial permit publication, using the narrow
             # new host mTLS action and the existing signed permit publisher.
             # Both Pods retain gates until the distinct guarded release operation.
@@ -1328,6 +1365,23 @@ def main(endpoints):
                     {"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
                      "metadata":{"name":"gtmd-initial-isolation","namespace":tenant},
                      "spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":[{}],"egress":[{}]}}))
+            # Resume the single operator command at the consumed point,
+            # preserving every earlier native negative assertion. The
+            # first call must leave both original gates closed and supply
+            # only the exact receipt digest for independent host renewal.
+            start_args=[("--start-initial-writers" if x=="--prepare-writer-runtime-config" else x)
+                        for x in project_args]+["--creator-token",root/"creator.token",
+                                                  "--releaser-token",root/"releaser.token"]
+            start_input={"expectedGeneration":6,"engineVersion":"v2.1.7","settings":settings}
+            prepared=operation(start_args,start_input)
+            assert prepared=={"state":"account_initial_writers_prepared","tenant":tenant,"generation":7,
+                             "consumptionDigest":permit_input["consumptionDigest"],"activationAllowed":False},prepared.get("reason")
+            assert operation(start_args,{**start_input,"confirmConsumptionDigest":"0"*64})["state"]=="blocked"
+            for role in ROLES:
+                assert obj("-n",tenant,"get","pod",role+"-0")["spec"]["schedulingGates"]==[{"name":GATE}]
+            # Disposable fixture renews independently via separate role
+            # host calls below; it does not install persistent systemd units.
+            start_confirm={**start_input,"confirmConsumptionDigest":permit_input["consumptionDigest"]}
             def disposable_cleanup():
                 # Explicit test teardown only, never product cutover. The
                 # disposable kind cluster is destroyed by the runner too.
@@ -1335,6 +1389,9 @@ def main(endpoints):
                   "--ignore-not-found",check=False)
                 k("-n",tenant,"delete","pod","sync-0","history-0","--wait=true","--timeout=90s",check=False,timeout=100)
             stack.callback(disposable_cleanup)
+            mounted=operation(start_args,start_confirm)
+            assert mounted=={"state":"account_initial_writer_mounts_verified","tenant":tenant,"generation":7,
+                             "consumptionDigest":permit_input["consumptionDigest"],"activationAllowed":False},mounted.get("reason")
             released=operation(release_args)
             assert released.get("state")=="account_writer_gates_released",released.get("reason")
             assert not released["activationAllowed"]
@@ -1359,6 +1416,7 @@ def main(endpoints):
             # Exact retry, not a second pod, and actual task mounts proved
             # by signed host observations, not the Pod Ready bit.
             assert operation(release_args)==released
+            assert operation(start_args,start_confirm)==mounted
             for role in ROLES:
                 pod=obj("-n",tenant,"get","pod",role+"-0")
                 assert not pod["spec"].get("schedulingGates")
@@ -1454,7 +1512,12 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout
                           devices=[{"deviceID":client_id},{"deviceID":server_id,"encryptionPassword":folder_password}])
             st(client_addr,client_key,"config/folders",folder)
             plaintext=("PRIVATE_GTMD_"+secrets.token_hex(24)+"\n").encode()
-            (client_root/"files"/"synthetic-note.md").write_bytes(plaintext)
+            note=client_root/"files"/"synthetic-note.md"
+            note.write_bytes(plaintext)
+            # The disposable runner is root with umask 077; the actual
+            # Syncthing client runs as 1000 and must own the source note.
+            os.chown(note,1000,1000)
+            assert note.stat().st_uid==1000 and note.stat().st_mode & 0o400
             def repo_cmd(role,*args):
                 repo=host_info[role][1]/REPOSITORY[role]
                 return run("nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
@@ -1517,6 +1580,40 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite; native first writer epoch",flush=True)
         except Exception:
+            # Closed diagnostics only: actual phase, container reason and
+            # structured startup/fence codes. Never dump a Pod spec, Secret,
+            # full service logs or arbitrary SSH/Git subprocess output.
+            for role in (ROLES if "tenant" in locals() else ()):
+                try:
+                    pod=obj("-n",tenant,"get","pod",role+"-0")
+                    status=pod.get("status",{})
+                    phase=status.get("phase")
+                    if phase in ("Pending","Running","Succeeded","Failed","Unknown"):
+                        print("native writer:",role,phase,flush=True)
+                    for container in status.get("containerStatuses",[]):
+                        for state in ("waiting","terminated"):
+                            v=container.get("state",{}).get(state,{})
+                            if v.get("reason") in ("ContainerCreating","CrashLoopBackOff","ImagePullBackOff",
+                                    "ErrImagePull","CreateContainerConfigError","Error","Completed","OOMKilled"):
+                                print("native writer:",role,state,v["reason"],flush=True)
+                    for extra in ((),("--previous",)):
+                        raw=k("-n",tenant,"logs",role+"-0",*extra,check=False).decode(errors="replace")
+                        for line in raw.splitlines():
+                            if not line.startswith("{"):
+                                continue
+                            try:
+                                event=json.loads(line)
+                            except ValueError:
+                                continue
+                            if not isinstance(event,dict):
+                                continue
+                            reason=event.get("reason")
+                            kind=event.get("event")
+                            if (kind in ("gtmd_sync_startup","gtmd_history_startup","gtmd_writer_guard")
+                                    and isinstance(reason,str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,100}",reason)):
+                                print("native writer:",role,kind,reason,flush=True)
+                except (RuntimeError,ValueError,TypeError,KeyError,subprocess.TimeoutExpired):
+                    pass
             for name in containers:
                 log = subprocess.run(["docker","logs",name],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
                 logs = log.stdout.decode(errors="replace")

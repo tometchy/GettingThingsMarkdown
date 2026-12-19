@@ -1100,3 +1100,17 @@ first_account_writer_state check authenticates the historical consumption
 against the current initial epoch and original writer identities. A live
 read is not an ordinary frozen recovery snapshot and never advances
 the watermark or sets activationAllowed/routingAllowed.
+
+Development 2026-12-19 — private resumable initial writer workflow: account_coordinator.py --start-initial-writers reuses existing signed checkpoint, handoff, immutable runtime projection, admission reservation, gated creator, strict startup publication, consumption CAS and initial permits. Exact pre-checkpoint generation, immutable settings/materials and all four distinct Kubernetes actor credentials required; no public endpoint or new service. First invocation returns the consumed digest with both gates still closed; after the independent role-local renewal timers are arranged, identical input plus exact confirmConsumptionDigest reuses/reviews the same consumed pair, releases gates and waits for both signed actual runtime mount observations. Lost ACK retries reuse the original pair; no replacement, reset, route or weakening. Fast tests use signed witness records and exercise stage order, exact retry, invalid digest/generation/material and no premature release. Native fixture adds the private command resume from consumed state and physical mount confirmation. Actual exact-head CI remains required; no production provider evidence.
+Scope tightening: an enrolled account's first writer epoch only accepts
+account-startup-permit through the role-host mTLS fingerprint set, with
+the independently signed role request and the same full
+first_account_writer_state check (current original anchor, exact writer
+IDs, open epoch, no repair/challenge/handoff). The ordinary coordinator
+writer-permit path rejects that epoch even with a valid role signature;
+generic static/non-account handling is unchanged. No new witness
+operation, trust key, schema, lease duration or persistent state.
+
+The private initial-start command retains native role-local preparation and checkpoint-bound History promotion as root-only prerequisites; it reports account_initial_history_promotion_required (no admission or activation) until the local promotion has succeeded. Repeat the exact input after promotion. It does not expose promotion through the forced SSH command.
+
+Exact head 58432d3386921f58452b5c348569a94a323acb91, [CI 50488166426](https://github.com/tometchy/GettingThingsMarkdown/actions/runs/50488166426), final 9/10 PASS. Native image import, HTTP/SMTP recovery, native preparation/checkpoint, gated UID binding, CAS and permit assertions succeeded; gate release returned success but first subsequent live renewal failed with live_renewal_host_account_live_git_read_failed. Local Git reproduces failure (exit 128) with a container-only core.worktree path and missing intermediate host directory. The pinned read-only Git invocation now sets explicit --work-tree=. while retaining the role UID/GID, cleared capabilities/groups, no network protocol and closed commands. Added real native privilege-drop preflight, local regression, synthetic note UID ownership and bounded startup diagnostics; full native running mount proof/E2EE transfer/live account read must still pass on the new exact head. No routing activation or stage-2 gate accepted.
