@@ -59,7 +59,7 @@ def dispatch(witness, data):
         require(data["alias"] is not None, "invalid_account_alias")
     if operation == "challenge" and "purpose" in data:
         expected = expected | {"purpose"}
-        require(data["purpose"] == "account_sync_checkpoint", "invalid_challenge_purpose")
+        require(data["purpose"] in ("account_sync_checkpoint","account_live_append"), "invalid_challenge_purpose")
     if operation == "plan-repair" and "targetLivePvcUid" in data:
         expected = expected | {"targetLivePvcUid"}
         require(data["targetLivePvcUid"] is not None, "invalid_live_repair_target")
@@ -141,7 +141,7 @@ def dispatch(witness, data):
                 "accountEnrollment": s.get("accountEnrollment"),
                 "challenge": s["challenge"], "writerFence": s.get("writerFence"),
                 "providerHandoff": s.get("providerHandoff"), "activationAllowed": False,
-                **{k:s[k] for k in ("accountCheckpoint","accountHandoff","accountHandoffClosed","accountAdmission","accountAdmissionConsumed") if k in s}}
+                **{k:s[k] for k in ("accountCheckpoint","accountHandoff","accountHandoffClosed","accountAdmission","accountAdmissionConsumed","accountLiveAnchor") if k in s}}
     if operation == "frozen-anchor-challenge":
         from frozen_anchor import challenge
         return challenge(witness,tenant)

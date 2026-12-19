@@ -68,6 +68,65 @@ class IntegrityTests(unittest.TestCase):
             integrity.stage_rebuild(str(self.repo), staged, self.expected)
         self.assertEqual(integrity.refs(self.repo), self.expected)
 
+    def test_pinned_live_append_full_scan_and_protected_refs(self):
+        import os
+        import sys
+        script=Path(integrity.__file__).resolve().read_text()
+        self.commit("new-note",b"new encrypted content")
+        self.git("gc","--prune=now")
+        expected_now=integrity.refs(self.repo)
+        # Native Sync persists a container-only worktree. The real host
+        # scanner uses a private read-only mount of the held FD so fsck can
+        # canonicalize an accessible path without exposing pool ancestors.
+        self.git("config","core.worktree","/nonexistent/gtmd/data/files")
+        fd=os.open(self.repo,os.O_RDONLY|os.O_DIRECTORY)
+        self.addCleanup(os.close,fd)
+        def pinned(previous):
+            return subprocess.run([sys.executable,"-B","-c",script,"scan-live-append","--timeout","20"],
+                    cwd=f"/proc/self/fd/{fd}",input=json.dumps(previous).encode(),stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,timeout=25)
+        result=pinned(self.expected)
+        self.assertEqual(result.returncode,0,result.stdout)
+        self.assertEqual(json.loads(result.stdout),expected_now)
+        self.assertNotEqual(json.loads(result.stdout)["refs/heads/main"],self.expected["refs/heads/main"])
+        protected={**self.expected,"refs/heads/gtm-tenant":"a"*40}
+        self.assertNotEqual(pinned(protected).returncode,0)
+        rollback={**self.expected,"refs/heads/main":self.expected["refs/heads/gtm-mail"]}
+        self.assertNotEqual(pinned(rollback).returncode,0)
+        self.flip(next((self.repo / "objects/pack").glob("*.idx")))
+        self.assertNotEqual(pinned(self.expected).returncode,0)
+
+    def test_live_vault_requires_exact_single_initial_ciphertext_commit(self):
+        import sys
+        script=Path(integrity.__file__).resolve().read_text()
+        # A separate synthetic empty root stands in for the actual enrolled
+        # genesis. Existing note/vault fixture refs are not product data.
+        empty=subprocess.check_output(
+            ["git","--git-dir",str(self.repo),"mktree"],input=b"").decode().strip()
+        genesis=subprocess.check_output(["git","--git-dir",str(self.repo),"commit-tree",empty],
+                                        input=b"fixture genesis\n").decode().strip()
+        self.git("update-ref","refs/heads/gtm-vault",genesis)
+        prior=integrity.refs(self.repo)
+        def make(blob):
+            oid=subprocess.check_output(["git","--git-dir",str(self.repo),"hash-object","-w","--stdin"],input=blob).decode().strip()
+            tree=subprocess.check_output(["git","--git-dir",str(self.repo),"mktree"],
+                                        input=("100644 blob "+oid+"\tvault.enc\n").encode()).decode().strip()
+            parent=self.git("rev-parse","gtm-vault")
+            head=subprocess.check_output(["git","--git-dir",str(self.repo),"commit-tree",tree,"-p",parent],
+                                        input=b"fixture vault\n").decode().strip()
+            self.git("update-ref","refs/heads/gtm-vault",head,parent)
+        def verify(previous):
+            return subprocess.run([sys.executable,"-B","-c",script,"scan-live-append"],cwd=self.repo,
+                    input=json.dumps(previous).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30)
+        body=b"GTMV\x01"+b"x"*136
+        make(body)
+        result=verify(prior)
+        self.assertEqual(result.returncode,0,result.stdout)
+        committed=json.loads(result.stdout)
+        make(b"GTMV\x01"+b"y"*136)
+        self.assertNotEqual(verify(committed).returncode,0)
+        self.assertNotEqual(verify(prior).returncode,0)
+
     def test_old_loose_blob_corruption_and_repair(self):
         good = self.root / "good.git"
         integrity.stage_rebuild(str(self.repo), good, self.expected)

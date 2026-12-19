@@ -24,6 +24,20 @@ MAX_CIPHER = 512 * 1024
 HASH = re.compile(r"[0-9a-f]{64}")
 
 
+def vault_ciphertext(value):
+    require(isinstance(value,str) and len(value)==188,"account_vault_invalid_ciphertext")
+    body=base64.b64decode(value,validate=True)
+    require(len(body)==141 and body.startswith(b"GTMV\x01") and base64.b64encode(body).decode()==value,
+            "account_vault_invalid_ciphertext")
+    return value
+
+
+def vault_entitled(account,now):
+    return (account["emailVerifiedUnix"] is not None
+            and ((account["trialUntilUnix"] or 0)>now or
+                 ((account["paidUntilUnix"] or 0)>now and account["stripeStatus"] in ("active","canceled"))))
+
+
 def validate_technical(value):
     # Closed schema: do not silently accept user keys, folder passwords,
     # arbitrary extension objects or plaintext account credentials.
@@ -257,8 +271,8 @@ def live_account_snapshot(state,public,tenant,alias,consumption_digest):
     manifest=refmap(state["refs"])
     watermark=account_watermark(state["accountWatermark"],public,tenant)
     require(anchor.get("schema")==1 and anchor.get("kind")=="generation" and anchor.get("tenant")==tenant
-            and anchor["generation"]==receipt["generation"] and digest(anchor)==receipt["anchorDigest"]
-            and anchor["refsDigest"]==receipt["refsDigest"]==digest(manifest)
+            and anchor["generation"]==state["generation"] and digest(anchor)==state["anchorDigest"]
+            and anchor["refsDigest"]==digest(manifest)
             and digest(state["accountWatermark"])==receipt["accountWatermarkDigest"]
             and digest(state["accountEnrollment"])==receipt["enrollmentDigest"]
             and state["trustDigest"]==receipt["trustDigest"] and watermark is not None,

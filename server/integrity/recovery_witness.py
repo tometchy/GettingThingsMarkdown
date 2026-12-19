@@ -64,6 +64,8 @@ def verify_scan_evidence(challenge, tenant, role, entry, envelope, now):
         fields.add("accountConfig")
     if challenge.get("purpose") == "account_sync_checkpoint":
         fields.update({"accountConfig", "syncCheckpoint"})
+    if challenge.get("purpose")=="account_live_append":
+        fields.update({"consumptionDigest","startupDigest","permit","runtimeId"})
     require(isinstance(data, dict) and set(data) == fields, "invalid_evidence_schema")
     require(data["schema"] == 1 and data["kind"] == "replica_scan" and data["tenant"] == tenant
             and data["role"] == role and data["cloud"] == entry["cloud"]
@@ -345,8 +347,20 @@ class Witness:
             # Exact account retries recover the original challenge; never
             # replace an active challenge or prolong the alias deadline.
             enrollment = s.get("accountEnrollment")
-            require(purpose in (None, "account_sync_checkpoint"), "invalid_challenge_purpose")
-            if purpose is not None:
+            require(purpose in (None, "account_sync_checkpoint", "account_live_append"), "invalid_challenge_purpose")
+            first_account=bool(enrollment is not None and (s.get("writerFence") or {}).get("epoch")==1
+                               and s["writerFence"]["phase"]=="open")
+            if first_account or purpose=="account_live_append":
+                from writer_fence import first_account_writer_state,live_append_challenge_matches
+                require(first_account and kind=="anchor" and purpose=="account_live_append"
+                        and alias is None and target_role is None and target_pvc is None,
+                        "account_live_append_challenge_required")
+                consumption=digest(s["accountAdmissionConsumed"])
+                first_account_writer_state(s,self.key,tenant,s["accountBootstrapAlias"],consumption,private=True)
+                if active is not None and active["expiresUnix"]>now:
+                    require(live_append_challenge_matches(s,active,consumption),"challenge_already_active")
+                    return sign(active,self.key)
+            if purpose == "account_sync_checkpoint":
                 allocation = (enrollment or {}).get("allocations", {}).get("sync", {})
                 require(kind == "anchor" and alias is not None and s["generation"] > 0
                         and s.get("writerFence") is None and allocation.get("schema") == 2
@@ -397,6 +411,8 @@ class Witness:
             else:
                 require(s.get("accountBootstrapAlias") is None or s.get("writerFence") is not None,
                         "account_pre_enrollment_requires_alias_challenge")
+            if purpose=="account_live_append":
+                challenge.update(purpose=purpose,consumptionDigest=consumption,expiresUnix=now+120)
             s["challenge"] = challenge
             return sign(challenge, self.key)
 
@@ -411,6 +427,51 @@ class Witness:
             a, b = self.evidence(s, "sync", sync), self.evidence(s, "history", history)
             require(a == b, "replicas_disagree")
             purpose = ch.get("purpose")
+            if purpose=="account_live_append":
+                from writer_fence import first_account_writer_state,live_append_challenge_matches
+                consumption=digest(s["accountAdmissionConsumed"])
+                first_account_writer_state(s,self.key,tenant,s["accountBootstrapAlias"],consumption,private=True)
+                require(live_append_challenge_matches(s,ch,consumption),"account_live_append_challenge_required")
+                from writer_fence import account_admission_consumed,PERMIT_TTL
+                receipt=account_admission_consumed(s,self.key,private=True)
+                now=self.now()
+                runtime_ids={}
+                for role,envelope in (("sync",sync),("history",history)):
+                    proof=envelope["payload"]
+                    permit=verify(proof["permit"],self.key,private=True)
+                    lease=s["writerFence"]["leases"].get(role)
+                    require(proof["consumptionDigest"]==consumption
+                            and proof["startupDigest"]==receipt["startupDigests"][role]
+                            and isinstance(proof["runtimeId"],str) and re.fullmatch(r"[a-f0-9]{64}",proof["runtimeId"])
+                            and isinstance(permit,dict) and set(permit)=={"schema","kind","tenant","role","epoch","identity","sequence","issuedUnix","expiresUnix"}
+                            and permit["schema"]==1 and permit["kind"]=="writer_permit" and permit["tenant"]==tenant
+                            and permit["role"]==role and permit["epoch"]==1 and permit["identity"]==receipt["writers"][role]
+                            and type(permit["sequence"]) is int and permit["sequence"]>0 and lease is not None
+                            and lease["sequence"]>=permit["sequence"]
+                            and type(permit["issuedUnix"]) is int and type(permit["expiresUnix"]) is int
+                            and 0<permit["expiresUnix"]-permit["issuedUnix"]<=PERMIT_TTL
+                            and permit["issuedUnix"]<=proof["verifiedUnix"]<=now<permit["expiresUnix"]-5,
+                            "account_live_append_proof_not_current")
+                    runtime_ids[role]=proof["runtimeId"]
+                require(len(set(runtime_ids.values()))==2,"account_live_append_proof_not_current")
+                old=s["refs"]
+                vault="refs/heads/gtm-vault"
+                prior_live=s.get("accountLiveAnchor")
+                previous_live=verify(prior_live,self.key,private=True) if prior_live else None
+                require(previous_live is None or previous_live["runtimeIds"]==runtime_ids,"account_live_append_proof_not_current")
+                vault_created=previous_live["vaultCreated"] if previous_live else False
+                require(not vault_created or a[vault]==old[vault],"account_live_append_vault_already_created")
+                vault_created=vault_created or a[vault]!=old[vault]
+                mutable={"refs/heads/main","refs/heads/gtm-vault","refs/heads/gtm-mail"}
+                require(set(a)==set(old) and all(a[k]==old[k] for k in set(old)-mutable),
+                        "account_live_append_protected_ref_changed")
+                # No generation churn on an empty scan, but clear this exact
+                # verified challenge in the existing watermarked CAS.
+                if a==old:
+                    s["challenge"]=None
+                    return s["anchor"]
+            elif (s.get("accountEnrollment") is not None and (s.get("writerFence") or {}).get("epoch")==1):
+                raise RecoveryError("account_live_append_challenge_required")
             if purpose in ("account_bootstrap", "account_pre_enrollment"):
                 from account_alias import status
                 reservation = status(self, ch["alias"])
@@ -477,6 +538,13 @@ class Witness:
                     "checkpointDigest":digest(sync["payload"]["syncCheckpoint"])},self.key)
             else:
                 s.pop("accountCheckpoint",None)
+            if purpose=="account_live_append":
+                from writer_fence import account_handoff_base
+                s["accountLiveAnchor"]=sign({"schema":1,"kind":"account_live_append_anchor",
+                    **account_handoff_base(s,self.key,private=True),"consumptionDigest":consumption,
+                    "tenantRef":a["refs/heads/gtm-tenant"],"vaultCreated":vault_created,"runtimeIds":runtime_ids,
+                    "proofsDigest":digest({"sync":sync,"history":history}),
+                    "activationAllowed":False},self.key)
             return s["anchor"]
 
     def start_repair(self, tenant, evidence):

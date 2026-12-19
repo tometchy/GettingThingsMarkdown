@@ -5,6 +5,33 @@ import importlib.util, os, pathlib, subprocess, tempfile, unittest
 SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "server/sync/mail-files.py"
 
 class GitMailWriterTests(unittest.TestCase):
+    def test_native_template_free_git_runtime_metadata(self):
+        # The real native bootstrap deliberately supplies no Git templates.
+        # Run the same worker script that previously failed before serving.
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            repo=root/"git"
+            work=root/"files"
+            work.mkdir()
+            subprocess.run(["git","init","--bare","--template=","--initial-branch=main",str(repo)],check=True,
+                           stdout=subprocess.DEVNULL)
+            self.assertFalse((repo/"info").exists())
+            env={**os.environ,"GIT_DIR":str(repo),"GIT_WORK_TREE":str(work)}
+            shell=["sh",str(SCRIPT.with_name("git-runtime-config.sh"))]
+            subprocess.run(shell,env=env,check=True)
+            exclude=repo/"info/exclude"
+            self.assertEqual(exclude.read_text().splitlines(),[".stfolder",".stversions/",".stignore",".syncthing.*"])
+            subprocess.run(shell,env=env,check=True)
+            self.assertEqual(list(work.iterdir()),[])
+            self.assertEqual(subprocess.check_output(["git","for-each-ref"],env=env),b"")
+            sentinel=root/"sentinel"
+            sentinel.write_text("unchanged")
+            exclude.unlink()
+            exclude.symlink_to(sentinel)
+            self.assertNotEqual(subprocess.run(shell,env=env).returncode,0)
+            self.assertEqual(sentinel.read_text(),"unchanged")
+            self.assertTrue(exclude.is_symlink())
+
     def test_store_retries_without_touching_notes(self):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)

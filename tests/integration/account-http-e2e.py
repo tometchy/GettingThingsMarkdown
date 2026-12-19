@@ -351,8 +351,10 @@ def http(p, path, expected, payload=None, token=None):
 
 
 def native_live_git_preflight():
-    """Exercise the real root-to-role privilege drop, before the long E2E."""
-    from account_host import live_git_read,pinned_live_repository
+    """Real root-to-role privilege drop and private mount before long E2E."""
+    import account_host
+    from unittest.mock import patch
+    from account_host import live_git_read,pinned_live_repository,scan_live_repository
     with tempfile.TemporaryDirectory(prefix="gtmd-live-git-preflight-",dir="/run") as tmp:
         base=Path(tmp)
         root=base/"volume"
@@ -360,23 +362,35 @@ def native_live_git_preflight():
         repo=root/"git"
         run("git","init","--bare","--template=","--initial-branch=main",repo)
         tree=run("git","--git-dir",repo,"mktree",data=b"").decode().strip()
+        first=run("git","--git-dir",repo,"-c","user.name=CI","-c","user.email=ci@example.invalid",
+                 "commit-tree",tree,data=b"synthetic genesis\n").decode().strip()
         head=run("git","--git-dir",repo,"-c","user.name=CI","-c","user.email=ci@example.invalid",
-                 "commit-tree",tree,data=b"synthetic role\n").decode().strip()
-        run("git","--git-dir",repo,"update-ref","refs/heads/gtm-tenant",head)
+                 "commit-tree",tree,"-p",first,data=b"synthetic role\n").decode().strip()
+        previous={"refs/heads/"+r:first for r in ("main","gtm-tenant","gtm-vault","gtm-mail")}
+        expected={**previous,"refs/heads/main":head}
+        for ref,oid in expected.items():
+            run("git","--git-dir",repo,"update-ref",ref,oid)
+        run("git","--git-dir",repo,"gc","--prune=now")
         run("git","--git-dir",repo,"config","core.bare","false")
         run("git","--git-dir",repo,"config","core.worktree",base/"absent"/"files")
         for path in (repo,*repo.rglob("*")):
             os.chown(path,1000,1000)
-        # Both ancestors remain root-only, exactly as with the private
-        # role-local pool. Only the pinned repository itself is accessible
-        # to Git running as UID/GID 1000, with no supplementary groups.
+        code=base/"code"
+        code.mkdir(mode=0o700)
+        shutil.copyfile(ROOT/"server/integrity/git_integrity.py",code/"git_integrity.py")
+        # Both ancestors remain root-only. The native scan temporarily
+        # obtains an accessible *read-only* path inside a private mount
+        # namespace; no role process can traverse this host pool.
         with pinned_live_repository(root,"sync") as fd:
-            assert live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").strip()==(
-                "refs/heads/gtm-tenant "+head).encode()
-            assert live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant").strip()==head.encode()
+            assert dict(line.split(" ") for line in live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").decode().splitlines())==expected
+            assert live_git_read(fd,"rev-parse","--verify","refs/heads/main").strip()==head.encode()
             assert b"synthetic role" in live_git_read(fd,"cat-file","-p",head)
+            assert not any(m["path"].startswith("/run/gtmd-live-read-") for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
+            with patch.object(account_host,"__file__",str(code/"account_host.py")):
+                assert scan_live_repository(fd,previous,15)==expected
+            assert not any(m["path"].startswith("/run/gtmd-live-read-") for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
         assert not (base/"absent").exists()
-    print("PASS: real UID/GID 1000 Git read from a pinned role directory with container-only worktree",flush=True)
+    print("PASS: real UID/GID 1000 pinned Git reads and complete append-only fsck in a private read-only mount namespace",flush=True)
 
 
 def native_history_preflight(image,root):
@@ -1427,7 +1441,7 @@ def main(endpoints):
             assert operation(start_args,start_confirm)==mounted
             for role in ROLES:
                 pod=obj("-n",tenant,"get","pod",role+"-0")
-                assert not pod["spec"].get("schedulingGates")
+                assert not pod["spec"].get("schedulingGates") and pod["spec"]["restartPolicy"]=="Never"
                 assert pod["metadata"]["uid"]==admitted["identities"][role]["podUid"]
                 assert pod["spec"]["nodeName"]==host_info[role][4]
             assert witness.status(tenant)["writerFence"]["writers"]==admitted["identities"]
@@ -1543,20 +1557,33 @@ with res:
                 assert time.monotonic()<deadline,"native integrity scanner has no successful scan"
                 time.sleep(2)
             print("PASS: real native role scanners published private successful integrity observations",flush=True)
-            # Mandatory vault onboarding precedes the synthetic first
-            # note. Test the existing ciphertext-only private worker, not
-            # the still-disabled public /api/vault or actual user keys.
+            # Public authenticated vault onboarding. The synthetic opaque
+            # envelope tests the real native transfer and full witness ACK,
+            # not actual client passphrase/key creation.
             worker=sync_ip+":8385"
             raw_vault=b"GTMV\x01"+secrets.token_bytes(136)
             envelope={"ciphertext":base64.b64encode(raw_vault).decode()}
-            private_worker(worker,"/vault",404,key=server_key)
+            token=updated["accessToken"]
+            http(a,"/api/vault",401)
             renew_hosts()
-            stored=json.loads(private_worker(worker,"/vault",200,key=server_key,body=envelope))
+            http(a,"/api/vault",404,token=token)
+            renew_hosts()
+            http(a,"/api/vault",400,{"ciphertext":"invalid"},token=token)
+            prior_vault=witness.status(tenant)
+            renew_hosts()
+            stored=http(a,"/api/vault",200,envelope,token=token)
             assert stored=={**envelope,"replicated":True}
-            assert json.loads(private_worker(worker,"/vault",200,key=server_key))==stored
-            assert json.loads(private_worker(worker,"/vault",200,key=server_key,body=envelope))==stored
-            private_worker(worker,"/vault",409,key=server_key,
-                body={"ciphertext":base64.b64encode(raw_vault[:-1]+bytes([raw_vault[-1]^1])).decode()})
+            vaulted=witness.status(tenant)
+            assert vaulted["generation"]==prior_vault["generation"]+1
+            assert verify(vaulted["accountLiveAnchor"],witness_pub)["vaultCreated"] is True
+            renew_hosts()
+            assert http(b,"/api/vault",200,token=token)==stored
+            renew_hosts()
+            assert http(b,"/api/vault",200,envelope,token=token)==stored
+            assert witness.status(tenant)["anchor"]==vaulted["anchor"]
+            renew_hosts()
+            http(a,"/api/vault",409,
+                {"ciphertext":base64.b64encode(raw_vault[:-1]+bytes([raw_vault[-1]^1])).decode()},token=token)
             for r in ROLES:
                 assert repo_cmd(r,"show","refs/heads/gtm-vault:vault.enc")==raw_vault
                 assert repo_cmd(r,"rev-parse","refs/heads/main").strip().decode()==final["refs"]["refs/heads/main"]
@@ -1576,7 +1603,7 @@ with res:
                 assert json.loads(repo_cmd(r,"show","refs/heads/gtm-mail:.gtmd/inbox/"+mail_id+".json"))==message
             usage=json.loads(private_worker(worker,"/usage",200,key=server_key))
             assert usage["quotaBytes"]==settings["quotaBytes"] and usage["freeBytes"]>usage["reserveBytes"]
-            print("PASS: native private ciphertext vault, exact retry/conflict, dual Git encrypted mail ACK and immutable quota observation",flush=True)
+            print("PASS: native authenticated public ciphertext vault with signed witness ACK, exact retry/conflict, dual Git encrypted mail ACK and immutable quota observation",flush=True)
             renew_hosts()
             for addr,key in ((client_addr,client_key),(server_addr,server_key)):
                 options=st(addr,key,"config/options")
@@ -1650,12 +1677,35 @@ with res:
             # Both original role hosts independently decrypt it from their
             # actual mounted running repository, without root Git.
             renew_hosts()
-            assert http(a,"/api/account",200,token=changed["accessToken"])==view
+            assert http(a,"/api/account",200,token=updated["accessToken"])==view
             renew_hosts()
-            assert http(b,"/api/auth/login",200,{**login,"password":new_password})["account"]==view
+            assert http(b,"/api/auth/login",200,{**login,"password":after_cancel_password})["account"]==view
             renew_hosts()
             http(a,"/api/auth/login",401,{**login,"password":password})
             print("PASS: live account login and read on both real APIs after encrypted main advances; account mutation and routing remain blocked",flush=True)
+            # Independently review and commit the exact FULL append-only
+            # refs of the actual running pair, including vault and inbox.
+            # The old consumption and strict startup identity stay immutable.
+            prior=witness.status(tenant)
+            anchor_args=[*project_args[:project_args.index("--prepare-writer-runtime-config")],"--anchor-live-append"]
+            append_input={"consumptionDigest":permit_input["consumptionDigest"],"expectedGeneration":prior["generation"],
+                          "expectedAnchorDigest":prior["anchorDigest"]}
+            assert operation(anchor_args,{**append_input,"expectedAnchorDigest":"0"*64})["state"]=="blocked"
+            renew_hosts()
+            appended=operation(anchor_args,append_input)
+            assert appended.get("state")=="account_live_anchor_verified",appended.get("reason")
+            after=witness.status(tenant)
+            assert after["generation"]==prior["generation"]+1 and after["anchor"]==appended["anchor"]
+            assert after["accountAdmissionConsumed"]==prior["accountAdmissionConsumed"]
+            assert after["accountWatermark"]==prior["accountWatermark"] and after["writerFence"]["writers"]==prior["writerFence"]["writers"]
+            for r in ROLES:
+                lines=repo_cmd(r,"for-each-ref","--format=%(refname) %(objectname)").decode().splitlines()
+                assert dict(line.split(" ") for line in lines)==after["refs"]
+            assert operation(anchor_args,append_input)["state"]=="account_live_anchor_already_advanced"
+            renew_hosts()
+            assert http(a,"/api/account",200,token=updated["accessToken"])==view
+            renew_hosts()
+            print("PASS: existing native dual append-only witness CAS advanced main/mail anchor preserving vault with same running writers, account watermark and live permits; public routing remains disabled",flush=True)
 
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
@@ -1676,7 +1726,7 @@ with res:
                             v=container.get("state",{}).get(state,{})
                             if v.get("reason") in ("ContainerCreating","CrashLoopBackOff","ImagePullBackOff",
                                     "ErrImagePull","CreateContainerConfigError","Error","Completed","OOMKilled"):
-                                print("native writer:",role,state,v["reason"],flush=True)
+                                print("native writer:",role,state,v["reason"],v.get("exitCode"),flush=True)
                     for extra in ((),("--previous",)):
                         raw=k("-n",tenant,"logs",role+"-0",*extra,check=False).decode(errors="replace")
                         for line in raw.splitlines():
@@ -1688,9 +1738,11 @@ with res:
                                 continue
                             if not isinstance(event,dict):
                                 continue
+                            if event.get("state") in ("startup_preflight_verified","history_startup_preflight_verified"):
+                                print("native writer:",role,event["state"],flush=True)
                             reason=event.get("reason")
                             kind=event.get("event")
-                            if (kind in ("gtmd_sync_startup","gtmd_history_startup","gtmd_writer_guard")
+                            if (kind in ("gtmd_sync_startup","gtmd_history_startup","gtmd_writer_guard","gtmd_sync_entrypoint")
                                     and isinstance(reason,str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,100}",reason)):
                                 print("native writer:",role,kind,reason,flush=True)
                 except (RuntimeError,ValueError,TypeError,KeyError,subprocess.TimeoutExpired):

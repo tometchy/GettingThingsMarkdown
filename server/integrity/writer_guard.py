@@ -99,6 +99,9 @@ def supervise(guard, permit, command, poll=1, require_pid1=True):
         child = subprocess.Popen(command,start_new_session=True)
         while not stop:
             if child.poll() is not None:
+                if child.returncode != 0:
+                    print(json.dumps({"event":"gtmd_writer_guard","state":"fenced",
+                        "reason":"writer_child_exit","exitCode":child.returncode}),flush=True)
                 return child.returncode
             guard.check(decode(read(permit)))
             time.sleep(min(poll,max(0,guard.deadline-guard.mono())))

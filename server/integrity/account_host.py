@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import json
 import select
+import signal
 import shutil
 import threading
 import os
@@ -110,6 +111,10 @@ def account_runtime_view(cri,tenant,role,ids,phase):
                     and labels.get("io.kubernetes.pod.name")==role+"-0"
                     and c["state"] in ("CONTAINER_CREATED","CONTAINER_RUNNING","CONTAINER_EXITED"),
                     "account_live_runtime_identity_mismatch")
+            # The signed first admitted Pod has restartPolicy Never.
+            # An exited original task is not still waiting for a scheduler;
+            # do not renew it, mask a dead writer or admit a replacement.
+            require(c["state"]!="CONTAINER_EXITED","account_live_writer_terminated")
             if c["state"]=="CONTAINER_RUNNING":
                 require(sandboxes[sid]["state"]=="SANDBOX_READY","account_live_runtime_identity_mismatch")
                 running.append(cid)
@@ -496,7 +501,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live"), gated_plan=gated_plan,released=released)
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create"), gated_plan=gated_plan,released=released)
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -820,6 +825,143 @@ def live_git_read(repo_fd,*args):
 
 
 
+def scan_live_repository(repo_fd,previous,seconds):
+    """Existing full scanner in a private, read-only mount namespace.
+
+    Git fsck canonicalizes its object directory even in bare/common-dir
+    mode. Do not grant the role access through protected pool ancestors or
+    run root Git. A temporary non-propagating bind of the held FD provides
+    an accessible path only to this one unprivileged scanner process.
+    """
+    from recovery_witness import refmap
+    require(type(seconds) is int and 0<seconds<=25,"account_live_append_scan_timeout")
+    scanner=read(host_file(str(Path(__file__).resolve().with_name("git_integrity.py")))).decode("utf-8")
+    script="import resource\nresource.setrlimit(resource.RLIMIT_AS,(384*1024*1024,384*1024*1024))\n"+scanner
+    # No shell, no request-controlled path, no new data copy. The FD is
+    # closed before exec and both the source and child bind are verified.
+    bootstrap="""import os,subprocess,sys
+fd,target,seconds,script=int(sys.argv[1]),sys.argv[2],sys.argv[3],sys.argv[4]
+source='/proc/self/fd/'+str(fd)
+expected=os.fstat(fd)
+subprocess.run(['/usr/bin/mount','--no-canonicalize','--bind',source,target],pass_fds=(fd,),check=True)
+subprocess.run(['/usr/bin/mount','--no-canonicalize','-o','remount,bind,ro,nosuid,nodev,noexec',target],check=True)
+actual=os.stat(target)
+if (actual.st_dev,actual.st_ino)!=(expected.st_dev,expected.st_ino) or not os.statvfs(target).f_flag & os.ST_RDONLY:
+    raise SystemExit(1)
+os.chdir(target)
+os.close(fd)
+cmd=['/usr/bin/setpriv','--reuid=1000','--regid=1000','--clear-groups','--no-new-privs',
+     '--inh-caps=-all','--ambient-caps=-all','--bounding-set=-all',
+     '/usr/bin/python3','-I','-B','-c',script,'scan-live-append','--timeout',seconds]
+os.execv(cmd[0],cmd)
+"""
+    env={"PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":"/nonexistent"}
+    tmp=Path(tempfile.mkdtemp(prefix="gtmd-live-read-",dir="/run"))
+    target=tmp/"repo"
+    try:
+        tmp.chmod(0o755)
+        target.mkdir(mode=0o755)
+        cmd=["/usr/bin/unshare","--mount","--propagation","private","/usr/bin/python3","-I","-B","-c",bootstrap,
+             str(repo_fd),str(target),str(seconds),script]
+        with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              pass_fds=(repo_fd,),env=env,start_new_session=True) as proc:
+            try:
+                raw,_=proc.communicate(canonical(previous),timeout=seconds+3)
+            except subprocess.TimeoutExpired as exc:
+                os.killpg(proc.pid,signal.SIGKILL)
+                proc.wait()
+                raise RecoveryError("account_live_append_scan_timeout") from exc
+            require(proc.returncode==0 and len(raw)<=MAX,"account_live_append_scan_failed")
+    finally:
+        # NEVER recursively clean this directory. If a propagation bug
+        # left a mount here, leave it intact and fail closed for the host
+        # operator. rmdir cannot unlink a live mounted repository tree.
+        try:
+            require(not os.path.ismount(target),"account_live_append_scan_mount_leaked")
+            target.rmdir()
+            tmp.rmdir()
+        except OSError as exc:
+            raise RecoveryError("account_live_append_scan_mount_leaked") from exc
+    return refmap(decode(raw))
+
+
+VAULT_REF="refs/heads/gtm-vault"
+
+
+from tenant_config import vault_ciphertext, vault_entitled
+
+
+def read_anchored_vault(repo,manifest,created):
+    def head():
+        require(live_git_read(repo,"symbolic-ref","-q",VAULT_REF)==b"","account_vault_ref_changed")
+        return live_git_read(repo,"rev-parse","--verify",VAULT_REF).decode().strip()
+    oid=head()
+    require(oid==manifest[VAULT_REF],"account_vault_ref_changed")
+    tree=live_git_read(repo,"ls-tree","-r",oid)
+    if not created:
+        require(not tree,"account_vault_ref_changed")
+        body=None
+    else:
+        fields=tree.rstrip(b"\n").split(b" ",2)
+        require(len(fields)==3 and fields[:2]==[b"100644",b"blob"] and fields[2].endswith(b"\tvault.enc")
+                and re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}",fields[2].split(b"\t")[0]),"account_vault_ref_changed")
+        blob=fields[2].split(b"\t")[0].decode()
+        require(tree==b"100644 blob "+blob.encode()+b"\tvault.enc\n","account_vault_ref_changed")
+        require(live_git_read(repo,"cat-file","-s",blob).strip()==b"141","account_vault_ref_changed")
+        body=vault_ciphertext(base64.b64encode(live_git_read(repo,"cat-file","blob",blob)).decode())
+    require(head()==oid,"account_vault_ref_changed")
+    return {"head":oid,"ciphertext":body}
+
+
+def private_vault_create(cri,task,key,ciphertext,verify_running):
+    """Only the original local Sync task's loopback vault API. No Pod exec,
+    public network access, generic REST proxy, secret arguments or root Git."""
+    first=decode(cri.run("inspect","-o","json",task))
+    pid=first["info"]["pid"]
+    require(first["status"]["id"]==task and first["status"]["state"]=="CONTAINER_RUNNING"
+            and type(pid) is int and pid>1,"account_live_runtime_changed")
+    path=cri.proc_root/str(pid)/"ns/net"
+    fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC)
+    try:
+        permit,observed=verify_running()
+        require(observed==task and decode(cri.run("inspect","-o","json",task))["info"]["pid"]==pid
+                and path.stat().st_ino==os.fstat(fd).st_ino,"account_live_runtime_changed")
+        require(permit["payload"]["expiresUnix"]>time.time()+15,"account_vault_lease_expiring")
+        script="""import json,os,sys,urllib.request,urllib.error
+try: os.close(int(sys.argv[1]))
+except OSError: pass
+request=json.load(sys.stdin)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs): return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+r=urllib.request.Request('http://127.0.0.1:8385/vault',data=json.dumps({'ciphertext':request['ciphertext']}).encode(),
+ headers={'X-API-Key':request['key'],'Content-Type':'application/json'})
+try:
+    response=opener.open(r,timeout=10)
+except urllib.error.HTTPError as ex:
+    response=ex
+with response:
+    body=response.read(1025)
+    if len(body)>1024: raise ValueError('oversized response')
+    print(json.dumps({'status':response.status,'body':json.loads(body) if response.status==200 else None}))
+"""
+        cmd=["/usr/bin/nsenter","--net=/proc/self/fd/"+str(fd),"/usr/bin/setpriv","--reuid=1000","--regid=1000",
+             "--clear-groups","--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all",
+             "/usr/bin/python3","-I","-B","-c",script,str(fd)]
+        p=subprocess.run(cmd,input=canonical({"key":key,"ciphertext":ciphertext}),stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL,pass_fds=(fd,),timeout=12,env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+        require(p.returncode==0 and len(p.stdout)<=2048,"account_vault_worker_unavailable")
+        value=decode(p.stdout)
+        require(set(value)=={"status","body"},"account_vault_worker_unavailable")
+        if value["status"]==409:
+            require(value["body"] is None,"account_vault_worker_unavailable")
+            return {"state":"conflict"}
+        require(value=={"status":200,"body":{"ciphertext":ciphertext,"replicated":True}},"account_vault_worker_unavailable")
+        return {"state":"replicated"}
+    finally:
+        os.close(fd)
+
+
 def read_live_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
                    config_public,public,plan,*,clock=time.time):
     """Read the already committed account from the exact running role.
@@ -868,16 +1010,56 @@ def read_live_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
             verify_account_runtime(cri,task,ids[role],role,expected,directory)
             permit=decode(read(trusted_file(directory/"permit.json")))
             Guard(tenant,role,ids[role],public,wall=clock).check(permit)
-            require(enrolled()["writerFence"]["leases"][role]["envelope"]==permit,
+            current=enrolled()
+            require(current["writerFence"]["leases"][role]["envelope"]==permit,
                     "account_live_permit_changed")
+            if current.get("accountLiveAnchor") is not None:
+                live=verify(current["accountLiveAnchor"],public)
+                require(live["runtimeIds"][role]==task,"account_live_runtime_changed")
             require(snapshot()==anchored,"account_live_snapshot_changed")
-        verify_running()
+            return permit,task
+        permit,task=verify_running()
         root=Path(volumes[role+"-data"]["mount"])
         with pinned_live_repository(root,role) as repo:
             value=load_live_account(repo,snapshot,tenant,config_public,age,live_git_read)
-        require(value["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
-                "bootstrap_enrolled_recipients_mismatch")
-        verify_running()
+            require(value["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+                    "bootstrap_enrolled_recipients_mismatch")
+            if request["action"] in ("handoff-vault-read","handoff-vault-create"):
+                require(type(request["expectedVersion"]) is int and value["version"]==request["expectedVersion"]
+                        and digest(value)==request["previousDigest"] and value["account"]["emailVerifiedUnix"] is not None,
+                        "account_vault_account_changed")
+                state=enrolled()
+                created=verify(state["accountLiveAnchor"],public)["vaultCreated"] if state.get("accountLiveAnchor") else False
+                if request["action"]=="handoff-vault-read":
+                    vault=read_anchored_vault(repo,state["refs"],created)
+                else:
+                    require(role=="sync" and not created and vault_entitled(value["account"],clock()),"account_vault_not_authorized")
+                    from sync_checkpoint import read_bound_checkpoint,initial_identity,initial_runtime_credentials
+                    ciphertext=vault_ciphertext(request["ciphertext"])
+                    initial=verify(record["anchor"],public)
+                    version=record["checkpoint"]["engineVersion"]
+                    payload=read_bound_checkpoint(repo,initial,record["refs"],tenant,version,age,git_read=live_git_read)
+                    summary,xml=initial_identity(payload,version)
+                    require(digest(summary)==receipt["checkpointDigest"] and summary["identitySha256"]==record["identitySha256"],
+                            "account_vault_account_changed")
+                    credentials=initial_runtime_credentials(xml,value["technical"])
+                    require(digest(credentials)==plan["runtimeCredentialsDigest"],"account_runtime_credentials_mismatch")
+                    vault=private_vault_create(cri,task,credentials["api-key"],ciphertext,verify_running)
+            if request["action"]=="handoff-live-scan":
+                ch=verify(request["challenge"],public)
+                seconds=min(25,int(ch["expiresUnix"]-clock()-5),int(permit["payload"]["expiresUnix"]-clock()-10))
+                require(seconds>0,"account_live_append_scan_timeout")
+                manifest=scan_live_repository(repo,ch["previousRefs"],seconds)
+        final_permit,final_task=verify_running()
+        require(final_task==task,"account_live_runtime_changed")
+        if request["action"] in ("handoff-vault-read","handoff-vault-create"):
+            return vault
+        if request["action"]=="handoff-live-scan":
+            require(ch["issuedUnix"]<=clock()<ch["expiresUnix"],"account_live_append_challenge_required")
+            return sign({"schema":1,"kind":"replica_scan","tenant":tenant,"role":role,
+                "cloud":roles[role]["cloud"],"challengeDigest":digest(ch),"refs":manifest,
+                "verifiedUnix":int(clock()),"appendOnlyVerified":True,
+                "consumptionDigest":request["consumptionDigest"],"startupDigest":digest(record),"permit":final_permit,"runtimeId":final_task},replica)
         return value
 
 
@@ -1058,9 +1240,18 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
 
 def initial_permit_plan(state,public,request):
     from writer_fence import first_account_writer_state
-    require(set(request)=={"tenant","alias","action","consumptionDigest"}
-            and request["action"] in ("handoff-permit","handoff-renew","read-live"),
+    fields={"tenant","alias","action","consumptionDigest"}
+    if request.get("action")=="handoff-live-scan": fields.add("challenge")
+    if request.get("action") in ("handoff-vault-read","handoff-vault-create"):
+        fields.update({"expectedVersion","previousDigest"})
+    if request.get("action")=="handoff-vault-create": fields.add("ciphertext")
+    require(set(request)==fields and request["action"] in ("handoff-permit","handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create"),
             "invalid_account_initial_permit_request")
+    if request["action"]=="handoff-live-scan":
+        from writer_fence import live_append_challenge_matches
+        ch=verify(request["challenge"],public)
+        require(ch==state["challenge"] and live_append_challenge_matches(state,ch,request["consumptionDigest"]),
+                "account_live_append_challenge_required")
     return first_account_writer_state(state,public,request["tenant"],request["alias"],
                                       request["consumptionDigest"])["plan"]
 
@@ -1113,7 +1304,12 @@ def publish_initial_permit(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
             running=account_runtime_view(cri,tenant,role,ids[role],phases[role]) if released else None
             if running is not None:
                 verify_account_runtime(cri,running,ids[role],role,record["mounts"],directory)
+                current=enrolled()
+                if current.get("accountLiveAnchor") is not None:
+                    require(verify(current["accountLiveAnchor"],public)["runtimeIds"][role]==running,
+                            "account_live_runtime_changed")
             else:
+                require(enrolled()["generation"]==receipt["generation"],"account_initial_startup_record_changed")
                 # A non-running writer can only start from the original
                 # anchored refs; strict in-container preflight checks the
                 # rest of the stopped native state before starting services.
@@ -1743,7 +1939,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1785,7 +1981,7 @@ def main():
                 print(json.dumps(result,separators=(",",":")))
                 return 0
             gated_plan=None
-            if request and request.get("action") in ("handoff-startup","handoff-permit","handoff-renew","read-live"):
+            if request and request.get("action") in ("handoff-startup","handoff-permit","handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create"):
                 # Authenticate the reservation before any exception to the
                 # empty API namespace guard. The host still requires empty CRI.
                 from writer_fence import account_admission_reservation
@@ -1800,13 +1996,13 @@ def main():
                 else:
                     gated_plan=initial_permit_plan(state,public,request)
             cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine,
-                            gated_plan=gated_plan,released=request.get("action") in ("handoff-renew","read-live")) if request else decode(read(a.host_inventory))
+                            gated_plan=gated_plan,released=request.get("action") in ("handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create")) if request else decode(read(a.host_inventory))
             host_paths_outside_volumes(cfg,paths,key_root if request else None)
             if request:
-                if request.get("action") not in ("handoff-renew","read-live"):
+                if request.get("action") not in ("handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create"):
                     runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1822,7 +2018,7 @@ def main():
                             recovery_identity=a.recovery_identity)
                         print(json.dumps({"state":result,"activationAllowed":False}))
                         return 0
-                    if request["action"]=="read-live":
+                    if request["action"] in ("read-live","handoff-live-scan","handoff-vault-read","handoff-vault-create"):
                         record=read_live_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
                             transport["configPublic"],transport["witnessPublic"],gated_plan)
                         print(json.dumps(record,separators=(",",":")),flush=True)

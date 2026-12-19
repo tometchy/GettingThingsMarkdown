@@ -217,7 +217,7 @@ def workload(tenant,role,settings,hostname,node_uid,pvc_uids):
        "securityContext":{"allowPrivilegeEscalation":False,"privileged":False,"capabilities":{"drop":["ALL"]}}}
     # Explicit native API defaults keep PodTemplate and Pod admission
     # identical. Any additional mutating admission defaults fail closed.
-    spec={"containers":[c],"volumes":volumes,"restartPolicy":"Always","terminationGracePeriodSeconds":30,
+    spec={"containers":[c],"volumes":volumes,"restartPolicy":"Never","terminationGracePeriodSeconds":30,
           "dnsPolicy":"ClusterFirst","nodeSelector":{"kubernetes.io/hostname":hostname},
           "serviceAccountName":"default","serviceAccount":"default","automountServiceAccountToken":False,
           "schedulerName":"default-scheduler","priority":0,"preemptionPolicy":"PreemptLowerPriority",

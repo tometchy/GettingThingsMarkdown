@@ -98,23 +98,23 @@ def read_at_anchor(repo, anchor, manifest, tenant, version, age_key):
     return payload
 
 
-def read_bound_checkpoint(repo, anchor, manifest, tenant, version, age_key):
+def read_bound_checkpoint(repo, anchor, manifest, tenant, version, age_key, *, git_read=git):
     # Also used before the receiving role's ref CAS; the objects are already
     # fetched but the previous generation remains published.
     require(anchor.get("tenant")==tenant and anchor.get("refsDigest")==digest(manifest),
             "checkpoint_anchor_manifest_mismatch")
     obj = manifest[TENANT]+":"+BLOB
-    require(git(repo,"cat-file","-t",obj).strip()==b"blob","checkpoint_not_blob")
-    size = int(git(repo,"cat-file","-s",obj))
+    require(git_read(repo,"cat-file","-t",obj).strip()==b"blob","checkpoint_not_blob")
+    size = int(git_read(repo,"cat-file","-s",obj))
     require(0<size<=MAX_ENVELOPE,"checkpoint_ciphertext_size")
-    encrypted = git(repo,"cat-file","blob",obj)
+    encrypted = git_read(repo,"cat-file","blob",obj)
     require(len(encrypted)==size,"checkpoint_ciphertext_size")
     raw = command(["age","-d","-i",str(age_key)],data=encrypted)
     header_raw, sep, payload = raw.partition(b"\n")
     require(sep and len(header_raw)<=8192 and 0<len(payload)<=MAX_PAYLOAD,
             "checkpoint_invalid_envelope")
     header = decode(header_raw)
-    parents = git(repo,"rev-list","--parents","-n","1",manifest[TENANT]).decode().split()
+    parents = git_read(repo,"rev-list","--parents","-n","1",manifest[TENANT]).decode().split()
     require(len(parents)==2,"checkpoint_requires_single_parent")
     expected = {"schema":1,"kind":"native_sync_checkpoint","tenant":tenant,
                 "generation":anchor["generation"],"previousAnchor":anchor["previousDigest"],

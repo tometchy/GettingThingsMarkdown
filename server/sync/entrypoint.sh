@@ -1,17 +1,23 @@
 #!/bin/sh
 set -eu
+# Fixed phase-only diagnostics; never print credentials, paths or arbitrary
+# child command lines. The guard still supervises and fences PID1.
+phase=environment
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then printf "{\"event\":\"gtmd_sync_entrypoint\",\"state\":\"blocked\",\"reason\":\"sync_entrypoint_%s\",\"exitCode\":%d}\n" "$phase" "$rc" >&2; fi' EXIT
 : "${GTM_SYNCTHING_API_KEY:?Missing Syncthing API key}"
 : "${GTM_GIT_URL:?Missing Git HTTPS destination}"
 : "${GTM_GIT_PASSWORD:?Missing Git writer password}"
 # Required mode runs only under the existing PID1 permit supervisor.
 # Verify all restored paths, original identity and exact anchored tree
 # BEFORE mkdir, config changes, bootstrap commits or starting any worker.
+phase=preflight
 if [ "${GTM_WRITER_FENCE_MODE:-development}" = "required" ]; then
   python3 /usr/local/bin/sync_startup.py
 else
   mkdir -p /data/files /data/git /data/syncthing
 fi
 
+phase=identity
 # This config, including cert.pem and key.pem, lives on a persistent PVC.
 # Syncthing must never generate a new Device ID on container restart.
 if [ ! -f /data/syncthing/config.xml ]; then
@@ -20,6 +26,7 @@ if [ ! -f /data/syncthing/config.xml ]; then
   syncthing generate --home=/data/syncthing
 fi
 
+phase=git_metadata
 export GIT_DIR=/data/git
 export GIT_WORK_TREE=/data/files
 if [ ! -f /data/git/HEAD ]; then
@@ -31,6 +38,9 @@ fi
 git config --local core.bare false
 git config --local core.worktree /data/files
 git config --local user.name 'GettingThingsMarkdown encrypted archive'
+phase=git_exclude
+/bin/sh /usr/local/bin/git-runtime-config.sh
+phase=git_metadata
 if [ "${GTM_GIT_LFS_ENABLED:-false}" = "true" ]; then
   # Git attributes remain outside the Syncthing directory so no clear-text
   # infrastructure metadata enters the folder sent to the encrypted device.
@@ -47,13 +57,21 @@ if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
   [ "${GTM_WRITER_FENCE_MODE:-development}" != "required" ] || exit 1
   git commit -q --allow-empty -m 'Initialize encrypted archive'
 fi
-# Git's exclusion metadata lives outside the Syncthing folder.
-printf '%s\n' '.stfolder' '.stversions/' '.stignore' '.syncthing.*' > /data/git/info/exclude
+phase=git_remote
 if git remote get-url origin >/dev/null 2>&1; then
   git remote set-url origin "$GTM_GIT_URL"
 else
   git remote add origin "$GTM_GIT_URL"
 fi
+if [ "${GTM_WRITER_FENCE_MODE:-development}" = "required" ]; then
+  # Push only the exact protected branch refs. Git's default fetch mapping
+  # would otherwise create local refs/remotes/origin/* on each push, which
+  # do not exist on History and invalidate the complete dual manifest.
+  # There are no tracking refs at initial strict startup. Never delete or
+  # rewrite a pre-existing ref to make a later integrity scan succeed.
+  git config --unset-all remote.origin.fetch || [ "$?" -eq 5 ]
+fi
+phase=workers
 /usr/local/bin/commit-loop.sh &
 # The required initial-account layout has a protected data root and a
 # role-local writable sibling for runtime metadata. Legacy layout stays
@@ -78,5 +96,10 @@ if [ -n "${GTM_RECOVERY_AGE_RECIPIENT:-}" ]; then
 fi
 # The administrative REST API is reachable only over a private cluster Service
 # restricted by NetworkPolicy. It is not exposed through public ingress.
+phase=syncthing
+if [ "${GTM_WRITER_FENCE_MODE:-development}" = "required" ]; then
+  exec syncthing serve --home=/data/syncthing --no-browser --no-restart --no-upgrade --no-port-probing \
+    --gui-address=0.0.0.0:8384 --gui-apikey="$GTM_SYNCTHING_API_KEY"
+fi
 exec syncthing serve --home=/data/syncthing --no-browser \
   --gui-address=0.0.0.0:8384 --gui-apikey="$GTM_SYNCTHING_API_KEY"

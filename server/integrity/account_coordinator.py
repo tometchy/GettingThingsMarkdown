@@ -82,9 +82,12 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_live_identity_mismatch account_live_runtime_identity_mismatch account_live_runtime_changed
     account_live_runtime_mount_mismatch account_live_runtime_trust_mismatch account_live_mount_missing
     account_scheduled_node_mismatch account_live_mount_requires_enrollment account_live_plan_required
-    account_live_writer_not_running account_live_permit_changed account_live_snapshot_changed
+    account_live_writer_not_running account_live_writer_terminated account_live_permit_changed account_live_snapshot_changed
     account_live_snapshot_mismatch account_live_config_ref_changed account_live_config_symbolic_ref
     account_live_repository_path_mismatch account_live_git_read_only account_live_git_read_failed
+    account_live_append_challenge_required account_live_append_scan_timeout account_live_append_scan_failed account_live_append_scan_mount_leaked
+    account_vault_invalid_ciphertext account_vault_ref_changed account_vault_account_changed account_vault_not_authorized
+    account_vault_worker_unavailable account_vault_lease_expiring
     writer_permit_expired_or_invalid writer_permit_identity_mismatch returned_permit_identity_mismatch
     invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
     invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
@@ -735,19 +738,14 @@ def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_
                            *,clock=time.time,receive=call_host_request,released=False):
     """Paired first-epoch permits published on role hosts; no route change."""
     from account_workload import paired_workloads
-    from writer_fence import account_admission_consumed,account_admission_plan
+    from writer_fence import first_account_writer_state
     from tenant_config import bootstrap_trust
     from writer_guard import Guard
     def current():
         state=coordinator.call({"action":"status","tenant":tenant})
-        receipt=account_admission_consumed(state,public)
-        f=state["writerFence"]
-        require(receipt["alias"]==alias and digest(state["accountAdmissionConsumed"])==consumption_digest
-                and digest(account_admission_plan(state,receipt["plan"]))==receipt["planDigest"]
-                and receipt["generation"]==state["generation"] and receipt["anchorDigest"]==state["anchorDigest"]
-                and f["epoch"]==1 and f["phase"]=="open" and f["writers"]==receipt["writers"]
-                and state["challenge"] is None and state["repair"] is None and state.get("providerHandoff") is None
-                and paired_workloads(kube,tenant,receipt["plan"],released=released)[0]==f["writers"],
+        receipt=first_account_writer_state(state,public,tenant,alias,consumption_digest)
+        require((released or state["generation"]==receipt["generation"])
+                and paired_workloads(kube,tenant,receipt["plan"],released=released)[0]==receipt["writers"],
                 "account_initial_permit_not_current")
         return state,receipt
     state,receipt=current()
@@ -785,6 +783,142 @@ def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_
                 and lease["expiresUnix"]>clock()+10,"account_initial_permit_publication_uncertain")
     return {"state":"account_initial_permits_published","tenant":tenant,
             "consumptionDigest":consumption_digest,"proofs":proofs,"activationAllowed":False}
+
+
+def anchor_live_append(kube,alias_client,coordinator,cfg,tenant,alias,public,consumption_digest,
+                       expected_generation,expected_anchor,*,clock=time.time,receive=call_host_request):
+    """Use the existing full independent replica evidence and anchor CAS.
+
+    This is only append-only data while the original native pair is live.
+    No account/config update, route activation, deletion, or restart authority.
+    """
+    from writer_fence import first_account_writer_state,live_append_challenge_matches
+    from account_workload import paired_workloads
+    from recovery_witness import verify_scan_evidence
+    from tenant_config import bootstrap_trust
+    require(type(expected_generation) is int and expected_generation>0 and isinstance(expected_anchor,str)
+            and re.fullmatch(r"[a-f0-9]{64}",expected_anchor),"account_live_append_generation_conflict")
+    def current():
+        s=coordinator.call({"action":"status","tenant":tenant})
+        receipt=first_account_writer_state(s,public,tenant,alias,consumption_digest)
+        pair,phases=paired_workloads(kube,tenant,receipt["plan"],released=True)
+        require(pair==receipt["writers"] and all(v=="scheduled" for v in phases.values()),
+                "account_live_identity_mismatch")
+        return s,receipt
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    state,receipt=current()
+    if state["generation"]==expected_generation+1:
+        anchor=verify(state["anchor"],public)
+        require(anchor["previousDigest"]==expected_anchor and state.get("accountLiveAnchor") is not None,
+                "account_live_append_generation_conflict")
+        return {"state":"account_live_anchor_already_advanced","tenant":tenant,"anchor":state["anchor"],
+                "activationAllowed":False}
+    require(state["generation"]==expected_generation and state["anchorDigest"]==expected_anchor,
+            "account_live_append_generation_conflict")
+    # The independent local renewal path stays valid during this specific
+    # signed challenge. Refresh the pair before the bounded scans; never
+    # extend a lease locally or hold the witness CAS open during I/O.
+    publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,
+                          clock=clock,receive=receive,released=True)
+    challenge=coordinator.call({"action":"challenge","tenant":tenant,"kind":"anchor",
+                               "targetRole":None,"targetPvcUid":None,"purpose":"account_live_append"})
+    ch=verify(challenge,public)
+    state,confirmed=current()
+    require(confirmed==receipt and ch==state["challenge"] and live_append_challenge_matches(state,ch,consumption_digest)
+            and ch["generation"]==expected_generation and ch["anchorDigest"]==expected_anchor,
+            "account_live_append_challenge_required")
+    hosts=enrolled_hosts(state,cfg)
+    trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
+    request={"tenant":tenant,"alias":alias,"action":"handoff-live-scan","consumptionDigest":consumption_digest,
+             "challenge":challenge}
+    # Independent host scans must overlap the same short lease window.
+    # No concurrent witness writes; both results are checked before one CAS.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending={r:pool.submit(receive,hosts[r],request) for r in ROLES}
+        proofs={r:pending[r].result() for r in ROLES}
+    refs_by_role={r:verify_scan_evidence(ch,tenant,r,trust[r],proofs[r],int(clock())) for r in ROLES}
+    require(refs_by_role["sync"]==refs_by_role["history"],"replicas_disagree")
+    before,confirmed=current()
+    require(confirmed==receipt and before["challenge"]==ch and before["anchorDigest"]==expected_anchor,
+            "account_live_append_challenge_required")
+    result=coordinator.call({"action":"anchor","tenant":tenant,**proofs})
+    after,confirmed=current()
+    anchor=verify(result,public)
+    require(confirmed==receipt and after["anchor"]==result and after["challenge"] is None
+            and after["refs"]==refs_by_role["sync"] and anchor["refsDigest"]==digest(after["refs"])
+            and ((after["generation"]==expected_generation and after["anchorDigest"]==expected_anchor)
+                 or (after["generation"]==expected_generation+1 and anchor["previousDigest"]==expected_anchor)),
+            "account_live_append_ack_uncertain")
+    reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+    return {"state":"account_live_anchor_verified","tenant":tenant,"anchor":result,"activationAllowed":False}
+
+
+def account_vault(kube,alias_client,coordinator,cfg,tenant,alias,public,record,ciphertext=None,
+                  *,clock=time.time,receive=call_host_request):
+    """Only acknowledge a vault committed to both original native writers
+    and the signed full-manifest witness. A lost ACK never allows overwrite.
+    No general worker proxy or route activation."""
+    from tenant_config import live_account_snapshot,vault_ciphertext,vault_entitled
+    if ciphertext is not None:
+        vault_ciphertext(ciphertext)
+        if not vault_entitled(record["account"],clock()):
+            return {"state":"vault_forbidden"}
+    if record["account"]["emailVerifiedUnix"] is None:
+        return {"state":"vault_forbidden"}
+    state=coordinator.call({"action":"status","tenant":tenant})
+    if state.get("writerFence") is None:
+        return {"state":"vault_not_ready"}
+    cd=digest(state["accountAdmissionConsumed"])
+    def current():
+        observed=coordinator.call({"action":"status","tenant":tenant})
+        snap=live_account_snapshot(observed,public,tenant,alias,cd)
+        require(snap[1]["accountWatermark"]["recordDigest"]==digest(record)
+                and snap[1]["accountWatermark"]["version"]==record["version"],
+                "account_vault_account_changed")
+        reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+        return observed,snap
+    state,snap=current()
+    request={"tenant":tenant,"alias":alias,"consumptionDigest":cd,
+             "expectedVersion":record["version"],"previousDigest":digest(record)}
+    def created(observed):
+        return observed.get("accountLiveAnchor") is not None and verify(observed["accountLiveAnchor"],public)["vaultCreated"]
+    def read_pair(observed,snapshot):
+        hosts=enrolled_hosts(observed,cfg)
+        results=[receive(hosts[r],{**request,"action":"handoff-vault-read"}) for r in ROLES]
+        head=observed["refs"]["refs/heads/gtm-vault"]
+        for result in results:
+            require(isinstance(result,dict) and set(result)=={"head","ciphertext"} and result["head"]==head,
+                    "account_vault_ref_changed")
+            if created(observed):
+                vault_ciphertext(result["ciphertext"])
+            else:
+                require(result["ciphertext"] is None,"account_vault_ref_changed")
+        require(results[0]==results[1] and current()[1]==snapshot,"account_vault_replicas_disagree")
+        existing=results[0]["ciphertext"]
+        if existing is None:
+            return {"state":"vault_missing"}
+        if ciphertext is not None and existing!=ciphertext:
+            return {"state":"vault_conflict"}
+        return {"state":"vault_found","ciphertext":existing,"replicated":True}
+    if ciphertext is None or created(state):
+        return read_pair(state,snap)
+    publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,cd,clock=clock,receive=receive,released=True)
+    require(current()[1]==snap,"account_vault_account_changed")
+    hosts=enrolled_hosts(state,cfg)
+    result=receive(hosts["sync"],{**request,"action":"handoff-vault-create","ciphertext":ciphertext})
+    if result=={"state":"conflict"}:
+        # A conflicting *unanchored* write is not a committed vault. The
+        # exact original ciphertext may still retry; never report it found.
+        return {"state":"vault_conflict"}
+    require(result=={"state":"replicated"},"account_vault_worker_unavailable")
+    anchor_live_append(kube,alias_client,coordinator,cfg,tenant,alias,public,cd,
+                       state["generation"],state["anchorDigest"],clock=clock,receive=receive)
+    after,after_snapshot=current()
+    require(created(after),"account_vault_ack_uncertain")
+    reply=read_pair(after,after_snapshot)
+    require(reply.get("state")=="vault_found","account_vault_ack_uncertain")
+    return reply
 
 
 def release_writer_gates(kube,releaser,coordinator,cfg,tenant,alias,public,consumption_digest,
@@ -1040,7 +1174,9 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         "lookup-id-for-auth":{"action","tenant","source"},
         "create":{"action","tenant","account","source"},
         "update":{"action","tenant","expectedVersion","previousDigest","account"},
-        "change-password":{"action","tenant","expectedVersion","previousDigest","account"}}
+        "change-password":{"action","tenant","expectedVersion","previousDigest","account"},
+        "vault-read":{"action","tenant","expectedVersion","previousDigest"},
+        "vault-create":{"action","tenant","expectedVersion","previousDigest","ciphertext"}}
     require(isinstance(action,str) and action in fields and set(request)==fields[action],
             "account_api_invalid_request")
     def alias_for(email):
@@ -1067,7 +1203,7 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         require(state is not None,"account_api_pending_reconciliation")
         resumed=None
         read_options={}
-        if state.get("challenge") is not None:
+        if state.get("challenge") is not None and state["challenge"].get("purpose")!="account_live_append":
             try:
                 resumed=resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,clock=clock)
             except RecoveryError as exc:
@@ -1158,6 +1294,13 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     record=load(tenant,alias)
     if action in ("lookup-id","lookup-id-for-auth"):
         return api_projection(record)
+    if action in ("vault-read","vault-create"):
+        require(type(request["expectedVersion"]) is int and request["expectedVersion"]==record["version"]
+                and request["previousDigest"]==digest(record),"account_vault_account_changed")
+        if action=="vault-create":
+            require(isinstance(request["ciphertext"],str),"account_vault_invalid_ciphertext")
+        return account_vault(kube,alias_client,coordinator,cfg,tenant,alias,witness_public,record,
+                             request.get("ciphertext"),clock=clock)
     require(status.get("writerFence") is None,"account_live_update_not_implemented")
     account=request["account"]
     validate_account(account)
@@ -1275,6 +1418,7 @@ def main():
     operation.add_argument("--renew-writer-permits",action="store_true")
     operation.add_argument("--release-writer-gates",action="store_true")
     operation.add_argument("--start-initial-writers",action="store_true")
+    operation.add_argument("--anchor-live-append",action="store_true")
     p.add_argument("--creator-token")
     p.add_argument("--releaser-token")
     p.add_argument("--witness-public")
@@ -1346,6 +1490,14 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
+        elif a.anchor_live_append:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"consumptionDigest","expectedGeneration","expectedAnchorDigest"},
+                    "invalid_account_initial_permit_request")
+            result=anchor_live_append(args[0],alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                        request["consumptionDigest"],request["expectedGeneration"],request["expectedAnchorDigest"])
         elif a.publish_writer_permits or a.renew_writer_permits or a.release_writer_gates:
             import sys
             trust_file(a.witness_public)

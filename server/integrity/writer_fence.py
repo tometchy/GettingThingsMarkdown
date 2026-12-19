@@ -322,23 +322,56 @@ def account_admission_consumed(s,key,*,private=False):
     return data
 
 
-def first_account_writer_state(s,key,tenant,alias,consumption_digest,*,private=False):
-    """The original consumed plan is current only for its first open epoch.
+def live_append_challenge_matches(s, challenge, consumption_digest):
+    """An append-only scan may coexist with the same original running epoch."""
+    return (isinstance(challenge,dict) and challenge.get("schema")==1
+            and challenge.get("kind")=="anchor" and challenge.get("purpose")=="account_live_append"
+            and challenge.get("tenant")==s["tenant"] and challenge.get("generation")==s["generation"]
+            and challenge.get("anchorDigest")==s["anchorDigest"]
+            and challenge.get("previousRefs")==s["refs"]
+            and challenge.get("targetRole") is None and challenge.get("targetPvcUid") is None
+            and challenge.get("consumptionDigest")==consumption_digest)
 
-    Lease-only revisions may change; a new generation, repair, freeze or
-    provider handoff requires a separate protocol, never this exception.
+
+def first_account_writer_state(s,key,tenant,alias,consumption_digest,*,private=False):
+    """The original exact pair remains current after a signed append-only CAS.
+
+    An ordinary new generation, config change, repair, freeze or provider
+    handoff remains closed. The live append receipt is signed in the SAME
+    witness transaction as the full paired anchor, not by the coordinator.
+    It cannot change Pod identity, configuration, trust or the startup records.
     """
     receipt=account_admission_consumed(s,key,private=private)
     require(s["tenant"]==tenant and receipt["alias"]==alias
             and digest(s["accountAdmissionConsumed"])==consumption_digest
-            and s["generation"]==receipt["generation"] and s["anchorDigest"]==receipt["anchorDigest"]
             and s["writerFence"]["epoch"]==1 and s["writerFence"]["phase"]=="open"
             and s["writerFence"]["writers"]==receipt["writers"]
-            and s["challenge"] is None and s["repair"] is None and s.get("providerHandoff") is None
+            and (s["challenge"] is None or live_append_challenge_matches(s,s["challenge"],consumption_digest))
+            and s["repair"] is None and s.get("providerHandoff") is None
             and digest(account_admission_plan(s,receipt["plan"]))==receipt["planDigest"],
             "account_initial_permit_not_current")
+    base=account_handoff_base(s,key,private=private)
+    require(all(base[k]==receipt[k] for k in ("tenant","alias","accountWatermarkDigest","enrollmentDigest","trustDigest")),
+            "account_initial_permit_not_current")
+    if s["generation"]==receipt["generation"]:
+        require(s.get("accountLiveAnchor") is None and all(base[k]==receipt[k] for k in ("anchorDigest","refsDigest")),
+                "account_initial_permit_not_current")
+    else:
+        require(s["generation"]>receipt["generation"] and s.get("accountLiveAnchor") is not None,
+                "account_initial_permit_not_current")
+        live=verify(s["accountLiveAnchor"],key,private=private)
+        require(isinstance(live,dict) and isinstance(live.get("proofsDigest"),str)
+                and re.fullmatch(r"[a-f0-9]{64}",live["proofsDigest"])
+                and type(live.get("vaultCreated")) is bool
+                and isinstance(live.get("runtimeIds"),dict) and set(live["runtimeIds"])==set(ROLES)
+                and all(isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v) for v in live["runtimeIds"].values())
+                and len(set(live["runtimeIds"].values()))==2
+                and live=={"schema":1,"kind":"account_live_append_anchor",**base,
+                           "consumptionDigest":consumption_digest,"tenantRef":s["refs"]["refs/heads/gtm-tenant"],
+                           "vaultCreated":live["vaultCreated"],"runtimeIds":live["runtimeIds"],
+                           "proofsDigest":live["proofsDigest"],"activationAllowed":False},
+                "account_initial_permit_not_current")
     return receipt
-
 
 
 def consume_account_admission(w,tenant,reservation_digest,proofs):

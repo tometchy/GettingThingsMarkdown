@@ -69,7 +69,7 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
     private const string Coordinator = "/opt/gtmd-account/account_coordinator.py";
 
     private sealed record Reply(string State, string? Tenant, long? Version, string? RecordDigest,
-        AccountGitSnapshot? Account, string? Reason);
+        AccountGitSnapshot? Account, string? Reason, string? Ciphertext, bool? Replicated);
 
     // Do not trust X-Forwarded-For from an unauthenticated caller. The
     // current Development deployment uses the direct peer, conservatively
@@ -127,6 +127,48 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
         Confirm(reply, record.Account.Id, version + 1, account);
     }
 
+    public async Task<(int Status, string? Ciphertext)> VaultAsync(AuthAccountRecord record,
+        string? ciphertext, CancellationToken ct)
+    {
+        if (record.Version is not { } version || version < 1 ||
+            record.Digest is not { } digest || !DigestPattern.IsMatch(digest))
+            throw new AccountStoreUnavailableException();
+        var tenant = Tenant(record.Account.Id);
+        var reply = ciphertext is null
+            ? await CallAsync(new { action = "vault-read", tenant, expectedVersion = version,
+                previousDigest = digest }, ct, vault: true)
+            : await CallAsync(new { action = "vault-create", tenant, expectedVersion = version,
+                previousDigest = digest, ciphertext }, ct, vault: true);
+        if (reply.State == "vault_found")
+        {
+            if (reply.Replicated != true || !ValidVault(reply.Ciphertext) ||
+                (ciphertext is not null && reply.Ciphertext != ciphertext))
+                throw new AccountStoreUnavailableException();
+            return (200, reply.Ciphertext);
+        }
+        if (reply.Ciphertext is not null || reply.Replicated is not null)
+            throw new AccountStoreUnavailableException();
+        return reply.State switch
+        {
+            "vault_missing" when ciphertext is null => (404, null),
+            "vault_not_ready" or "vault_conflict" => (409, null),
+            "vault_forbidden" => (403, null),
+            _ => throw new AccountStoreUnavailableException()
+        };
+    }
+
+    internal static bool ValidVault(string? ciphertext)
+    {
+        if (ciphertext is not { Length: 188 }) return false;
+        try
+        {
+            var bytes = Convert.FromBase64String(ciphertext);
+            return bytes.Length == 141 && bytes.AsSpan(0, 5).SequenceEqual("GTMV\u0001"u8)
+                && Convert.ToBase64String(bytes) == ciphertext;
+        }
+        catch (FormatException) { return false; }
+    }
+
     private static string Tenant(Guid id) => "gtm-" + id.ToString("N");
 
     private static AuthAccountRecord Restore(Reply reply)
@@ -163,7 +205,7 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
         return result.ToString();
     }
 
-    private async Task<Reply> CallAsync(object request, CancellationToken ct)
+    private async Task<Reply> CallAsync(object request, CancellationToken ct, bool vault = false)
     {
         var configPath = configuration["GTM_GIT_ACCOUNT_CONFIG"];
         if (string.IsNullOrWhiteSpace(configPath) || !Path.IsPathFullyQualified(configPath))
@@ -208,7 +250,10 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
                     ?? throw new AccountStoreUnavailableException();
                 if (process.ExitCode == 0 && reply.State == "rate_limited")
                     throw new AccountRateLimitedException();
-                if (process.ExitCode != 0 || reply.State is not ("found" or "missing" or "conflict"))
+                var accepted = vault
+                    ? reply.State is "vault_found" or "vault_missing" or "vault_conflict" or "vault_not_ready" or "vault_forbidden"
+                    : reply.State is "found" or "missing" or "conflict";
+                if (process.ExitCode != 0 || !accepted)
                 {
                     logger.LogWarning("Account coordinator blocked: {Reason}",
                         reply.Reason is { } reason && ReasonPattern.IsMatch(reason) ? reason : "account_api_blocked");

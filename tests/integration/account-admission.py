@@ -140,7 +140,10 @@ class Tests(unittest.TestCase):
         enroll(self.w,TENANT,ALIAS,{r:sign(claims[r],keys[r+"-authority"][0]) for r in ROLES})
         refs={r:"1"*40 for r in REQUIRED}
         refs["refs/heads/gtm-tenant"]="2"*40
-        account={"version":1,"recordDigest":"a"*64,"previousConfig":None,"generation":1}
+        self.account_record={"tenant":TENANT,"routingAlias":ALIAS,"version":1,
+                             "account":{"emailVerifiedUnix":self.now-1,"trialUntilUnix":self.now+1000,
+                                        "paidUntilUnix":None,"stripeStatus":None}}
+        account={"version":1,"recordDigest":digest(self.account_record),"previousConfig":None,"generation":1}
         self.summary={"engineVersion":"v2.1.7","payloadSha256":"b"*64,"homeDigest":"c"*64,
                     "markerDigest":"d"*64,"filesDigest":"e"*64,
                     "identitySha256":{n:"f"*64 for n in ("config.xml","cert.pem","key.pem")},
@@ -537,6 +540,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"scheduled"),container["id"])
         with self.assertRaises(RecoveryError):
             account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"released")
+        container["state"]="CONTAINER_EXITED"
+        with self.assertRaisesRegex(RecoveryError,"account_live_writer_terminated"):
+            account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"scheduled")
+        container["state"]="CONTAINER_RUNNING"
         sandbox["metadata"]["uid"]="substitute"
         with self.assertRaises(RecoveryError):
             account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"scheduled")
@@ -717,6 +724,137 @@ class Tests(unittest.TestCase):
             symbol=b"refs/heads/main\n"
             with self.assertRaisesRegex(RecoveryError,"account_live_config_symbolic_ref"):
                 load_live_account("/fixture",lambda:snap,TENANT,None,None,git_read)
+
+    def test_live_append_same_pair_and_existing_watermarked_cas(self):
+        from tenant_config import live_account_snapshot
+        signed=self.consume()
+        receipt=verify(signed,self.keys["witness"][1])
+        cd=digest(signed)
+        public=self.keys["witness"][1]
+        old=self.w.status(TENANT)
+        with self.assertRaisesRegex(RecoveryError,"account_live_append_challenge_required"):
+            self.w.challenge(TENANT,"anchor")
+        permits={r:self.permit(r) for r in ROLES}
+        challenge=dispatch(self.w,{"action":"challenge","tenant":TENANT,"kind":"anchor",
+                                   "targetRole":None,"targetPvcUid":None,"purpose":"account_live_append"})
+        ch=verify(challenge,public)
+        self.assertEqual(challenge,self.w.challenge(TENANT,"anchor",purpose="account_live_append"))
+        self.assertEqual(self.permit("sync"),permits["sync"])
+        new={**old["refs"],"refs/heads/main":"b"*40,"refs/heads/gtm-vault":"c"*40}
+        self.assertNotEqual(new,old["refs"])
+        def evidence(role,manifest,**extra):
+            return self.sign(role,{"schema":1,"kind":"replica_scan","tenant":TENANT,"role":role,"cloud":role,
+                "challengeDigest":digest(ch),"refs":manifest,"verifiedUnix":self.now,"appendOnlyVerified":True,
+                "consumptionDigest":cd,"startupDigest":receipt["startupDigests"][role],"permit":permits[role],
+                "runtimeId":("a" if role=="sync" else "b")*64,**extra})
+        before=self.w.status(TENANT)
+        for sm,hm in ((new,old["refs"]),(old["refs"],new),({**new,"refs/heads/gtm-tenant":"e"*40},)*2):
+            with self.assertRaises(RecoveryError):
+                self.w.anchor(TENANT,evidence("sync",sm),evidence("history",hm))
+            self.assertEqual(before,self.w.status(TENANT))
+        wrong=evidence("sync",new)
+        wrong=self.sign("sync",{**wrong["payload"],"permit":permits["history"]})
+        with self.assertRaisesRegex(RecoveryError,"account_live_append_proof_not_current"):
+            self.w.anchor(TENANT,wrong,evidence("history",new))
+        self.backend.lose=True
+        with self.assertRaisesRegex(RecoveryError,"lost_response"):
+            self.w.anchor(TENANT,evidence("sync",new),evidence("history",new))
+        self.w=self.make_witness()
+        current=self.w.status(TENANT)
+        self.assertEqual(current["generation"],old["generation"]+1)
+        self.assertEqual(current["refs"],new)
+        self.assertEqual(current["accountWatermark"],old["accountWatermark"])
+        self.assertEqual(current["accountAdmissionConsumed"],signed)
+        self.assertEqual(current["writerFence"]["writers"],self.identities)
+        self.assertEqual(live_account_snapshot(current,public,TENANT,ALIAS,cd)[1]["tenantRef"],old["refs"]["refs/heads/gtm-tenant"])
+        broken=deepcopy(current);broken.pop("accountLiveAnchor")
+        with self.assertRaises(RecoveryError):
+            live_account_snapshot(broken,public,TENANT,ALIAS,cd)
+        self.assertEqual(self.permit("sync"),permits["sync"])
+        with self.assertRaises(RecoveryError):
+            self.w.anchor(TENANT,evidence("sync",new),evidence("history",new))
+        # A fresh physical review of identical data must not mint another
+        # generation; the previous signed live anchor remains current.
+        ch=verify(self.w.challenge(TENANT,"anchor",purpose="account_live_append"),public)
+        again={**new,"refs/heads/gtm-vault":"d"*40}
+        with self.assertRaisesRegex(RecoveryError,"account_live_append_vault_already_created"):
+            self.w.anchor(TENANT,evidence("sync",again),evidence("history",again))
+        replacement=self.sign("sync",{**evidence("sync",new)["payload"],"runtimeId":"f"*64})
+        with self.assertRaisesRegex(RecoveryError,"account_live_append_proof_not_current"):
+            self.w.anchor(TENANT,replacement,evidence("history",new))
+        repeated=self.w.anchor(TENANT,evidence("sync",new),evidence("history",new))
+        self.assertEqual(repeated,current["anchor"])
+        self.assertEqual(self.w.status(TENANT)["generation"],current["generation"])
+        # Freezing still supersedes the new live exception and stops permits.
+        fence.freeze(self.w,TENANT,"test-live-append-freeze")
+        with self.assertRaises(RecoveryError):
+            self.permit("sync")
+
+    def test_public_vault_ack_requires_existing_signed_dual_anchor(self):
+        from account_coordinator import account_vault
+        from tenant_config import vault_ciphertext
+        record=self.account_record
+        public=self.keys["witness"][1]
+        encrypted=base64.b64encode(b"GTMV\x01"+b"a"*136).decode()
+        other=base64.b64encode(b"GTMV\x01"+b"b"*136).decode()
+        class Client:
+            def call(_,request):
+                if request["action"]=="alias-status":
+                    return {"tenant":TENANT,"state":"bound","routingAllowed":False}
+                return dispatch(self.w,request)
+        client=Client()
+        calls=[]
+        data={"sync":None,"history":None}
+        def receive(host,request):
+            calls.append((host,request["action"]))
+            self.assertEqual(request["previousDigest"],digest(record))
+            if request["action"]=="handoff-vault-create":
+                self.assertEqual(host,"sync")
+                data["sync"]=data["history"]=request["ciphertext"]
+                return {"state":"replicated"}
+            return {"head":self.w.status(TENANT)["refs"]["refs/heads/gtm-vault"],"ciphertext":data[host]}
+        def call(ciphertext=None):
+            return account_vault(None,client,client,None,TENANT,ALIAS,public,record,ciphertext,
+                                 clock=lambda:self.now,receive=receive)
+        self.assertEqual(call(),{"state":"vault_not_ready"})
+        self.consume()
+        def anchor(*args,**kwargs):
+            ch=verify(self.w.challenge(TENANT,"anchor",purpose="account_live_append"),public)
+            st=self.w.status(TENANT)
+            consumed=verify(st["accountAdmissionConsumed"],public)
+            refs={**st["refs"],"refs/heads/gtm-vault":"c"*40}
+            proofs={}
+            for r in ROLES:
+                proofs[r]=self.sign(r,{"schema":1,"kind":"replica_scan","tenant":TENANT,"role":r,"cloud":r,
+                    "challengeDigest":digest(ch),"refs":refs,"verifiedUnix":self.now,"appendOnlyVerified":True,
+                    "consumptionDigest":digest(st["accountAdmissionConsumed"]),"startupDigest":consumed["startupDigests"][r],
+                    "permit":self.permit(r),"runtimeId":("a" if r=="sync" else "b")*64})
+            return self.w.anchor(TENANT,proofs["sync"],proofs["history"])
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}), \
+                patch("account_coordinator.publish_writer_permits"), \
+                patch("account_coordinator.anchor_live_append",side_effect=RecoveryError("lost_response")):
+            self.assertEqual(call(),{"state":"vault_missing"})
+            before=self.w.status(TENANT)["anchor"]
+            with self.assertRaisesRegex(RecoveryError,"lost_response"):
+                call(encrypted)
+            self.assertEqual(self.w.status(TENANT)["anchor"],before)
+            with self.assertRaises(RecoveryError):
+                call()
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}), \
+                patch("account_coordinator.publish_writer_permits"), \
+                patch("account_coordinator.anchor_live_append",side_effect=anchor):
+            self.assertEqual(call(encrypted),{"state":"vault_found","ciphertext":encrypted,"replicated":True})
+            created=self.w.status(TENANT)["anchor"]
+            self.assertEqual(call(encrypted),{"state":"vault_found","ciphertext":encrypted,"replicated":True})
+            self.assertEqual(call(other),{"state":"vault_conflict"})
+            self.assertEqual(self.w.status(TENANT)["anchor"],created)
+            data["history"]=other
+            with self.assertRaisesRegex(RecoveryError,"account_vault_replicas_disagree"):
+                call()
+            with self.assertRaises(RecoveryError):
+                call("invalid")
+            self.now+=2000
+            self.assertEqual(call(encrypted),{"state":"vault_forbidden"})
 
     def test_invalid_pair_no_mutation(self):
         p=deepcopy(self.proofs["sync"]["payload"])

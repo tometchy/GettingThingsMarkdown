@@ -400,6 +400,43 @@ if (gitAccountMode)
         await store.ChangePasswordAsync(record, ct);
         return Results.Ok(new AuthResponse(tokens.Issue(account), AuthView(account, clock.GetUtcNow())));
     }).WithMetadata(new PasswordReauthentication()).RequireRateLimiting("auth");
+    async Task<IResult> GitVaultAsync(HttpContext context, IAccountAuthStore store, CancellationToken ct)
+    {
+        var record = (AuthAccountRecord)context.Items[typeof(AuthAccountRecord)]!;
+        if (store is not GitAccountAuthStore gitStore) return Results.StatusCode(503);
+        if (record.Account.EmailVerifiedUtc is null) return Results.StatusCode(403);
+        string? ciphertext = null;
+        if (HttpMethods.IsPost(context.Request.Method))
+        {
+            if (!PlanCatalog.View(record.Account, clock.GetUtcNow()).CanWrite)
+                return Results.StatusCode(403);
+            if (context.Request.ContentLength is null or <= 0 or > 1024)
+                return Results.StatusCode(413);
+            try
+            {
+                using var json = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: ct);
+                if (json.RootElement.ValueKind != JsonValueKind.Object ||
+                    json.RootElement.EnumerateObject().Count() != 1 ||
+                    !json.RootElement.TryGetProperty("ciphertext", out var value) ||
+                    value.ValueKind != JsonValueKind.String)
+                    return Results.BadRequest();
+                ciphertext = value.GetString();
+                if (!GitAccountAuthStore.ValidVault(ciphertext)) return Results.BadRequest();
+            }
+            catch (JsonException) { return Results.BadRequest(); }
+        }
+        var result = await gitStore.VaultAsync(record, ciphertext, ct);
+        return result.Status switch
+        {
+            200 => Results.Ok(new { ciphertext = result.Ciphertext, replicated = true }),
+            404 => Results.NotFound(),
+            409 => Results.Conflict(new { error = "Vault not ready or already exists." }),
+            403 => Results.StatusCode(403),
+            _ => Results.StatusCode(503)
+        };
+    }
+    authenticated.MapGet("/vault", GitVaultAsync);
+    authenticated.MapPost("/vault", GitVaultAsync).RequireRateLimiting("auth");
     app.Run();
     return;
 }
