@@ -61,6 +61,10 @@ class Cri:
         p = Path(socket)
         require(p.is_absolute() and stat.S_ISSOCK(p.stat().st_mode), "invalid_local_cri_socket")
         self.endpoint = "unix://" + str(p)
+        # A kind fixture can access the node's socket via its proc root.
+        # CRI task PIDs are relative to that node's PID namespace.
+        nested=re.fullmatch(r"/proc/([0-9]+)/root/.*",str(p))
+        self.proc_root=Path("/proc")/nested[1]/"root/proc" if nested else Path("/proc")
 
     def run(self, *args):
         result = subprocess.run(["/usr/bin/crictl", "--runtime-endpoint", self.endpoint,

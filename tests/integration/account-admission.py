@@ -278,6 +278,136 @@ class Tests(unittest.TestCase):
                                        receipt_digest,clock=lambda:self.now,receive=receive)
         self.assertEqual(len(calls),7)  # 2 initial + at most 2 refreshes on retry
         self.assertEqual(gated_identities(self.api,TENANT,self.plan),self.identities)
+    def test_release_lost_ack_and_retry(self):
+        from account_coordinator import release_writer_gates
+        from account_workload import paired_workloads
+        from kube_client import ApiError
+        owner=self
+        class Coordinator:
+            def call(self,request):
+                return owner.w.status(TENANT)
+        class ReleaseApi(Api):
+            lost=True
+            service=None
+            network_policy=None
+            patches=[]
+            def get(self,path):
+                if "/pods/" in path:
+                    return next(p for p in self.pods if p["metadata"]["name"]==path.split("/")[-1])
+                if "/networkpolicies/" in path:
+                    if self.network_policy is None:
+                        raise ApiError(404)
+                    return self.network_policy
+                if "/services/" in path:
+                    if self.service is None:
+                        raise ApiError(404)
+                    return self.service
+                return super().get(path)
+            def request(self,method,path,body):
+                assert method=="POST"
+                if path.endswith("/networkpolicies"):
+                    self.network_policy=deepcopy(body)
+                    return self.network_policy
+                assert path.endswith("/services")
+                self.service=deepcopy(body)
+                self.service["spec"]["clusterIP"]="10.0.0.2"
+                return self.service
+            def patch(self,path,ops):
+                pod=self.get(path)
+                assert ops[:3]==[
+                    {"op":"test","path":"/metadata/uid","value":pod["metadata"]["uid"]},
+                    {"op":"test","path":"/metadata/resourceVersion","value":"1"},
+                    {"op":"test","path":"/spec/schedulingGates","value":[{"name":"gtmd.io/writer-admission"}]}]
+                assert ops[3:]==[{"op":"remove","path":"/spec/schedulingGates"}]
+                pod["spec"].pop("schedulingGates")
+                self.patches.append(pod["metadata"]["name"])
+                if self.lost:
+                    self.lost=False
+                    raise RecoveryError("lost_patch_ack")
+        api=ReleaseApi(self.api.uid,deepcopy(self.api.pods))
+        for pod in api.pods:
+            pod["metadata"]["resourceVersion"]="1"
+        calls=[]
+        def receive(role,request):
+            self.assertEqual(request["action"],"handoff-renew")
+            calls.append(role)
+            self.now+=1
+            env=dispatch(self.w,{"action":"account-startup-permit","tenant":TENANT,"role":role,
+                "evidence":self.sign(role,{"schema":1,"kind":"writer_permit_request","tenant":TENANT,
+                    "role":role,"epoch":1,"identity":self.identities[role],
+                    "requestId":role+"-"+str(len(calls)),"issuedUnix":self.now})})
+            return self.sign(role,{"schema":1,"kind":"account_initial_permit_published",
+                "tenant":TENANT,"role":role,"consumptionDigest":digest(receipt),
+                "startupDigest":verify(receipt,self.keys["witness"][1])["startupDigests"][role],
+                "permitDigest":digest(env),"expiresUnix":env["payload"]["expiresUnix"],
+                "verifiedUnix":self.now,"runtimeVerified":False})
+        def release(d):
+            return release_writer_gates(api,api,Coordinator(),{},TENANT,ALIAS,self.keys["witness"][1],
+                                        d,clock=lambda:self.now,receive=receive)
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}):
+            with self.assertRaises((RecoveryError,KeyError)):
+                release("0"*64)
+            self.assertEqual(api.patches,[])
+            receipt=self.consume()
+            with self.assertRaisesRegex(RecoveryError,"lost_patch_ack"):
+                release(digest(receipt))
+            self.assertEqual(api.patches,["history-0"])
+            self.assertEqual(paired_workloads(api,TENANT,self.plan,released=True)[1],
+                             {"sync":"gated","history":"released"})
+            result=release(digest(receipt))
+            self.assertEqual(result["state"],"account_writer_gates_released")
+            self.assertFalse(result["activationAllowed"])
+            self.assertEqual(api.patches,["history-0","sync-0"])
+            self.assertEqual(release(digest(receipt)),result)
+            self.assertEqual(api.patches,["history-0","sync-0"])
+            api.pods[0]["metadata"]["uid"]="substitute"
+            with self.assertRaises(RecoveryError):
+                release(digest(receipt))
+
+    def test_actual_scheduled_projection_and_cri_rejects_replacement(self):
+        from account_workload import paired_workloads
+        from account_host import account_runtime_view
+        from account_volume import verify_mount_aliases
+        class Scheduled(Api):
+            def get(self,path):
+                if "/nodes/" in path:
+                    return {"metadata":{"uid":owner.plan["roles"]["sync"]["nodeUid"],
+                                        "labels":{"kubernetes.io/hostname":pod["spec"]["nodeSelector"]["kubernetes.io/hostname"]}}}
+                return super().get(path)
+        owner=self
+        api=Scheduled(self.api.uid,deepcopy(self.api.pods))
+        pod=next(p for p in api.pods if p["metadata"]["name"]=="sync-0")
+        pod["spec"].pop("schedulingGates")
+        pod["spec"]["nodeName"]="node-sync"
+        ids,phases=paired_workloads(api,TENANT,self.plan,released=True)
+        self.assertEqual(ids,self.identities)
+        self.assertEqual(phases["sync"],"scheduled")
+        pod["spec"]["containers"][0]["image"]="other"
+        with self.assertRaises(RecoveryError):
+            paired_workloads(api,TENANT,self.plan,released=True)
+        uid=ids["sync"]["podUid"]
+        sandbox={"id":"a"*64,"metadata":{"name":"sync-0","namespace":TENANT,"uid":uid},"state":"SANDBOX_READY"}
+        container={"id":"b"*64,"podSandboxId":"a"*64,"metadata":{"name":"sync"},
+                   "state":"CONTAINER_RUNNING","labels":{"io.kubernetes.pod.uid":uid,
+                       "io.kubernetes.pod.namespace":TENANT,"io.kubernetes.pod.name":"sync-0"}}
+        class Cri:
+            def list(self):
+                return [sandbox],[container]
+        self.assertEqual(account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"scheduled"),container["id"])
+        with self.assertRaises(RecoveryError):
+            account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"released")
+        sandbox["metadata"]["uid"]="substitute"
+        with self.assertRaises(RecoveryError):
+            account_runtime_view(Cri(),TENANT,"sync",ids["sync"],"scheduled")
+        root={"device":"253:1","path":"/native","root":"/","filesystem":"ext4","options":["rw"],"super":["rw"]}
+        alias={**root,"path":"/kubelet/exact"}
+        verify_mount_aliases([root,alias],root,"/native","/kubelet/exact")
+        for bad in ([root,alias,alias],[root,{**alias,"path":"/other"}],[root,{**alias,"root":"/subdir"}]):
+            with self.assertRaises(RecoveryError):
+                verify_mount_aliases(bad,root,"/native","/kubelet/exact")
+        with self.assertRaises(RecoveryError):
+            verify_mount_aliases([root,alias],root,"/native")
+
     def test_invalid_pair_no_mutation(self):
         p=deepcopy(self.proofs["sync"]["payload"])
         p["startup"]["identity"]["nodeUid"]=self.identities["history"]["nodeUid"]

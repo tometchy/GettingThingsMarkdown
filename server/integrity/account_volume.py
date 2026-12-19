@@ -36,7 +36,8 @@ def mount_view():
 
 
 def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
-                   allow_sync_live_owner=False, allow_history_owner=False):
+                   allow_sync_live_owner=False, allow_history_owner=False,
+                   existing_writer_alias=None):
     """Use only the trusted PV slot's exact single-PV VG, path and PVC UID.
 
     A missing LV may be created; retry finds it by exact name, tags and
@@ -64,11 +65,13 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
                 (mounted and (allow_sync_live_owner or allow_history_owner)
                  and st.st_uid == st.st_gid == 1000)),
                 "account_mount_path_untrusted")
+    require(existing_writer_alias is None or existing_only, "account_live_mount_requires_enrollment")
     initial_mounts = mount_view()
     reject_nested(path, initial_mounts)
     at_path = [m for m in initial_mounts if m["path"] == str(path)]
     require(len(at_path) <= 1, "account_host_mount_alias")
     check_root(bool(at_path))
+    require(existing_writer_alias is None or len(at_path)==1, "account_live_mount_missing")
     if not at_path:
         require(not any(path.iterdir()), "account_mountpoint_not_empty")
     def inspect_vg():
@@ -111,6 +114,7 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
     state = lvm.inspect(cfg, pvc)
     require(not state["readOnly"] and not state["activationSkip"], "account_lv_restricted")
     if not state["active"]:
+        require(existing_writer_alias is None, "account_live_mount_missing")
         require(not at_path and not state["open"], "account_lv_not_available")
         guard()
         from local_lvm_fence import selector
@@ -127,6 +131,7 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
     while not dev.exists() and time.monotonic() < deadline:
         time.sleep(.2)
     if not dev.exists():
+        require(existing_writer_alias is None, "account_live_mount_missing")
         guard()
         require(lvm.inspect(cfg,pvc) == state, "account_lv_changed_before_device_node")
         lvm.run("vgmknodes", vg+"/"+name)
@@ -175,8 +180,25 @@ def prepare_volume(lvm, volume, capacity, guard, *, existing_only=False,
                        str(dev), str(path)).returncode == 0, "account_lv_mount_failed")
     mounts = mount_view()
     mounted = verify_mount(path,lvm.inspect(cfg,pvc),Path("/proc/self/mountinfo").read_text())
-    require(sum(m["device"] == mounted["device"] for m in mounts) == 1,
-            "account_host_mount_alias")
+    verify_mount_aliases(mounts, mounted, path, existing_writer_alias)
     check_root(True)
     guard()
     return v
+
+
+def verify_mount_aliases(entries, mounted, path, writer_alias=None):
+    """Only native local-volume bind for the exact consumed Pod may coexist.
+
+    The independent in-container check verifies the actual mount separately.
+    Ordinary pre-writer and staging callers retain the one-mount invariant.
+    """
+    rows=[m for m in entries if m["device"]==mounted["device"]]
+    allowed={str(path)}
+    if writer_alias is not None:
+        allowed.add(str(writer_alias))
+    require(len(rows)==len({m["path"] for m in rows})
+            and str(path) in {m["path"] for m in rows}
+            and {m["path"] for m in rows}<=allowed
+            and all(m["root"]=="/" and m["filesystem"] in ("ext4","xfs")
+                    and "rw" in m["options"] and "rw" in m["super"] for m in rows),
+            "account_host_mount_alias")

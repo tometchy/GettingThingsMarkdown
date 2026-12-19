@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot initial account workload admission, with no scheduler release.
+"""One-shot initial account workload admission and closed Pod identity review.
 
 The trusted approver creates immutable templates only after verifying the
 current signed witness reservation. A distinct creator can only create the
@@ -299,12 +299,12 @@ def candidate(api,state,settings):
     return account_admission_plan(state,plan),pods
 
 
-def gated_identities(api, tenant, plan):
-    """Review the actual API-created pair against the signed workload digests.
+def paired_workloads(api, tenant, plan, *, released=False):
+    """Read exactly the two approved PodSpecs and their immutable identities.
 
-    Only called with a plan from an authenticated witness reservation. No
-    Secret data is needed by the independent host reader: those names/UIDs
-    are pinned by the approver and their objects cannot be updated/deleted.
+    Only the authenticated consumed receipt permits the released view. The
+    only normalized fields are the scheduler gate and native node assignment.
+    Neither a replaced UID nor a changed node identity is normalized away.
     """
     ns="/api/v1/namespaces/"+tenant
     namespace=api.get(ns)["metadata"]
@@ -316,23 +316,46 @@ def gated_identities(api, tenant, plan):
     require(len(actual)==2 and {p["metadata"]["name"] for p in actual}=={r+"-0" for r in ROLES},
             "account_gated_pair_missing")
     identities={}
+    phases={}
     for pod in actual:
         m,s=pod["metadata"],pod["spec"]
         role=m["name"][:-2]
         entry=plan["roles"][role]
+        gates=s.get("schedulingGates",[])
+        node=s.get("nodeName")
+        if gates==[{"name":GATE}]:
+            require(not node and not pod.get("status",{}).get("containerStatuses"),
+                    "account_gated_workload_mismatch")
+            phases[role]="gated"
+        else:
+            require(released and not gates,"account_gated_workload_mismatch")
+            phases[role]="released"
+            if node:
+                nm=api.get("/api/v1/nodes/"+node)["metadata"]
+                require(nm.get("uid")==entry["nodeUid"] and not nm.get("deletionTimestamp")
+                        and nm.get("labels",{}).get("kubernetes.io/hostname")==s["nodeSelector"]["kubernetes.io/hostname"],
+                        "account_scheduled_node_mismatch")
+                phases[role]="scheduled"
+            else:
+                require(not pod.get("status",{}).get("containerStatuses"),
+                        "account_gated_workload_mismatch")
+        normalized={k:v for k,v in s.items() if k not in ("nodeName","schedulingGates")}
+        normalized["schedulingGates"]=[{"name":GATE}]
         body={"apiVersion":"v1","kind":"Pod","metadata":{"name":m["name"],
-              "namespace":tenant,"labels":m.get("labels")},"spec":s}
+              "namespace":tenant,"labels":m.get("labels")},"spec":normalized}
         require(m.get("namespace")==tenant and identifier(m.get("uid"))
                 and not any(m.get(k) for k in ("deletionTimestamp","ownerReferences","finalizers","annotations"))
-                and not s.get("nodeName") and s.get("schedulingGates")==[{"name":GATE}]
-                and not pod.get("status",{}).get("containerStatuses")
                 and digest(body)==entry["workloadDigest"],
                 "account_gated_workload_mismatch")
         identities[role]={"podUid":m["uid"],"nodeUid":entry["nodeUid"],
                           "pvcUids":sorted(c["pvcUid"] for c in entry["claims"].values())}
     require(identities["sync"]["podUid"]!=identities["history"]["podUid"],
             "account_gated_identity_collision")
-    return identities
+    return identities,phases
+
+
+def gated_identities(api,tenant,plan):
+    return paired_workloads(api,tenant,plan)[0]
 
 
 def ensure(api,path,name,body,check):

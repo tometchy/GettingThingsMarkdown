@@ -1072,3 +1072,23 @@ expanded. A reservation from the previous development schema without the
 digest cannot be used: stop, do not bypass the closed schema. The older development schema is not supported for production admission. Local checks passed;
 real HTTP/LVM/SSH/Kubernetes verification remains required. A verified
 runtime projection still does not authorize gate removal.
+
+### Initial runtime lease renewal and gate release (development)
+
+The existing signed consumed receipt is also the only admitted plan for
+`handoff-renew`: first epoch, original anchor, exact writer IDs, no repair,
+challenge or provider handoff. No new witness operation, schema, trust
+scope, quorum key or persistence. Each role checks its original native
+allocation, physical devices, actual CRI task/cgroup/mount namespace and
+root-owned public trust path. Startup digests and current permit envelopes
+remain signed; the renewal publication proof additionally includes a
+boolean runtimeVerified, which attests physical running mounts, not
+application readiness or routing authorization. When the task is absent,
+original refs must still match. The gate-release coordinator confirms both
+signed fresh proofs and overlapping witness leases before each exact
+UID/resourceVersion patch; on a lost ACK, retry reviews both roles again.
+The native scheduler alone may bind; no arbitrary workloads, exec or manual
+gate removal. Initial isolation and private History Service precede gate
+release. This development path cannot activate public routes or advance
+live anchors; the signed consumption receipt is historical, not a live
+routing record. Native test evidence required.

@@ -98,6 +98,6 @@ accountAllocator:
   enabled: false
   storageClass: "" # dedicated static Immediate class, account-pool labelled PVs
   writerAdmission:
-    enabled: false # development only; gated creation, never gate release
+    enabled: false # development only; exact gated creation and guarded first-epoch release
     syncImage: "" # exact OCI manifest digest
     historyImage: "" # exact OCI manifest digest

@@ -3,6 +3,7 @@
 {{- $admission := .Values.accountAllocator.writerAdmission.enabled }}
 {{- $approver := printf "system:serviceaccount:%s:gtm-account-admission-approver" .Values.namespace }}
 {{- $creator := printf "system:serviceaccount:%s:gtm-account-admission-creator" .Values.namespace }}
+{{- $releaser := printf "system:serviceaccount:%s:gtm-account-admission-releaser" .Values.namespace }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -182,14 +183,23 @@ spec:
   matchConditions:
     - name: tenant
 {{- if $admission }}
-      expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$") || request.userInfo.username == {{ $creator | toJson }}'
+      expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$") || request.userInfo.username in [{{ $creator | toJson }},{{ $releaser | toJson }}]'
   variables:
     - name: marked
       expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations'
     - name: creator
       expression: 'request.userInfo.username == {{ $creator | toJson }}'
+    - name: releaser
+      expression: 'request.userInfo.username == {{ $releaser | toJson }}'
+    - name: normalPod
+      expression: 'request.resource.resource == "pods" && (!has(request.subResource) || request.subResource == "")'
+    - name: scheduler
+      expression: 'request.userInfo.username == "system:kube-scheduler"'
   validations:
-    - expression: 'namespaceObject != null && ((!variables.marked && !variables.creator) || (variables.marked && variables.creator && request.operation == "CREATE" && request.resource.resource == "pods" && (!has(request.subResource) || request.subResource == "") && object.metadata.name in ["sync-0","history-0"]))'
+    - expression: 'namespaceObject != null && ((!variables.marked && !variables.creator && !variables.releaser) || (variables.marked && ((variables.creator && request.operation == "CREATE" && variables.normalPod && object.metadata.name in ["sync-0","history-0"]) || (variables.releaser && request.operation == "UPDATE" && variables.normalPod && object.metadata.name in ["sync-0","history-0"]) || (variables.scheduler && request.operation == "CREATE" && request.resource.resource == "pods" && has(request.subResource) && request.subResource == "binding" && object.metadata.name in ["sync-0","history-0"] && object.target.kind == "Node" && object.target.name != "" && has(object.metadata.uid) && object.metadata.uid.matches("^[a-f0-9-]{36}$")))))'
+      message: "GTMD account bootstrap is host-only; writer admission denied"
+      reason: Forbidden
+    - expression: '!variables.marked || !variables.releaser || (request.operation == "UPDATE" && variables.normalPod && object.metadata.name == oldObject.metadata.name && object.metadata.uid == oldObject.metadata.uid && object.metadata.labels == oldObject.metadata.labels && !has(object.metadata.annotations) && !has(object.metadata.ownerReferences) && !has(object.metadata.finalizers) && !has(object.metadata.deletionTimestamp) && (!has(oldObject.spec.nodeName) || oldObject.spec.nodeName == "") && (!has(object.spec.nodeName) || object.spec.nodeName == "") && has(oldObject.spec.schedulingGates) && oldObject.spec.schedulingGates.size() == 1 && oldObject.spec.schedulingGates[0].name == "gtmd.io/writer-admission" && (!has(object.spec.schedulingGates) || object.spec.schedulingGates.size() == 0) && object.spec.containers == oldObject.spec.containers && object.spec.nodeSelector == oldObject.spec.nodeSelector && !has(object.spec.affinity) && object.spec.tolerations == oldObject.spec.tolerations && !has(object.spec.activeDeadlineSeconds) && object.spec.terminationGracePeriodSeconds == oldObject.spec.terminationGracePeriodSeconds)'
 {{- else }}
       expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$")'
   validations:
@@ -263,7 +273,8 @@ spec:
 ---
 # Development only: a separate approver may pin immutable inputs and a
 # separate creator may create exactly the two approved scheduling-gated
-# Pods. Neither may update, bind, release, replace, exec or delete them.
+# Pods. A distinct gate releaser can only remove the original gate; native
+# scheduler alone binds. No actor may replace, exec or delete them.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -315,7 +326,38 @@ rules:
     resourceNames: [gtmd-sync-approved, gtmd-history-approved]
     verbs: [get]
 ---
-{{- range $actor := list "approver" "creator" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gtm-account-admission-releaser
+  namespace: {{ .Values.namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gtm-account-admission-releaser
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [sync-0, history-0]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [history]
+    verbs: [get]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [networkpolicies]
+    verbs: [create]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [networkpolicies]
+    resourceNames: [gtmd-initial-isolation]
+    verbs: [get]
+---
+{{- range $actor := list "approver" "creator" "releaser" }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
@@ -330,6 +372,80 @@ subjects:
     namespace: {{ $.Values.namespace | quote }}
 ---
 {{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gtmd-account-initial-isolation
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+        scope: Namespaced
+  matchConditions:
+    - name: tenant
+      expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$") || request.userInfo.username == {{ $releaser | toJson }}'
+  variables:
+    - name: marked
+      expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations'
+    - name: actor
+      expression: 'request.userInfo.username == {{ $releaser | toJson }}'
+  validations:
+    - expression: '(!variables.marked && !variables.actor) || (variables.marked && variables.actor && request.operation == "CREATE" && object.metadata.name == "gtmd-initial-isolation" && !has(object.spec.podSelector.matchLabels) && !has(object.spec.podSelector.matchExpressions) && object.spec.policyTypes == ["Ingress","Egress"] && object.spec.ingress.size() == 1 && object.spec.egress.size() == 2)'
+      message: "GTMD requires closed initial network isolation"
+      reason: Forbidden
+    - expression: '!variables.marked || (request.operation == "CREATE" && object.spec.ingress[0].from.size() == 1 && has(object.spec.ingress[0].from[0].podSelector) && object.spec.ingress[0].from[0].podSelector.matchLabels == {"app":"sync","gtm.io/tenant":request.namespace} && !has(object.spec.ingress[0].from[0].namespaceSelector) && !has(object.spec.ingress[0].from[0].ipBlock) && object.spec.ingress[0].ports.size() == 1 && object.spec.ingress[0].ports[0].port == 3000 && object.spec.ingress[0].ports[0].protocol == "TCP" && !has(object.spec.ingress[0].ports[0].endPort))'
+      message: "GTMD startup ingress permits only the private Sync peer"
+      reason: Forbidden
+    - expression: '!variables.marked || (request.operation == "CREATE" && object.spec.egress[0].to.size() == 1 && has(object.spec.egress[0].to[0].podSelector) && object.spec.egress[0].to[0].podSelector.matchLabels == {"app":"history","gtm.io/tenant":request.namespace} && !has(object.spec.egress[0].to[0].namespaceSelector) && !has(object.spec.egress[0].to[0].ipBlock) && object.spec.egress[0].ports.size() == 1 && object.spec.egress[0].ports[0].port == 3000 && object.spec.egress[0].ports[0].protocol == "TCP" && !has(object.spec.egress[0].ports[0].endPort) && object.spec.egress[1].to.size() == 1 && object.spec.egress[1].to[0].namespaceSelector.matchLabels == {"kubernetes.io/metadata.name":"kube-system"} && object.spec.egress[1].to[0].podSelector.matchLabels == {"k8s-app":"kube-dns"} && !has(object.spec.egress[1].to[0].ipBlock) && object.spec.egress[1].ports.size() == 2 && object.spec.egress[1].ports[0].port == 53 && object.spec.egress[1].ports[0].protocol == "UDP" && !has(object.spec.egress[1].ports[0].endPort) && object.spec.egress[1].ports[1].port == 53 && object.spec.egress[1].ports[1].protocol == "TCP" && !has(object.spec.egress[1].ports[1].endPort))'
+      message: "GTMD startup egress permits only the private History peer and DNS"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gtmd-account-initial-isolation
+spec:
+  policyName: gtmd-account-initial-isolation
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gtmd-account-private-history-service
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["services"]
+        scope: Namespaced
+  matchConditions:
+    - name: tenant
+      expression: 'request.namespace.matches("^gtm-[a-f0-9]{32}$") || request.userInfo.username == {{ $releaser | toJson }}'
+  variables:
+    - name: marked
+      expression: 'namespaceObject != null && has(namespaceObject.metadata.annotations) && "gtmd.io/account-bootstrap-alias" in namespaceObject.metadata.annotations'
+    - name: actor
+      expression: 'request.userInfo.username == {{ $releaser | toJson }}'
+  validations:
+    - expression: '(!variables.marked && !variables.actor) || (variables.marked && variables.actor && request.operation == "CREATE" && object.metadata.name == "history" && !has(object.metadata.annotations) && !has(object.metadata.ownerReferences) && object.spec.type == "ClusterIP" && (!has(object.spec.externalIPs) || object.spec.externalIPs.size() == 0) && (!has(object.spec.clusterIP) || object.spec.clusterIP != "None") && object.spec.selector == {"gtm.io/tenant":request.namespace,"app":"history"} && object.spec.ports.size() == 1 && object.spec.ports[0].port == 3000 && object.spec.ports[0].targetPort == 3000 && object.spec.ports[0].protocol == "TCP" && !has(object.spec.ports[0].nodePort))'
+      message: "GTMD initial History service is private and immutable"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gtmd-account-private-history-service
+spec:
+  policyName: gtmd-account-private-history-service
+  validationActions: [Deny]
+---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

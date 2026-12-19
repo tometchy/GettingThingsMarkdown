@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import tarfile
 import urllib.parse
 import urllib.request
 import uuid
@@ -408,11 +409,34 @@ def main(endpoints):
     sync_image_id="sha256:"+sync_image_id.removeprefix("sha256:")
     assert re.fullmatch(r"sha256:[0-9a-f]{64}",sync_image_id)
     pinned_images={}
-    for role in ROLES:
-        manifest_digest=run("podman","image","inspect","--format","{{.Digest}}",
-                            "gtm/"+role+":account-e2e").decode().strip()
-        assert re.fullmatch(r"sha256:[a-f0-9]{64}",manifest_digest)
-        pinned_images[role]="gtm/"+role+"@"+manifest_digest
+    for role,node,image_id in (("sync","gtm-worker",sync_image_id),
+                               ("history","gtm-worker2",history_image_id)):
+        # Pin the exact OCI manifest imported on the intended node. OCI
+        # conversion may change manifest encoding, but never image config.
+        with tempfile.TemporaryDirectory(prefix="gtmd-kind-image-",dir="/run") as tmp:
+            archive=Path(tmp)/"image.tar"
+            run("podman","save","--format","oci-archive","-o",archive,"gtm/"+role+":account-e2e",timeout=300)
+            with tarfile.open(archive) as tar:
+                index=json.load(tar.extractfile("index.json"))
+                assert len(index["manifests"])==1
+                manifest_digest=index["manifests"][0]["digest"]
+                assert re.fullmatch(r"sha256:[a-f0-9]{64}",manifest_digest)
+                raw=tar.extractfile("blobs/sha256/"+manifest_digest[7:]).read()
+                assert "sha256:"+hashlib.sha256(raw).hexdigest()==manifest_digest
+                assert json.loads(raw)["config"]["digest"]==image_id
+            pinned_images[role]="docker.io/gtm/"+role+"@"+manifest_digest
+            remote="/tmp/gtmd-account-"+role+".tar"
+            run("docker","cp",archive,node+":"+remote,timeout=300)
+            try:
+                run("docker","exec",node,"ctr","-n","k8s.io","images","import","--digests",remote,timeout=300)
+                images=run("docker","exec",node,"ctr","-n","k8s.io","images","ls").decode().splitlines()[1:]
+                names=[row.split()[0] for row in images if len(row.split())>=3 and row.split()[2]==manifest_digest]
+                assert names,"imported OCI digest missing"
+                if pinned_images[role] not in names:
+                    run("docker","exec",node,"ctr","-n","k8s.io","images","tag",names[0],pinned_images[role])
+                run("docker","exec",node,"crictl","inspecti",pinned_images[role])
+            finally:
+                run("docker","exec",node,"rm","-f",remote,check=False)
     print("HTTP E2E preflight: same native Gitea preparation and refresh with synthetic refs",flush=True)
     with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
         native_history_preflight(history_image_id,Path(tmp))
@@ -481,10 +505,10 @@ def main(endpoints):
         host_token = k("-n","gtm-system","create","token","gtm-account-host-reader","--duration=45m")
         admission_ca=write(root/"admission-ca.crt",kube_ca)
         actors={}
-        for actor in ("approver","creator"):
+        for actor in ("approver","creator","releaser"):
             token=k("-n","gtm-system","create","token","gtm-account-admission-"+actor,"--duration=45m")
             actors[actor]=Kube(kc["server"],admission_ca,write(root/(actor+".token"),token))
-        approver,creator=actors["approver"],actors["creator"]
+        approver,creator,releaser=(actors[r] for r in ("approver","creator","releaser"))
         # The restricted host wrapper deliberately excludes /usr/local/bin.
         # kind images may install crictl there instead of /usr/bin.
         cri_tool = Path("/usr/bin/crictl")
@@ -1157,6 +1181,14 @@ def main(endpoints):
                          {"apiVersion":"v1","kind":"Binding","metadata":{"name":role+"-0"},
                           "target":{"apiVersion":"v1","kind":"Node","name":"gtm-worker"}}))
                 rejected(lambda:approver.request("DELETE",ns+"/podtemplates/gtmd-"+role+"-approved"))
+                # Distinct token cannot mutate the approved workload, even
+                # in the same patch that removes the scheduling gate.
+                rejected(lambda:releaser.patch(ns+"/pods/"+role+"-0",[
+                    {"op":"remove","path":"/spec/schedulingGates"},
+                    {"op":"replace","path":"/spec/containers/0/image","value":"invalid.example/fake:latest"}]))
+                rejected(lambda:releaser.request("POST",ns+"/pods/"+role+"-0/binding",
+                         {"apiVersion":"v1","kind":"Binding","metadata":{"name":role+"-0"},
+                          "target":{"apiVersion":"v1","kind":"Node","name":"gtm-worker"}}))
             rejected(lambda:approver.request("DELETE",ns+"/secrets/gtmd-sync-runtime"))
             assert len(obj("-n",tenant,"get","pods")["items"])==2 and witness.status(tenant)==after
             print("PASS: immutable configuration, exact paired gated Pods, actual Pod UIDs and no binding/permit",flush=True)
@@ -1250,8 +1282,7 @@ def main(endpoints):
             assert witness.status(tenant)==final
             # Real role-local initial permit publication, using the narrow
             # new host mTLS action and the existing signed permit publisher.
-            # Both Pods retain scheduling gates: sustained renewal and real
-            # runtime preflight must be integrated before actual activation.
+            # Both Pods retain gates until the distinct guarded release operation.
             permit_args=[*seal_args[:-1],"--publish-writer-permits"]
             permit_input={"consumptionDigest":digest(consumed["receipt"])}
             health()
@@ -1266,9 +1297,198 @@ def main(endpoints):
                 pod=obj("-n",tenant,"get","pod",role+"-0")
                 assert pod["spec"]["schedulingGates"]==[{"name":GATE}] and not pod["spec"].get("nodeName")
             print("PASS: real gated Pod UIDs, three native mounts, independent startup publication, atomic consumption and host-published scoped permits; no gate release",flush=True)
+            # Releaser is outside the public API containers. Do not mount
+            # its token into either API. Reject a substituted consumption.
+            release_args=[*project_args[:project_args.index("--prepare-writer-runtime-config")],
+                          "--release-writer-gates","--releaser-token",root/"releaser.token"]
+            renew_args=[*project_args[:project_args.index("--prepare-writer-runtime-config")],
+                        "--renew-writer-permits"]
+            def operation(args,value=permit_input):
+                health()
+                return json.loads(run(*args,data=json.dumps(value).encode(),check=False,timeout=420))
+            assert operation(release_args,{"consumptionDigest":"0"*64})["state"]=="blocked"
+            for role in ROLES:
+                assert obj("-n",tenant,"get","pod",role+"-0")["spec"]["schedulingGates"]==[{"name":GATE}]
+            rejected(lambda:releaser.request("POST","/apis/networking.k8s.io/v1/namespaces/"+tenant+"/networkpolicies",
+                    {"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
+                     "metadata":{"name":"gtmd-initial-isolation","namespace":tenant},
+                     "spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":[{}],"egress":[{}]}}))
+            def disposable_cleanup():
+                # Explicit test teardown only, never product cutover. The
+                # disposable kind cluster is destroyed by the runner too.
+                k("delete","validatingadmissionpolicybinding","gtmd-account-bootstrap-no-writers",
+                  "--ignore-not-found",check=False)
+                k("-n",tenant,"delete","pod","sync-0","history-0","--wait=true","--timeout=90s",check=False,timeout=100)
+            stack.callback(disposable_cleanup)
+            released=operation(release_args)
+            assert released.get("state")=="account_writer_gates_released",released.get("reason")
+            assert not released["activationAllowed"]
+            deadline=time.monotonic()+240
+            verified=None
+            while time.monotonic()<deadline:
+                # The native hosts do the renewal work, independently sign
+                # and verify current mounts. No exec/port-forward into Pods.
+                result=operation(renew_args)
+                if result.get("state")!="account_initial_permits_published":
+                    raise RuntimeError("live_renewal_"+str(result.get("reason")))
+                local={r:verify(result["proofs"][r],witness.trust(tenant)[r]["publicKey"]) for r in ROLES}
+                if all(local[r]["runtimeVerified"] for r in ROLES):
+                    logs={r:k("-n",tenant,"logs",r+"-0",check=False).decode(errors="replace") for r in ROLES}
+                    if ("startup_preflight_verified" in logs["sync"] and
+                            "history_startup_preflight_verified" in logs["history"] and
+                            "Gitea archive initialized" in logs["history"]):
+                        verified=local
+                        break
+                time.sleep(2)
+            assert verified is not None,"native strict startup not observed"
+            # Exact retry, not a second pod, and actual task mounts proved
+            # by signed host observations, not the Pod Ready bit.
+            assert operation(release_args)==released
+            for role in ROLES:
+                pod=obj("-n",tenant,"get","pod",role+"-0")
+                assert not pod["spec"].get("schedulingGates")
+                assert pod["metadata"]["uid"]==admitted["identities"][role]["podUid"]
+                assert pod["spec"]["nodeName"]==host_info[role][4]
+            assert witness.status(tenant)["writerFence"]["writers"]==admitted["identities"]
+            print("PASS: native scheduling of exact consumed pair, actual CRI task data/trust mounts, strict startup and HTTPS Gitea initialization; routing remains disabled",flush=True)
+            # Native E2EE client fixture on the disposable kind worker's
+            # network namespace. The actual tenant Pods still deny exec,
+            # port-forward and public routing. This is a private synthetic
+            # pairing test, not the public account device API.
+            from account_coordinator import call_host_request
+            from io import BytesIO
+            first_sequences={r:witness.status(tenant)["writerFence"]["leases"][r]["sequence"] for r in ROLES}
+            started_live=time.monotonic()
+            def renew_hosts():
+                health()
+                for r in ROLES:
+                    request={"tenant":tenant,"alias":pinned["accountBootstrapAlias"],"action":"handoff-renew",
+                             "consumptionDigest":permit_input["consumptionDigest"]}
+                    proof=verify(call_host_request(local_cfg["hosts"][host_info[r][5]],request),
+                                 witness.trust(tenant)[r]["publicKey"])
+                    lease=witness.status(tenant)["writerFence"]["leases"][r]
+                    assert proof["runtimeVerified"] and proof["permitDigest"]==digest(lease["envelope"])
+                    assert proof["expiresUnix"]>time.time()+10
+            sync_pod=obj("-n",tenant,"get","pod","sync-0")
+            sync_ip=sync_pod["status"]["podIP"]
+            node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",host_info["sync"][4]))
+            netns=f"/proc/{node_pid}/ns/net"
+            client_name="gtmd-account-client-"+suffix
+            client_root=root/"client"
+            for d in (client_root,client_root/"state",client_root/"files"):
+                d.mkdir(mode=0o700)
+                os.chown(d,1000,1000)
+            client_key=secrets.token_hex(24)
+            folder_password=secrets.token_hex(32)
+            sync_secret=approver.get(ns+"/secrets/gtmd-sync-runtime")
+            server_key=base64.b64decode(sync_secret["data"]["api-key"]).decode("ascii")
+            # Native client from the same tested Syncthing binary, isolated
+            # from the data/trust paths and no role private keys.
+            run("podman","run","-d","--name",client_name,"--pull=never","--network","ns:"+netns,
+                "--cap-drop=ALL","--user","1000:1000","--entrypoint","syncthing",
+                "-v",str(client_root)+":/test",sync_image_id,"serve","--home=/test/state",
+                "--no-browser","--no-restart","--no-upgrade","--no-port-probing",
+                "--gui-address=127.0.0.1:18384","--gui-apikey="+client_key)
+            stack.callback(run,"podman","rm","-f",client_name,check=False)
+            def st(host,key,path,body=None,method=None):
+                # stdin only so diagnostic exceptions contain no API key or
+                # client encryption password; method and body are explicit.
+                request={"url":"http://"+host+"/rest/"+path,"key":key,"body":body,
+                         "method":method or ("POST" if body is not None else "GET")}
+                cmd="""import json,sys,urllib.request
+v=json.load(sys.stdin)
+r=urllib.request.Request(v['url'],data=json.dumps(v['body']).encode() if v['body'] is not None else None,
+ headers={'X-API-Key':v['key'],'Content-Type':'application/json'},method=v['method'])
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout=5) as res:
+ raw=res.read(4194305)
+ if len(raw)>4194304: raise ValueError('oversized REST response')
+ print(json.dumps(json.loads(raw) if raw else None))
+"""
+                raw=run("nsenter","--net="+netns,sys.executable,"-c",cmd,data=json.dumps(request).encode(),timeout=10)
+                return json.loads(raw)
+            client_addr="127.0.0.1:18384"
+            server_addr=sync_ip+":8384"
+            deadline=time.monotonic()+120
+            while True:
+                renew_hosts()
+                try:
+                    client_id=st(client_addr,client_key,"system/status")["myID"]
+                    server_id=st(server_addr,server_key,"system/status")["myID"]
+                    break
+                except (RuntimeError,ValueError,KeyError):
+                    if time.monotonic()>=deadline:
+                        raise AssertionError("native Syncthing API unavailable")
+                    time.sleep(2)
+            assert server_id==json.loads((trust/"sync"/"startup.json").read_text())["deviceId"]
+            for addr,key in ((client_addr,client_key),(server_addr,server_key)):
+                options=st(addr,key,"config/options")
+                options.update(globalAnnounceEnabled=False,localAnnounceEnabled=False,relaysEnabled=False,natEnabled=False)
+                st(addr,key,"config/options",options,method="PUT")
+            remote=st(server_addr,server_key,"config/defaults/device")
+            remote.update(deviceID=client_id,name="disposable-client",addresses=["dynamic"],untrusted=False)
+            st(server_addr,server_key,"config/devices",remote)
+            remote=st(client_addr,client_key,"config/defaults/device")
+            remote.update(deviceID=server_id,name="encrypted-server",addresses=["tcp://"+sync_ip+":22000"],untrusted=True)
+            st(client_addr,client_key,"config/devices",remote)
+            folder=st(server_addr,server_key,"config/folders/notes")
+            assert folder["type"]=="receiveencrypted"
+            folder["devices"]=[{"deviceID":server_id},{"deviceID":client_id}]
+            st(server_addr,server_key,"config/folders/notes",folder,method="PUT")
+            folder=st(client_addr,client_key,"config/defaults/folder")
+            folder.update(id="notes",label="synthetic notes",path="/test/files",type="sendreceive",
+                          devices=[{"deviceID":client_id},{"deviceID":server_id,"encryptionPassword":folder_password}])
+            st(client_addr,client_key,"config/folders",folder)
+            plaintext=("PRIVATE_GTMD_"+secrets.token_hex(24)+"\n").encode()
+            (client_root/"files"/"synthetic-note.md").write_bytes(plaintext)
+            def repo_cmd(role,*args):
+                repo=host_info[role][1]/REPOSITORY[role]
+                return run("nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
+                           "git","-c","safe.directory="+str(repo),"--git-dir",str(repo),*args)
+            deadline=time.monotonic()+240
+            while True:
+                renew_hosts()
+                heads={r:repo_cmd(r,"rev-parse","refs/heads/main").strip() for r in ROLES}
+                if heads["sync"]==heads["history"] and heads["sync"].decode()!=final["refs"]["refs/heads/main"]:
+                    break
+                assert time.monotonic()<deadline,"encrypted sync/HTTPS push did not converge"
+                time.sleep(2)
+            for r in ROLES:
+                tree=repo_cmd(r,"ls-tree","-r","--name-only",heads[r].decode())
+                assert tree and b"synthetic-note.md" not in tree
+                archive=repo_cmd(r,"archive","--format=tar",heads[r].decode())
+                assert plaintext.strip() not in archive
+                cipher=client_root/("cipher-"+r)
+                cipher.mkdir(mode=0o755)
+                with tarfile.open(fileobj=BytesIO(archive)) as tar:
+                    tar.extractall(cipher,filter="data")
+                (cipher/".stfolder").mkdir(exist_ok=True)
+                for base,dirs,files in os.walk(cipher):
+                    os.chmod(base,0o755)
+                    for name in files:
+                        os.chmod(Path(base)/name,0o644)
+                restored=client_root/("restored-"+r)
+                restored.mkdir(mode=0o700)
+                os.chown(restored,1000,1000)
+                renew_hosts()
+                run("podman","run","--rm","--pull=never","--network","none","--user","1000:1000",
+                    "--entrypoint","syncthing","-v",str(cipher)+":/cipher:ro","-v",str(restored)+":/plain",
+                    sync_image_id,"decrypt","--folder-id","notes","--password="+folder_password,"--to=/plain","/cipher",
+                    timeout=45)
+                assert (restored/"synthetic-note.md").read_bytes()==plaintext
+            # Sustain the actual process across at least one full original
+            # lease lifetime and verify independently advancing sequences.
+            while time.monotonic()-started_live<70:
+                renew_hosts()
+                time.sleep(2)
+            renew_hosts()
+            for r in ROLES:
+                assert witness.status(tenant)["writerFence"]["leases"][r]["sequence"]>first_sequences[r]
+                pod=obj("-n",tenant,"get","pod",r+"-0")
+                assert pod["status"]["containerStatuses"][0]["restartCount"]==0
+            print("PASS: real receiveencrypted client transfer, matching ciphertext Git on both native writer Pods, independent decryptions and sustained scoped permit renewal; no public routing enabled",flush=True)
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
-            print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite or writer",flush=True)
+            print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite; native first writer epoch",flush=True)
         except Exception:
             for name in containers:
                 log = subprocess.run(["docker","logs",name],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)

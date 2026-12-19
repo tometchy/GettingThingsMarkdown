@@ -317,6 +317,7 @@ jobs:
         run: docker build -f server/storage-controller/Dockerfile -t gtm/storage-controller:ci .
       - name: Prepare disposable role-local mount propagation roots
         run: |
+          sudo install -d -m 0755 /var/lib/gtmd /var/lib/gtmd/writer-trust
           for role in sync history; do
             path="/run/gtmd-account-e2e/$role"
             sudo install -d -m 0700 "$path"

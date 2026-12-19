@@ -1028,8 +1028,9 @@ rounds ask only a stale role for a real new guarded lease if the second host
 was slow; if both leases still do not overlap safely, stop and diagnose the
 host latency/witness connection, never extend the expiry locally. Never remove scheduling gates
 manually, weaken the native admission policy, change identities or delete
-claims. Sustained renewal and gate release are not yet implemented here; do not
-activate or route. Prepare verified runtime configuration as described below,
+claims. The following development procedure implements a restricted gate release
+and role-local renewal, subject to exact-head native verification. Do not
+activate public routing. Prepare verified runtime configuration as described below,
 before making the reservation. Reproduce in
 `python3 tests/integration/account-admission.py` (fixture CAS) and the existing
 `storage-controller-kind` Actions job (native HTTP/LVM/SSH/Kubernetes).
@@ -1069,3 +1070,53 @@ immutable Secret, stop and investigate; no automatic deletion/overwrite.
 Reproduce with `python3 tests/integration/account-admission.py` and the
 native HTTP account test, which generates real runtime material in disposable
 CI. This operation does not authorize scheduling or routing.
+
+### 2026-12-19 — restricted initial gate release and independent renewal
+
+Development only, synthetic accounts, exact immutable admission plan. Use
+the operator credentials and arguments for `--publish-writer-permits`;
+the new `--release-writer-gates --releaser-token <protected token>`
+must run **outside** the public API process. The distinct token is for
+the native Kubernetes service account gtm-account-admission-releaser.
+Pass the same JSON stdin with consumptionDigest. This operation creates the
+closed initial isolation policy and private History Service, then releases
+the two original scheduling gates only after the current signed pair and
+leases agree. An uncertain or partial response must be retried using the
+identical digest, never replacement Pods or a manual patch. Observe
+`kubectl -n "$TENANT" get pods -o wide` and the role-local signed proof;
+readiness alone is insufficient. Verify exact UID, configured original Node
+UID, expected PVCs, strict startup logs, History HTTPS and scoped permit
+sequence. Public account routing stays disabled.
+
+Before release, arrange continuous independent renewal on each original host.
+Install the optional gtmd-account-permit@.service and .timer units from
+infrastructure/storage-health after the existing root-owned account host
+wrapper has been installed. Create directory
+`/etc/gtmd/account-host/renew` with root:root 0700 and file
+`/etc/gtmd/account-host/renew/$TENANT.json` with root:root 0600:
+`{"tenant":"<gtm tenant>","alias":"<original opaque alias>","action":"handoff-renew","consumptionDigest":"<canonical SHA-256 of signed consumption>"}`.
+Use the same file on each host, not the other host's keys or token. Run
+`systemctl daemon-reload`, then
+`systemctl enable --now "gtmd-account-permit@$TENANT.timer"` independently
+on both hosts. Check `systemctl status "gtmd-account-permit@$TENANT.service"`
+and compare the witness sequence and permit.json expiry. For one-shot
+diagnosis as root, run
+`/etc/gtmd/account-host/gtmd-account-host < /etc/gtmd/account-host/renew/$TENANT.json`
+without logging response bytes; inspect only state/reason and signed
+proof. The coordinator's private `--renew-writer-permits` operation also
+reviews both hosts, without gate or route changes. A missed renewal is
+fail-closed at the existing PID1 guard deadline. Never extend expiry
+locally, re-enroll, reset refs or temporarily disable the guard.
+
+Stop on `account_live_runtime_identity_mismatch`,
+`account_live_runtime_mount_mismatch`, `account_live_runtime_trust_mismatch`,
+`account_scheduled_node_mismatch` or `account_gate_release_state_changed`.
+Inspect the actual role CRI inventory and task mountinfo, exact native LV
+UUID, PVC/PV binding, and the public trust directory (not private keys).
+For `account_gate_release_lease_expiring` verify role renewal timing and
+quorum connection; retry the identical release. Expired leases do not
+authorize a new anchor or changed role. The initial epoch is not a general
+restart after data/config changes; normal re-anchoring/checkpoint/restart,
+production network policy enforcement, timer scaling and failover remain
+open. Native tests exercise the wrapper and running tasks, not installed
+systemd timers; no permanent client or third data copy.

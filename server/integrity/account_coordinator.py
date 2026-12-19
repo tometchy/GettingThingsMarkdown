@@ -79,6 +79,9 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     startup_witness_public_key_mismatch conflicting_startup_record
     invalid_account_initial_permit_request account_initial_permit_not_current
     account_initial_startup_record_changed account_initial_permit_publication_uncertain
+    account_live_identity_mismatch account_live_runtime_identity_mismatch account_live_runtime_changed
+    account_live_runtime_mount_mismatch account_live_runtime_trust_mismatch account_live_mount_missing
+    account_scheduled_node_mismatch account_live_mount_requires_enrollment account_live_plan_required
     writer_permit_expired_or_invalid writer_permit_identity_mismatch returned_permit_identity_mismatch
     invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
     invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
@@ -689,9 +692,9 @@ def consume_writer_admission(kube,alias_client,coordinator,cfg,tenant,alias,witn
 
 
 def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,
-                           *,clock=time.time,receive=call_host_request):
-    """Initial paired permits published on role hosts; no gate or route change."""
-    from account_workload import gated_identities
+                           *,clock=time.time,receive=call_host_request,released=False):
+    """Paired first-epoch permits published on role hosts; no route change."""
+    from account_workload import paired_workloads
     from writer_fence import account_admission_consumed,account_admission_plan
     from tenant_config import bootstrap_trust
     from writer_guard import Guard
@@ -704,13 +707,13 @@ def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_
                 and receipt["generation"]==state["generation"] and receipt["anchorDigest"]==state["anchorDigest"]
                 and f["epoch"]==1 and f["phase"]=="open" and f["writers"]==receipt["writers"]
                 and state["challenge"] is None and state["repair"] is None and state.get("providerHandoff") is None
-                and gated_identities(kube,tenant,receipt["plan"])==f["writers"],
+                and paired_workloads(kube,tenant,receipt["plan"],released=released)[0]==f["writers"],
                 "account_initial_permit_not_current")
         return state,receipt
     state,receipt=current()
     hosts=enrolled_hosts(state,cfg)
     trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
-    request={"tenant":tenant,"alias":alias,"action":"handoff-permit",
+    request={"tenant":tenant,"alias":alias,"action":"handoff-renew" if released else "handoff-permit",
              "consumptionDigest":consumption_digest}
     proofs={r:receive(hosts[r],request) for r in ROLES}
     # Native verification on the second host can consume much of the first
@@ -735,11 +738,95 @@ def publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_
         require(proof=={"schema":1,"kind":"account_initial_permit_published","tenant":tenant,"role":role,
                        "consumptionDigest":consumption_digest,"startupDigest":receipt["startupDigests"][role],
                        "permitDigest":digest(envelope),"expiresUnix":lease["expiresUnix"],
-                       "verifiedUnix":proof["verifiedUnix"]}
+                       "verifiedUnix":proof["verifiedUnix"],
+                       **({"runtimeVerified":proof["runtimeVerified"]} if released else {})}
+                and (not released or type(proof["runtimeVerified"]) is bool)
                 and type(proof["verifiedUnix"]) is int and clock()-60<=proof["verifiedUnix"]<=clock()+5
                 and lease["expiresUnix"]>clock()+10,"account_initial_permit_publication_uncertain")
     return {"state":"account_initial_permits_published","tenant":tenant,
             "consumptionDigest":consumption_digest,"proofs":proofs,"activationAllowed":False}
+
+
+def release_writer_gates(kube,releaser,coordinator,cfg,tenant,alias,public,consumption_digest,
+                         *,clock=time.time,receive=call_host_request):
+    """Retry-safe, one-way native gate release; never change routing.
+
+    A partial patch is not an activation receipt. Both role-local proofs
+    and exact unexpired leases are reviewed again on retry, including when
+    a previous request made one role schedulable but lost its ACK.
+    """
+    from account_workload import GATE,paired_workloads,ensure
+    from writer_fence import account_admission_consumed
+    from tenant_config import bootstrap_trust
+    from writer_guard import Guard
+    published=publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,
+                        consumption_digest,clock=clock,receive=receive,released=True)
+    state=coordinator.call({"action":"status","tenant":tenant})
+    receipt=account_admission_consumed(state,public)
+    trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
+    def review():
+        current=coordinator.call({"action":"status","tenant":tenant})
+        require(current==state and digest(current["accountAdmissionConsumed"])==consumption_digest
+                and current["generation"]==receipt["generation"] and current["anchorDigest"]==receipt["anchorDigest"]
+                and current["writerFence"]["epoch"]==1 and current["writerFence"]["phase"]=="open"
+                and current["writerFence"]["writers"]==receipt["writers"]
+                and current["challenge"] is None and current["repair"] is None
+                and current.get("providerHandoff") is None,
+                "account_gate_release_state_changed")
+        pair,phases=paired_workloads(kube,tenant,receipt["plan"],released=True)
+        require(pair==receipt["writers"],"account_live_identity_mismatch")
+        for role in ROLES:
+            proof=verify(published["proofs"][role],trust[role]["publicKey"])
+            lease=current["writerFence"]["leases"][role]
+            Guard(tenant,role,pair[role],public,wall=clock).check(lease["envelope"])
+            require(proof["permitDigest"]==digest(lease["envelope"])
+                    and lease["expiresUnix"]>clock()+10,"account_gate_release_lease_expiring")
+        return pair,phases
+    ns="/api/v1/namespaces/"+tenant
+    selector={"gtm.io/tenant":tenant,"app":"history"}
+    port={"name":"https","port":3000,"protocol":"TCP","targetPort":3000}
+    review()
+    # Keep public clients closed. Only DNS and Sync -> History HTTPS are
+    # needed during initial startup; a later independently authorized
+    # routing transition must replace this startup isolation deliberately.
+    policy_spec={"podSelector":{},"policyTypes":["Ingress","Egress"],
+        "ingress":[{"from":[{"podSelector":{"matchLabels":{"app":"sync","gtm.io/tenant":tenant}}}],
+                    "ports":[{"protocol":"TCP","port":3000}]}],
+        "egress":[{"to":[{"podSelector":{"matchLabels":selector}}],"ports":[{"protocol":"TCP","port":3000}]},
+                  {"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},
+                          "podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}],
+                   "ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]}]}
+    ensure(releaser,"/apis/networking.k8s.io/v1/namespaces/"+tenant+"/networkpolicies","gtmd-initial-isolation",
+           {"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
+            "metadata":{"name":"gtmd-initial-isolation","namespace":tenant},"spec":policy_spec},
+           lambda v:v["metadata"].get("namespace")==tenant and v["metadata"].get("name")=="gtmd-initial-isolation"
+                and not v["metadata"].get("deletionTimestamp") and v["spec"]==policy_spec)
+    ensure(releaser,ns+"/services","history",{"apiVersion":"v1","kind":"Service",
+             "metadata":{"name":"history","namespace":tenant},
+             "spec":{"type":"ClusterIP","selector":selector,"ports":[port]}},
+           lambda v: v["metadata"].get("namespace")==tenant and v["metadata"].get("name")=="history"
+                and not v["metadata"].get("deletionTimestamp") and v["spec"]["type"]=="ClusterIP"
+                and v["spec"].get("clusterIP") not in (None,"","None")
+                and not v["spec"].get("externalIPs") and v["spec"]["selector"]==selector
+                and v["spec"]["ports"]==[port])
+    for role in ("history","sync"):
+        pair,phases=review()
+        if phases[role]!="gated":
+            continue
+        path=ns+"/pods/"+role+"-0"
+        pod=kube.get(path)
+        m=pod["metadata"]
+        require(m["uid"]==pair[role]["podUid"] and pod["spec"]["schedulingGates"]==[{"name":GATE}],
+                "account_gate_release_workload_changed")
+        releaser.patch(path,[{"op":"test","path":"/metadata/uid","value":m["uid"]},
+            {"op":"test","path":"/metadata/resourceVersion","value":m["resourceVersion"]},
+            {"op":"test","path":"/spec/schedulingGates","value":[{"name":GATE}]},
+            {"op":"remove","path":"/spec/schedulingGates"}])
+    _,phases=review()
+    require(all(v!="gated" for v in phases.values()),"account_gate_release_incomplete")
+    return {"state":"account_writer_gates_released","tenant":tenant,"consumptionDigest":consumption_digest,
+            "activationAllowed":False}
+
 
 
 def resume_account(alias_client,coordinator,cfg,tenant,alias,witness_public,state,*,clock=time.time):
@@ -1015,6 +1102,9 @@ def main():
     operation.add_argument("--reserve-writer-admission",action="store_true")
     operation.add_argument("--consume-writer-admission",action="store_true")
     operation.add_argument("--publish-writer-permits",action="store_true")
+    operation.add_argument("--renew-writer-permits",action="store_true")
+    operation.add_argument("--release-writer-gates",action="store_true")
+    p.add_argument("--releaser-token")
     p.add_argument("--witness-public")
     a = p.parse_args()
     try:
@@ -1057,14 +1147,22 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
-        elif a.publish_writer_permits:
+        elif a.publish_writer_permits or a.renew_writer_permits or a.release_writer_gates:
             import sys
             trust_file(a.witness_public)
             request=decode(sys.stdin.buffer.read(MAX+1))
             require(isinstance(request,dict) and set(request)=={"consumptionDigest"},
                     "invalid_account_initial_permit_request")
-            result=publish_writer_permits(args[0],coordinator,args[4],a.tenant,a.alias,a.witness_public,
-                        request["consumptionDigest"])
+            if a.release_writer_gates:
+                require(a.releaser_token is not None,"account_gate_releaser_required")
+                trust_file(a.releaser_token,private=True)
+                require(Path(a.releaser_token).resolve()!=Path(a.kube_token).resolve(),
+                        "account_admission_actors_not_independent")
+                result=release_writer_gates(args[0],Kube(a.kube_endpoint,a.kube_ca,a.releaser_token),
+                        coordinator,args[4],a.tenant,a.alias,a.witness_public,request["consumptionDigest"])
+            else:
+                result=publish_writer_permits(args[0],coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                        request["consumptionDigest"],released=a.renew_writer_permits)
         elif a.consume_writer_admission:
             import sys
             trust_file(a.witness_public)
