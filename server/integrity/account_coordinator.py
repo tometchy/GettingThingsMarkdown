@@ -82,6 +82,9 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_live_identity_mismatch account_live_runtime_identity_mismatch account_live_runtime_changed
     account_live_runtime_mount_mismatch account_live_runtime_trust_mismatch account_live_mount_missing
     account_scheduled_node_mismatch account_live_mount_requires_enrollment account_live_plan_required
+    account_live_writer_not_running account_live_permit_changed account_live_snapshot_changed
+    account_live_snapshot_mismatch account_live_config_ref_changed account_live_config_symbolic_ref
+    account_live_repository_path_mismatch account_live_git_read_only account_live_git_read_failed
     writer_permit_expired_or_invalid writer_permit_identity_mismatch returned_permit_identity_mismatch
     invalid_account_host_request invalid_local_cri_socket runtime_inventory_incomplete
     invalid_or_duplicate_sandbox_id runtime_container_without_sandbox account_runtime_writer_present
@@ -302,10 +305,47 @@ def enrolled_hosts(status,cfg):
     return hosts
 
 
+def read_live_account(alias_client,coordinator,cfg,tenant,alias,public,state,*,receive=call_host_request,clock=time.time):
+    """Dual read of only the committed account; no writer mutation or route."""
+    from tenant_config import live_account_snapshot,validate_account,validate_technical
+    consumption_digest=digest(state["accountAdmissionConsumed"])
+    def snapshot():
+        return live_account_snapshot(coordinator.call({"action":"status","tenant":tenant}),
+                                     public,tenant,alias,consumption_digest)
+    original=snapshot()
+    watermark=original[1]["accountWatermark"]
+    def bound():
+        current=alias_client.call({"action":"alias-status","alias":alias})
+        require(current.get("tenant")==tenant and current.get("state")=="bound"
+                and current.get("routingAllowed") is False,"account_read_alias_mismatch")
+        return current
+    reservation=bound()
+    hosts=enrolled_hosts(state,cfg)
+    request={"tenant":tenant,"alias":alias,"action":"read-live","consumptionDigest":consumption_digest}
+    records=[]
+    for role in ROLES:
+        record=receive(hosts[role],request)
+        require(isinstance(record,dict) and record.get("tenant")==tenant
+                and record.get("routingAlias")==alias and record.get("version")==watermark["version"]
+                and digest(record)==watermark["recordDigest"],"account_read_watermark_mismatch")
+        validate_account(record["account"])
+        validate_technical(record["technical"])
+        records.append(record)
+    require(records[0]==records[1] and bound()==reservation and snapshot()==original,
+            "account_live_snapshot_changed")
+    return records[0]
+
+
+
 def read_account(alias_client,coordinator,cfg,tenant,alias,witness_public,*,receive=call_host_request,
                  account_challenge=None,clock=time.time):
     """Compare independently decrypted snapshots with the same signed watermark."""
     from tenant_config import validate_account, validate_technical
+    initial=coordinator.call({"action":"status","tenant":tenant})
+    if initial.get("writerFence") is not None:
+        require(account_challenge is None,"account_live_update_not_implemented")
+        return read_live_account(alias_client,coordinator,cfg,tenant,alias,witness_public,
+                                 initial,receive=receive,clock=clock)
     def snapshot():
         return current(coordinator,witness_public,tenant,include_account_watermark=True,
                        account_challenge=account_challenge,clock=clock)
@@ -989,6 +1029,7 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     record=load(tenant,alias)
     if action in ("lookup-id","lookup-id-for-auth"):
         return api_projection(record)
+    require(status.get("writerFence") is None,"account_live_update_not_implemented")
     account=request["account"]
     validate_account(account)
     expected=request["expectedVersion"]

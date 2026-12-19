@@ -1092,3 +1092,11 @@ gate removal. Initial isolation and private History Service precede gate
 release. This development path cannot activate public routes or advance
 live anchors; the signed consumption receipt is historical, not a live
 routing record. Native test evidence required.
+
+**Development 2026-12-19 — closed first-epoch live account read and native image import:** CI 50486743460 at 9e41cbe7e182ddb76858baeea30292e63568874c failed native storage-controller-kind on the direct OCI import before scheduled runtime assertions. The fixture now uses native kind image-archive loading for the exact target nodes and validates prepared image config ID, imported manifest digest/config and CRI digest alias; no mutable tag admission. The unchanged account may be read from both original running replicas via the private host command read-live (exact signed consumption digest, original anchor/watermark, current permit, native task/mount proof). Git reads the fixed gtm-tenant ref as UID/GID 1000 with no groups/capabilities, pinned no-symlink/no-cross-mount repository components, bounded output and timeout; host verifies the record and coordinator compares both independently decrypted records against the signed watermark. Only lease revision churn is tolerated. The native fixture also checks existing authenticated account and login after encrypted main moves. New exact-head native CI is mandatory. This does not authorize public routing, live account mutation, restart from a changed live anchor, new service, permanent replica or production cutover.
+
+The witness schema, CAS and signing authorities are unchanged. The shared
+first_account_writer_state check authenticates the historical consumption
+against the current initial epoch and original writer identities. A live
+read is not an ordinary frozen recovery snapshot and never advances
+the watermark or sets activationAllowed/routingAllowed.

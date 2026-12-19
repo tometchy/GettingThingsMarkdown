@@ -484,7 +484,7 @@ def pool_config(kube, witness, storage, pool, request, machine_id, *, clock=time
             "invalid_account_source_url")
     allocation = reconcile(kube,witness,storage,pool["storageClass"],tenant,alias,
                            pool["clouds"],pool["requests"],apply=False,clock=clock,
-                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew"), gated_plan=gated_plan,released=released)
+                           bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live"), gated_plan=gated_plan,released=released)
     require(allocation["state"] == "allocated" and allocation["activationAllowed"] is False,
             "account_final_allocation_not_verified")
     volumes={}
@@ -727,6 +727,143 @@ def read_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
         return read_current(age)
 
 
+@contextmanager
+def pinned_live_repository(root,role):
+    """Pin each component without following data-writer-controlled symlinks."""
+    def open_path(stack):
+        flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+        fd=os.open(root,flags)
+        stack.callback(os.close,fd)
+        mount=fd_mount_id(fd)
+        dev=os.fstat(fd).st_dev
+        for part in Path(REPOSITORY[role]).parts:
+            fd=os.open(part,flags,dir_fd=fd)
+            stack.callback(os.close,fd)
+            require(fd_mount_id(fd)==mount and os.fstat(fd).st_dev==dev,
+                    "account_live_repository_path_mismatch")
+        st=os.fstat(fd)
+        require(st.st_uid==UID and st.st_gid==UID and not st.st_mode&0o022,
+                "account_live_repository_path_mismatch")
+        return fd,(dev,st.st_ino,mount)
+    with ExitStack() as stack:
+        try:
+            fd,identity=open_path(stack)
+        except OSError as exc:
+            raise RecoveryError("account_live_repository_path_mismatch") from exc
+        yield fd
+        # Reject directory substitution during the read; never re-open a
+        # path component as root using a writer-controlled symlink.
+        try:
+            with ExitStack() as verify_stack:
+                _,actual=open_path(verify_stack)
+                require(actual==identity,"account_live_repository_path_mismatch")
+        except OSError as exc:
+            raise RecoveryError("account_live_repository_path_mismatch") from exc
+
+
+def live_git_read(repo_fd,*args):
+    """Never invoke root Git on a repository writable by the data process."""
+    require(args and args[0] in ("symbolic-ref","rev-parse","ls-tree","rev-list","log","cat-file","for-each-ref"),
+            "account_live_git_read_only")
+    env={"PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":"/nonexistent",
+         "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,
+         "GIT_NO_REPLACE_OBJECTS":"1","GIT_NO_LAZY_FETCH":"1","GIT_TERMINAL_PROMPT":"0","GIT_OPTIONAL_LOCKS":"0"}
+    command=["/usr/bin/setpriv","--reuid=1000","--regid=1000","--clear-groups",
+             "--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all",
+             "/usr/bin/git","--no-pager","--git-dir=.","-c","protocol.allow=never",
+             "-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false",*args]
+    # Enter the pinned directory before dropping privileges. Git uses a
+    # relative path, so the role UID needs no access through root-owned
+    # pool ancestors. The directory FD is not inherited by Git.
+    deadline=time.monotonic()+15
+    with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          stdin=subprocess.DEVNULL,env=env,cwd=f"/proc/self/fd/{repo_fd}") as proc:
+        data=bytearray()
+        try:
+            while True:
+                left=deadline-time.monotonic()
+                require(left>0 and bool(select.select([proc.stdout],[],[],left)[0]),
+                        "account_live_git_read_failed")
+                part=os.read(proc.stdout.fileno(),min(65536,MAX+1-len(data)))
+                if not part:
+                    break
+                data.extend(part)
+                require(len(data)<=MAX,"account_live_git_read_failed")
+            require(deadline>time.monotonic(),"account_live_git_read_failed")
+            code=proc.wait(timeout=max(0.01,deadline-time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    if args[0]=="symbolic-ref" and code==1 and not data:
+        return b""
+    require(code==0,"account_live_git_read_failed")
+    return bytes(data)
+
+
+
+def read_live_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
+                   config_public,public,plan,*,clock=time.time):
+    """Read the already committed account from the exact running role.
+
+    Do not scan mutable main or use a pre-writer/frozen bypass. Account ref
+    and signed watermark stay fixed; no mutation or routing authorization.
+    """
+    from tenant_config import live_account_snapshot,load_live_account
+    from account_workload import TRUST_ROOT,paired_workloads
+    from writer_guard import Guard
+    tenant,role,alias=cfg["tenant"],cfg["role"],cfg["alias"]
+    def enrolled():
+        state=witness.call({"action":"status","tenant":tenant})
+        require(initial_permit_plan(state,public,request)==plan,"account_initial_permit_not_current")
+        return state
+    def snapshot():
+        return live_account_snapshot(enrolled(),public,tenant,alias,request["consumptionDigest"])
+    anchored=snapshot()
+    receipt=anchored[1]["receipt"]
+    ids=receipt["writers"]
+    roles=bootstrap_trust(enrolled(),{"tenant":tenant,"alias":alias})
+    replica=existing_identity(key_root,tenant,".pem")
+    age=existing_identity(key_root,tenant,".age")
+    require(fingerprint(replica,True)==roles[role]["fingerprint"]
+            and age_recipient(age)==roles[role]["ageRecipient"],"bootstrap_local_identity_mismatch")
+    with locked_role(kube,witness,storage,cfg,lvm,cri,machine_id,clock=clock,
+                     prepare_volumes=True,enrolled=enrolled,bound_only=True,gated_plan=plan,
+                     writer_ids=ids) as (volumes,_,check):
+        directory=Path(TRUST_ROOT)/tenant/role
+        require(directory.resolve(strict=True)==directory
+                and all(p.stat().st_uid==0 and not p.stat().st_mode&0o022 for p in (directory,*directory.parents)),
+                "untrusted_startup_directory")
+        record=decode(read(trusted_file(directory/"startup.json")))
+        require(digest(record)==receipt["startupDigests"][role] and record["identity"]==ids[role]
+                and public_der(trusted_file(directory/"witness.pub"))==public_der(public),
+                "account_initial_startup_record_changed")
+        def verify_running():
+            observed=check()
+            expected={"data":observed["mountDevices"][role+"-data"]}
+            if role=="sync":
+                expected["files"]=observed["mountDevices"]["sync-live"]
+            pair,phases=paired_workloads(kube,tenant,plan,released=True)
+            require(pair==ids and record["mounts"]==expected,"account_live_identity_mismatch")
+            task=account_runtime_view(cri,tenant,role,ids[role],phases[role])
+            require(task is not None,"account_live_writer_not_running")
+            verify_account_runtime(cri,task,ids[role],role,expected,directory)
+            permit=decode(read(trusted_file(directory/"permit.json")))
+            Guard(tenant,role,ids[role],public,wall=clock).check(permit)
+            require(enrolled()["writerFence"]["leases"][role]["envelope"]==permit,
+                    "account_live_permit_changed")
+            require(snapshot()==anchored,"account_live_snapshot_changed")
+        verify_running()
+        root=Path(volumes[role+"-data"]["mount"])
+        with pinned_live_repository(root,role) as repo:
+            value=load_live_account(repo,snapshot,tenant,config_public,age,live_git_read)
+        require(value["recipients"]==sorted(v["ageRecipient"] for v in roles.values()),
+                "bootstrap_enrolled_recipients_mismatch")
+        verify_running()
+        return value
+
+
+
 def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
                          config_public,witness_public,sync_image,*,clock=time.time,history_image=None,gated_plan=None):
     """Exact checkpoint read; optional promotion is an explicit LOCAL operation only."""
@@ -901,21 +1038,12 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
 
 
 def initial_permit_plan(state,public,request):
-    from writer_fence import account_admission_consumed,account_admission_plan
+    from writer_fence import first_account_writer_state
     require(set(request)=={"tenant","alias","action","consumptionDigest"}
-            and request["action"] in ("handoff-permit","handoff-renew") and state["tenant"]==request["tenant"],
+            and request["action"] in ("handoff-permit","handoff-renew","read-live"),
             "invalid_account_initial_permit_request")
-    consumed=account_admission_consumed(state,public)
-    f=state["writerFence"]
-    plan=account_admission_plan(state,consumed["plan"])
-    require(request["alias"]==consumed["alias"]
-            and request["consumptionDigest"]==digest(state["accountAdmissionConsumed"])
-            and digest(plan)==consumed["planDigest"]
-            and state["generation"]==consumed["generation"] and state["anchorDigest"]==consumed["anchorDigest"]
-            and f["epoch"]==1 and f["phase"]=="open" and f["writers"]==consumed["writers"]
-            and state["challenge"] is None and state["repair"] is None and state.get("providerHandoff") is None,
-            "account_initial_permit_not_current")
-    return plan
+    return first_account_writer_state(state,public,request["tenant"],request["alias"],
+                                      request["consumptionDigest"])["plan"]
 
 
 def publish_initial_permit(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,request,
@@ -970,8 +1098,18 @@ def publish_initial_permit(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
                 # A non-running writer can only start from the original
                 # anchored refs; strict in-container preflight checks the
                 # rest of the stopped native state before starting services.
-                require(refs(Path(cfg["volumes"][role+"-data"]["mount"])/REPOSITORY[role])==record["refs"],
-                        "account_initial_startup_record_changed")
+                repo=Path(cfg["volumes"][role+"-data"]["mount"])/REPOSITORY[role]
+                if released:
+                    # Even a stopped task may have changed its Git config
+                    # during previous live execution. Never use root Git
+                    # on any released role, including restart diagnosis.
+                    with pinned_live_repository(Path(cfg["volumes"][role+"-data"]["mount"]),role) as fd:
+                        lines=live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").decode().splitlines()
+                    require(len(lines)==len(record["refs"]) and
+                            set(lines)=={name+" "+oid for name,oid in record["refs"].items()},
+                            "account_initial_startup_record_changed")
+                else:
+                    require(refs(repo)==record["refs"],"account_initial_startup_record_changed")
             return running is not None
         verify_runtime()
         guard=Guard(tenant,role,ids[role],public,wall=clock)
@@ -1579,7 +1717,7 @@ def main():
                 request = decode(raw)
                 require(isinstance(request,dict)
                         and (set(request)=={"tenant","alias"} or (a.bootstrap_inventory and
-                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew")))
+                             request.get("action") in ("bootstrap-source","bootstrap-target","read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live")))
                         and isinstance(request["tenant"],str) and TENANT.fullmatch(request["tenant"]),
                         "invalid_account_host_request")
                 check_alias(request["alias"])
@@ -1621,7 +1759,7 @@ def main():
                 print(json.dumps(result,separators=(",",":")))
                 return 0
             gated_plan=None
-            if request and request.get("action") in ("handoff-startup","handoff-permit","handoff-renew"):
+            if request and request.get("action") in ("handoff-startup","handoff-permit","handoff-renew","read-live"):
                 # Authenticate the reservation before any exception to the
                 # empty API namespace guard. The host still requires empty CRI.
                 from writer_fence import account_admission_reservation
@@ -1636,13 +1774,13 @@ def main():
                 else:
                     gated_plan=initial_permit_plan(state,public,request)
             cfg=pool_config(kube,witness,storage,decode(read(a.pool_inventory)),request,machine,
-                            gated_plan=gated_plan,released=request.get("action")=="handoff-renew") if request else decode(read(a.host_inventory))
+                            gated_plan=gated_plan,released=request.get("action") in ("handoff-renew","read-live")) if request else decode(read(a.host_inventory))
             host_paths_outside_volumes(cfg,paths,key_root if request else None)
             if request:
-                if request.get("action")!="handoff-renew":
+                if request.get("action") not in ("handoff-renew","read-live"):
                     runtime_empty(cri,cfg["tenant"])
                 reservation_guard(witness,cfg["tenant"],cfg["alias"],time.time(),
-                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew"))
+                                  bound_only=request.get("action") in ("read","update-source","update-target","checkpoint-source","checkpoint-target","checkpoint-read","handoff-ready","handoff-close","handoff-admission","handoff-runtime-config","handoff-startup","handoff-permit","handoff-renew","read-live"))
                 if "action" in request:
                     transport=bootstrap_transport(decode(read(a.bootstrap_inventory)),cfg["role"],cfg["volumes"])
                     if a.prepare_history_image or a.prepare_sync_image:
@@ -1657,6 +1795,11 @@ def main():
                             identity_operation,recipients=a.backup_recipient,
                             recovery_identity=a.recovery_identity)
                         print(json.dumps({"state":result,"activationAllowed":False}))
+                        return 0
+                    if request["action"]=="read-live":
+                        record=read_live_role(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,request,
+                            transport["configPublic"],transport["witnessPublic"],gated_plan)
+                        print(json.dumps(record,separators=(",",":")),flush=True)
                         return 0
                     if request["action"] in ("handoff-permit","handoff-renew"):
                         result=publish_initial_permit(kube,witness,storage,cfg,Lvm(),cri,machine,key_root,

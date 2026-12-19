@@ -322,6 +322,25 @@ def account_admission_consumed(s,key,*,private=False):
     return data
 
 
+def first_account_writer_state(s,key,tenant,alias,consumption_digest,*,private=False):
+    """The original consumed plan is current only for its first open epoch.
+
+    Lease-only revisions may change; a new generation, repair, freeze or
+    provider handoff requires a separate protocol, never this exception.
+    """
+    receipt=account_admission_consumed(s,key,private=private)
+    require(s["tenant"]==tenant and receipt["alias"]==alias
+            and digest(s["accountAdmissionConsumed"])==consumption_digest
+            and s["generation"]==receipt["generation"] and s["anchorDigest"]==receipt["anchorDigest"]
+            and s["writerFence"]["epoch"]==1 and s["writerFence"]["phase"]=="open"
+            and s["writerFence"]["writers"]==receipt["writers"]
+            and s["challenge"] is None and s["repair"] is None and s.get("providerHandoff") is None
+            and digest(account_admission_plan(s,receipt["plan"]))==receipt["planDigest"],
+            "account_initial_permit_not_current")
+    return receipt
+
+
+
 def consume_account_admission(w,tenant,reservation_digest,proofs):
     """One existing watermarked CAS: two published strict records -> epoch 1.
 

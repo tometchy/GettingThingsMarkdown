@@ -411,32 +411,47 @@ def main(endpoints):
     pinned_images={}
     for role,node,image_id in (("sync","gtm-worker",sync_image_id),
                                ("history","gtm-worker2",history_image_id)):
-        # Pin the exact OCI manifest imported on the intended node. OCI
-        # conversion may change manifest encoding, but never image config.
+        # Use the same native kind archive loader already used by the
+        # storage-controller fixture. Docker archive is single-platform;
+        # containerd constructs its own OCI manifest on import. Re-read
+        # that manifest by digest and verify the exact prepared image
+        # config (which also binds the uncompressed layer identities).
         with tempfile.TemporaryDirectory(prefix="gtmd-kind-image-",dir="/run") as tmp:
             archive=Path(tmp)/"image.tar"
-            run("podman","save","--format","oci-archive","-o",archive,"gtm/"+role+":account-e2e",timeout=300)
+            run("podman","save","--format","docker-archive","-o",archive,
+                "gtm/"+role+":account-e2e",timeout=300)
             with tarfile.open(archive) as tar:
-                index=json.load(tar.extractfile("index.json"))
-                assert len(index["manifests"])==1
-                manifest_digest=index["manifests"][0]["digest"]
+                entries=json.load(tar.extractfile("manifest.json"))
+                assert len(entries)==1
+                raw=tar.extractfile(entries[0]["Config"]).read()
+                assert "sha256:"+hashlib.sha256(raw).hexdigest()==image_id
+            loaded=subprocess.run(["kind","load","image-archive",str(archive),"--name","gtm","--nodes",node],
+                                  stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=300)
+            if loaded.returncode:
+                # This operation contains only test image references and
+                # temporary archive paths, never credentials/account data.
+                print(loaded.stdout.decode(errors="replace")[-4000:],flush=True)
+                raise RuntimeError("native_kind_image_archive_import_failed")
+            images=run("docker","exec",node,"ctr","-n","k8s.io","images","ls").decode().splitlines()[1:]
+            matches=[]
+            for row in images:
+                parts=row.split()
+                if len(parts)<3 or not parts[0].endswith("gtm/"+role+":account-e2e"):
+                    continue
+                name,_,manifest_digest=parts[:3]
                 assert re.fullmatch(r"sha256:[a-f0-9]{64}",manifest_digest)
-                raw=tar.extractfile("blobs/sha256/"+manifest_digest[7:]).read()
+                raw=run("docker","exec",node,"ctr","-n","k8s.io","content","get",manifest_digest)
                 assert "sha256:"+hashlib.sha256(raw).hexdigest()==manifest_digest
                 assert json.loads(raw)["config"]["digest"]==image_id
+                matches.append((name,manifest_digest))
+            assert len(matches)==1,"exact imported OCI manifest missing"
+            name,manifest_digest=matches[0]
             pinned_images[role]="docker.io/gtm/"+role+"@"+manifest_digest
-            remote="/tmp/gtmd-account-"+role+".tar"
-            run("docker","cp",archive,node+":"+remote,timeout=300)
-            try:
-                run("docker","exec",node,"ctr","-n","k8s.io","images","import","--digests",remote,timeout=300)
-                images=run("docker","exec",node,"ctr","-n","k8s.io","images","ls").decode().splitlines()[1:]
-                names=[row.split()[0] for row in images if len(row.split())>=3 and row.split()[2]==manifest_digest]
-                assert names,"imported OCI digest missing"
-                if pinned_images[role] not in names:
-                    run("docker","exec",node,"ctr","-n","k8s.io","images","tag",names[0],pinned_images[role])
-                run("docker","exec",node,"crictl","inspecti",pinned_images[role])
-            finally:
-                run("docker","exec",node,"rm","-f",remote,check=False)
+            if not any(row.split()[0]==pinned_images[role] for row in images if row.split()):
+                run("docker","exec",node,"ctr","-n","k8s.io","images","tag",name,pinned_images[role])
+            # CRI must resolve the exact digest alias, not a local mutable tag.
+            info=json.loads(run("docker","exec",node,"crictl","inspecti",pinned_images[role]))
+            assert info["status"]["id"]==image_id
     print("HTTP E2E preflight: same native Gitea preparation and refresh with synthetic refs",flush=True)
     with tempfile.TemporaryDirectory(prefix="gtmd-history-preflight-",dir="/run") as tmp:
         native_history_preflight(history_image_id,Path(tmp))
@@ -1486,6 +1501,18 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout
                 pod=obj("-n",tenant,"get","pod",r+"-0")
                 assert pod["status"]["containerStatuses"][0]["restartCount"]==0
             print("PASS: real receiveencrypted client transfer, matching ciphertext Git on both native writer Pods, independent decryptions and sustained scoped permit renewal; no public routing enabled",flush=True)
+            # Existing public auth remains usable against unchanged
+            # committed tenant.json.age after live encrypted main advances.
+            # Both original role hosts independently decrypt it from their
+            # actual mounted running repository, without root Git.
+            renew_hosts()
+            assert http(a,"/api/account",200,token=changed["accessToken"])==view
+            renew_hosts()
+            assert http(b,"/api/auth/login",200,{**login,"password":new_password})["account"]==view
+            renew_hosts()
+            http(a,"/api/auth/login",401,{**login,"password":password})
+            print("PASS: live account login and read on both real APIs after encrypted main advances; account mutation and routing remain blocked",flush=True)
+
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
             print("PASS: actual HTTP, two API processes, dual native Git/age/LVM, SSH, mTLS, quorum, SMTP recovery, password change and session invalidation; no SQLite; native first writer epoch",flush=True)

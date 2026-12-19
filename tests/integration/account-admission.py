@@ -408,6 +408,112 @@ class Tests(unittest.TestCase):
         with self.assertRaises(RecoveryError):
             verify_mount_aliases([root,alias],root,"/native")
 
+    def test_running_task_mount_and_trust_binding(self):
+        from account_host import verify_account_runtime
+        cid="b"*64
+        ids=self.identities["sync"]
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)
+            process=base/"1234"
+            (process/"ns").mkdir(parents=True)
+            (process/"ns/mnt").touch()
+            (process/"cgroup").write_text("0::/kubepods/pod"+ids["podUid"]+"/"+cid+"\n")
+            trust=base/"trust"
+            trust.mkdir()
+            (process/"root/run").mkdir(parents=True)
+            (process/"root/run/gtmd-writer-fence").symlink_to(trust,target_is_directory=True)
+            rows="1 0 253:1 / /data rw - ext4 /dev/fixture rw\n2 1 253:2 / /data/files rw - ext4 /dev/fixture2 rw\n3 0 0:42 / /run/gtmd-writer-fence ro - tmpfs tmpfs rw\n"
+            (process/"mountinfo").write_text(rows)
+            class Runtime:
+                proc_root=base
+                def run(self,*args):
+                    return canonical({"status":{"id":cid,"state":"CONTAINER_RUNNING"},"info":{"pid":1234}})
+            runtime=Runtime()
+            devices={"data":"253:1","files":"253:2"}
+            verify_account_runtime(runtime,cid,ids,"sync",devices,trust)
+            for changed in (rows.replace("253:2","253:5"),
+                            rows.replace("gtmd-writer-fence ro","gtmd-writer-fence rw"),
+                            rows+"4 1 253:1 / /data/alias rw - ext4 /dev/fixture rw\n"):
+                (process/"mountinfo").write_text(changed)
+                with self.assertRaises(RecoveryError):
+                    verify_account_runtime(runtime,cid,ids,"sync",devices,trust)
+            (process/"mountinfo").write_text(rows)
+            (process/"cgroup").write_text("0::/wrong/"+cid+"\n")
+            with self.assertRaises(RecoveryError):
+                verify_account_runtime(runtime,cid,ids,"sync",devices,trust)
+
+    def test_live_repository_rejects_directory_substitution(self):
+        import os
+        from account_host import pinned_live_repository
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"volume"
+            root.mkdir()
+            repo=root/"git"
+            repo.mkdir()
+            # Run the path checks as the fixture's owner. Native live Git
+            # privilege dropping is exercised separately in the kind job.
+            with patch("account_host.UID",os.getuid()):
+                if os.getgid()!=os.getuid():
+                    self.skipTest("fixture requires same uid/gid")
+                with pinned_live_repository(root,"sync") as fd:
+                    self.assertEqual(os.fstat(fd).st_ino,repo.stat().st_ino)
+                with self.assertRaisesRegex(RecoveryError,"account_live_repository_path_mismatch"):
+                    with pinned_live_repository(root,"sync"):
+                        repo.rename(root/"old")
+                        repo.mkdir()
+                repo.rmdir()
+                repo.symlink_to(root/"old",target_is_directory=True)
+                with self.assertRaisesRegex(RecoveryError,"account_live_repository_path_mismatch"):
+                    with pinned_live_repository(root,"sync"):
+                        self.fail("followed a role-controlled symlink")
+
+    def test_live_snapshot_ignores_only_lease_churn(self):
+        from tenant_config import live_account_snapshot,load_live_account
+        receipt=self.consume()
+        public=self.keys["witness"][1]
+        cd=digest(receipt)
+        def snapshot():
+            return live_account_snapshot(self.w.status(TENANT),public,TENANT,ALIAS,cd)
+        before=snapshot()
+        self.permit("sync")
+        self.permit("history")
+        self.assertEqual(snapshot(),before)
+        for field,value in (("generation",before[0]["generation"]+1),
+                            ("challenge",{"kind":"anchor"}),("providerHandoff",{"kind":"handoff"}),
+                            ("accountWatermark",self.before["anchor"])):
+            state=self.w.status(TENANT)
+            state[field]=value
+            with self.assertRaises((RecoveryError,KeyError)):
+                live_account_snapshot(state,public,TENANT,ALIAS,cd)
+        state=self.w.status(TENANT)
+        state["writerFence"]["phase"]="frozen"
+        with self.assertRaises(RecoveryError):
+            live_account_snapshot(state,public,TENANT,ALIAS,cd)
+        with self.assertRaises(RecoveryError):
+            live_account_snapshot(self.w.status(TENANT),public,TENANT,ALIAS,"0"*64)
+        # Exact branch and signed watermark, even while unrelated main
+        # can move. A fake parser here isolates the live ref contract;
+        # the native HTTP fixture does genuine age and Git reads.
+        record={"tenant":TENANT,"routingAlias":ALIAS,"version":1,"account":{}}
+        head=before[1]["tenantRef"]
+        snap=(before[0],{**before[1],"accountWatermark":{"version":1,"recordDigest":digest(record)}})
+        current_ref=head
+        symbol=b""
+        def git_read(repo,*args):
+            if args[0]=="symbolic-ref":
+                return symbol
+            self.assertEqual(args,("rev-parse","--verify","refs/heads/gtm-tenant"))
+            return current_ref.encode()+b"\n"
+        with patch("tenant_config.read_record",return_value=record):
+            self.assertEqual(load_live_account("/fixture",lambda:snap,TENANT,None,None,git_read),record)
+            current_ref="f"*40
+            with self.assertRaisesRegex(RecoveryError,"account_live_config_ref_changed"):
+                load_live_account("/fixture",lambda:snap,TENANT,None,None,git_read)
+            current_ref=head
+            symbol=b"refs/heads/main\n"
+            with self.assertRaisesRegex(RecoveryError,"account_live_config_symbolic_ref"):
+                load_live_account("/fixture",lambda:snap,TENANT,None,None,git_read)
+
     def test_invalid_pair_no_mutation(self):
         p=deepcopy(self.proofs["sync"]["payload"])
         p["startup"]["identity"]["nodeUid"]=self.identities["history"]["nodeUid"]

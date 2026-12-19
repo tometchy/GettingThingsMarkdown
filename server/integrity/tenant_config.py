@@ -1,9 +1,10 @@
-"""Development Git-only tenant technical configuration, never live admission.
+"""Development Git-only tenant configuration, never live admission.
 
 The independently pinned current witness authenticates the entire Git
 manifest; the separate configuration signing key authenticates the document.
-Only isolated frozen staging is supported. No account login, billing or
-production credential export, and no new permanent data store.
+Writes require isolated frozen/pre-writer staging. The first consumed
+writer epoch additionally supports a read-only anchored account ref. No
+production credential export or separate permanent data store.
 """
 from pathlib import Path
 import base64
@@ -109,14 +110,14 @@ def validate_account(value):
             "config_invalid_stripe_status")
 
 
-def parents(repo, commit):
-    line = git(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
+def parents(repo, commit, *, git_read=git):
+    line = git_read(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
     require(line and line[0] == commit, "config_invalid_commit")
     return line[1:]
 
 
-def blob(repo, commit):
-    row = git(repo, "ls-tree", commit, "--", BLOB).decode().strip()
+def blob(repo, commit, *, git_read=git):
+    row = git_read(repo, "ls-tree", commit, "--", BLOB).decode().strip()
     if not row:
         return None
     meta, sep, path = row.partition("\t")
@@ -126,21 +127,21 @@ def blob(repo, commit):
     return oid
 
 
-def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_previous=True):
-    oid = blob(repo, head)
-    changed = git(repo, "log", "--first-parent", "--full-history", "--no-show-signature",
+def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_previous=True, git_read=git):
+    oid = blob(repo, head,git_read=git_read)
+    changed = git_read(repo, "log", "--first-parent", "--full-history", "--no-show-signature",
                   "--format=%H", "-n", "1", head, "--", BLOB).decode().strip()
     if oid is None:
         require(not changed, "config_deleted")
         return None
-    require(OID.fullmatch(changed) and blob(repo, changed) == oid,
+    require(OID.fullmatch(changed) and blob(repo, changed,git_read=git_read) == oid,
             "config_invalid_change_commit")
-    parent = parents(repo, changed)
-    require(len(parent) == 1 and blob(repo, parent[0]) != oid,
+    parent = parents(repo, changed,git_read=git_read)
+    require(len(parent) == 1 and blob(repo, parent[0],git_read=git_read) != oid,
             "config_requires_single_parent_change")
-    size = int(git(repo, "cat-file", "-s", oid))
+    size = int(git_read(repo, "cat-file", "-s", oid))
     require(0 < size <= MAX_CIPHER, "config_ciphertext_size")
-    encrypted = git(repo, "cat-file", "blob", oid)
+    encrypted = git_read(repo, "cat-file", "blob", oid)
     require(len(encrypted) == size, "config_ciphertext_size")
     raw = command(["age", "-d", "-i", str(age_key)], data=encrypted)
     envelope = decode(raw)
@@ -168,7 +169,7 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
         and record["previousTenant"] == parent[0], "config_binding_mismatch")
     if record["generation"] == anchor["generation"]:
         require(record["previousAnchor"] == anchor["previousDigest"], "config_anchor_binding_mismatch")
-    previous = blob(repo, parent[0])
+    previous = blob(repo, parent[0],git_read=git_read)
     require((record["version"] == 1 and previous is None and record["previousConfig"] is None)
             or (record["version"] > 1 and previous is not None
                 and isinstance(record["previousConfig"], str)
@@ -182,7 +183,7 @@ def read_record(repo, head, anchor, tenant, config_public, age_key, *, check_pre
         # syntactic shape of its digest. Rotation is intentionally unsupported
         # until historical recipient/key handling is defined.
         prior = read_record(repo, parent[0], anchor, tenant, config_public, age_key,
-                            check_previous=False)
+                            check_previous=False,git_read=git_read)
         require(prior is not None and prior["version"] + 1 == record["version"]
                 and digest(prior) == record["previousConfig"]
                 and prior["recipients"] == recipients
@@ -239,6 +240,53 @@ def load(repo, api, witness_public, tenant, config_public, age_key, *,
     check_account_watermark(record, snap)
     require(refs(repo) == manifest and snapshot() == (anchor, snap), "config_state_changed")
     return record
+
+
+def live_account_snapshot(state,public,tenant,alias,consumption_digest):
+    """Read-only authorization for precisely the consumed first writer epoch.
+
+    This is not an ordinary recovery/anchor snapshot. Main may receive
+    encrypted commits, but the committed account ref and watermark are
+    still immutable until a separate live account CAS is implemented.
+    Ignore only lease revision churn; no config update is authorized.
+    """
+    from writer_fence import first_account_writer_state
+    from recovery_witness import account_watermark,refmap
+    receipt=first_account_writer_state(state,public,tenant,alias,consumption_digest)
+    anchor=verify(state["anchor"],public)
+    manifest=refmap(state["refs"])
+    watermark=account_watermark(state["accountWatermark"],public,tenant)
+    require(anchor.get("schema")==1 and anchor.get("kind")=="generation" and anchor.get("tenant")==tenant
+            and anchor["generation"]==receipt["generation"] and digest(anchor)==receipt["anchorDigest"]
+            and anchor["refsDigest"]==receipt["refsDigest"]==digest(manifest)
+            and digest(state["accountWatermark"])==receipt["accountWatermarkDigest"]
+            and digest(state["accountEnrollment"])==receipt["enrollmentDigest"]
+            and state["trustDigest"]==receipt["trustDigest"] and watermark is not None,
+            "account_live_snapshot_mismatch")
+    return anchor,{"accountWatermark":watermark,"accountBootstrapAlias":alias,
+                   "tenantRef":manifest[TENANT],"receipt":receipt}
+
+
+def load_live_account(repo,snapshot,tenant,config_public,age_key,git_read):
+    """Read exact anchored tenant ref as the unprivileged writer UID.
+
+    The caller independently verifies the host/PVC and the current snapshot.
+    Root decrypts only the bounded signed record, never executes Git against
+    a writable live repository with root privileges.
+    """
+    anchor,snap=snapshot()
+    def read_head():
+        require(git_read(repo,"symbolic-ref","-q",TENANT)==b"",
+                "account_live_config_symbolic_ref")
+        return git_read(repo,"rev-parse","--verify",TENANT).decode().strip()
+    require(read_head()==snap["tenantRef"],"account_live_config_ref_changed")
+    record=read_record(repo,snap["tenantRef"],anchor,tenant,config_public,age_key,git_read=git_read)
+    require(record is not None,"config_missing")
+    check_account_watermark(record,snap)
+    require(read_head()==snap["tenantRef"] and snapshot()==(anchor,snap),
+            "account_live_snapshot_changed")
+    return record
+
 
 
 def stage(repo, api, witness_public, tenant, config_public, config_signing,
