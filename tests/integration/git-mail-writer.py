@@ -148,5 +148,84 @@ class GitMailWriterTests(unittest.TestCase):
             with self.assertRaises(ValueError): writer.store_vault(body)
 
 
+    def test_precreated_vault_and_runtime_directory(self):
+        import base64, json
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            base=pathlib.Path(d)
+            root=base/"sync-data"
+            root.mkdir()
+            work=root/"files"
+            work.mkdir()
+            runtime=root/".gtmd-runtime"
+            runtime.mkdir(mode=0o700)
+            remote=base/"history.git"
+            subprocess.run(["git","init","-q","--bare",str(remote)],check=True)
+            env=dict(os.environ,GIT_DIR=str(root/"git"),GIT_WORK_TREE=str(work))
+            def git(*args):
+                return subprocess.check_output(["git",*args],env=env).strip()
+            def head(ref):
+                return subprocess.check_output(["git","--git-dir",str(remote),"rev-parse",ref]).strip()
+            git("init","-q","-b","main")
+            git("config","user.name","test")
+            git("config","user.email","test@example.invalid")
+            git("commit","--allow-empty","-qm","bootstrap")
+            original=git("rev-parse","main")
+            for ref in ("gtm-vault","gtm-mail"):
+                git("update-ref","refs/heads/"+ref,original.decode())
+            git("remote","add","origin",str(remote))
+            git("push","origin","main","gtm-vault","gtm-mail")
+            raw=b"GTMV\x01"+os.urandom(136)
+            body=json.dumps({"ciphertext":base64.b64encode(raw).decode()}).encode()
+            other=json.dumps({"ciphertext":base64.b64encode(raw[:-1]+bytes([raw[-1]^1])).decode()}).encode()
+            with patch.dict(os.environ,{"GTM_MAIL_DATA_ROOT":str(root),
+                                        "GTM_RUNTIME_DATA_ROOT":str(runtime),
+                                        "GTM_SYNCTHING_API_KEY":"test-only"}):
+                # The worker may write only into its own directories;
+                # no runtime cache or temporary index in the data root.
+                root.chmod(0o500)
+                try:
+                    spec=importlib.util.spec_from_file_location("precreated_vault_writer",SCRIPT)
+                    writer=importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(writer)
+                    self.assertEqual(writer.QUOTA,runtime/"storage-quota-bytes")
+                    with self.assertRaises(writer.VaultMissing):writer.read_vault()
+                    # An interrupted dual upload preserves the exact first
+                    # candidate and original remote root; no silent reset.
+                    real_git=writer.git
+                    def lose_push(*args,**kwargs):
+                        if args[:2]==("push","origin"):
+                            raise subprocess.CalledProcessError(1,["git","push"])
+                        return real_git(*args,**kwargs)
+                    with patch.object(writer,"git",side_effect=lose_push):
+                        with self.assertRaises(subprocess.CalledProcessError):writer.store_vault(body)
+                    candidate=git("rev-parse","gtm-vault")
+                    self.assertNotEqual(candidate,original)
+                    self.assertEqual(head("gtm-vault"),original)
+                    self.assertFalse(json.loads(writer.read_vault())["replicated"])
+                    with self.assertRaises(writer.VaultConflict):writer.store_vault(other)
+                    self.assertTrue(json.loads(writer.store_vault(body))["replicated"])
+                    self.assertEqual(head("gtm-vault"),candidate)
+                    self.assertEqual(writer.read_vault(),writer.store_vault(body))
+                    self.assertEqual(git("show","gtm-vault:vault.enc"),raw)
+                    self.assertEqual(git("rev-parse","main"),original)
+                    self.assertEqual(head("main"),original)
+                    self.assertEqual(list(work.iterdir()),[])
+                    self.assertEqual(list(runtime.iterdir()),[])
+                    # An empty branch which no longer matches the original
+                    # main is not a new account. No replacement vault.
+                    git("update-ref","refs/heads/gtm-vault",original.decode())
+                    subprocess.run(["git","--git-dir",str(remote),"update-ref",
+                                    "refs/heads/gtm-vault",original.decode()],check=True)
+                    git("commit","--allow-empty","-qm","advance main")
+                    git("push","origin","main")
+                    with self.assertRaises((ValueError,subprocess.CalledProcessError,writer.VaultConflict)):
+                        writer.store_vault(other)
+                    self.assertEqual(git("rev-parse","gtm-vault"),original)
+                    self.assertEqual(head("gtm-vault"),original)
+                finally:
+                    root.chmod(0o700)
+
+
 if __name__ == "__main__":
     unittest.main()

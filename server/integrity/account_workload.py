@@ -190,6 +190,7 @@ def workload(tenant,role,settings,hostname,node_uid,pvc_uids):
                    env("GTM_GIT_URL","https://"+history_host+":3000/archive/history.git"),
                    env("GTM_GIT_USERNAME","sync"),env("GTM_GIT_LFS_ENABLED","false"),
                    env("GTM_ISOLATED_LIVE_VOLUME","true"),
+                   env("GTM_RUNTIME_DATA_ROOT","/data/.gtmd-runtime"),
                    env("GTM_STORAGE_QUOTA_BYTES",str(settings["quotaBytes"]))]
         ports=[("api",8384),("mail",8385),("tcp",22000),("integrity",8390)]
     else:

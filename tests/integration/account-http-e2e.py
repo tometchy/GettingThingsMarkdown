@@ -514,7 +514,9 @@ def main(endpoints):
             ("source","serverAuth"), ("target","clientAuth"), ("smtp","serverAuth"))}
         storage = {"storageClasses":[CLASS], "nodes":[]}
         clouds = dict(zip(ROLES, ("a","b")))
-        requests = {"sync-data":64*1024**2,"sync-live":64*1024**2,"history-data":64*1024**2}
+        # Leave the existing mandatory 64 MiB disk reserve intact while
+        # permitting a tiny real encrypted mail write on the data LV.
+        requests = {"sync-data":128*1024**2,"sync-live":64*1024**2,"history-data":64*1024**2}
         cfg = {"storageClass":CLASS,"clouds":clouds,"requests":requests,"hosts":{}}
         host_info, authority_cfg, role_mounts = {}, {}, {}
         # The two disposable roles share one kernel/device mapper. Isolate
@@ -591,7 +593,7 @@ def main(endpoints):
             vg_uuid = run("lvm","vgs","--noheadings","-o","vg_uuid",vg).decode().strip()
             slots, mounts = {}, []
             # Different native LVs on the same Sync host, one History LV.
-            # Best-fit sorts equal-size PVs by name, so data precedes live.
+            # Data's larger disposable capacity leaves room for the mandatory reserve.
             for claim in (("sync-data","sync-live") if role=="sync" else ("history-data",)):
                 pv_name = "ci-http-"+claim+"-"+suffix
                 mount = pool/pv_name
@@ -600,7 +602,7 @@ def main(endpoints):
                 apply({"apiVersion":"v1","kind":"PersistentVolume",
                     "metadata":{"name":pv_name,"labels":{"gtmd.io/account-pool":"true"},
                     "annotations":{"gtmd.io/node":node_name,"gtmd.io/node-uid":node["uid"],"gtmd.io/disk-id":disk_id}},
-                    "spec":{"storageClassName":CLASS,"capacity":{"storage":"64Mi"},"accessModes":["ReadWriteOnce"],
+                    "spec":{"storageClassName":CLASS,"capacity":{"storage":str(requests[claim]//1024**2)+"Mi"},"accessModes":["ReadWriteOnce"],
                     "persistentVolumeReclaimPolicy":"Retain","local":{"path":str(mount)},
                     "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
                         {"key":"kubernetes.io/hostname","operator":"In","values":[node["labels"]["kubernetes.io/hostname"]]}]}]}}}})
@@ -930,6 +932,12 @@ def main(endpoints):
             assert re.fullmatch(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}",prepared["deviceId"])
             assert prepared["checkpoint"]["engineVersion"]=="v2.1.7"
             assert prepare_role("sync",sync_image_id).get("reason")=="account_sync_stage_exists"
+            # Protected parent; only the precreated runtime subdirectory
+            # is writable to the worker before initial writer admission.
+            runtime_ns=["nsenter","--mount=/proc/"+str(daemons["sync"].pid)+"/ns/mnt"]
+            sync_data=role_mounts["sync"][0]
+            assert run(*runtime_ns,"stat","-c","%u:%g",sync_data).strip()==b"0:0"
+            assert run(*runtime_ns,"stat","-c","%u:%g:%a",sync_data/".gtmd-runtime").strip()==b"1000:1000:700"
             ns=["nsenter","--mount=/proc/"+str(daemons["sync"].pid)+"/ns/mnt"]
             live=role_mounts["sync"][1]
             assert run(*ns,"stat","-c","%u:%g",live).strip()==b"1000:1000"
@@ -1493,6 +1501,83 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout
                         raise AssertionError("native Syncthing API unavailable")
                     time.sleep(2)
             assert server_id==json.loads((trust/"sync"/"startup.json").read_text())["deviceId"]
+            def repo_cmd(role,*args):
+                repo=host_info[role][1]/REPOSITORY[role]
+                # Fixture-only synthetic data. Do not interpret Sync's
+                # container worktree setting as a host directory.
+                return run("nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
+                           "git","-c","safe.directory="+str(repo),"--git-dir",str(repo),"--work-tree=.",*args)
+            def private_worker(host,path,expected,key=None,body=None):
+                # Private synthetic test from the kind node namespace; no
+                # public route, secret command arguments or raw error log.
+                request={"url":"http://"+host+path,"key":key,"body":body}
+                code="""import json,sys,urllib.request,urllib.error
+v=json.load(sys.stdin)
+req=urllib.request.Request(v['url'],data=json.dumps(v['body']).encode() if v['body'] is not None else None,
+ headers={'X-API-Key':v['key'],'Content-Type':'application/json'} if v['key'] is not None else {})
+try:
+ res=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=12)
+except urllib.error.HTTPError as ex:
+ res=ex
+with res:
+ raw=res.read(4194305)
+ if len(raw)>4194304: raise ValueError('oversized response')
+ print(json.dumps({'status':res.status,'body':raw.decode() if res.status==200 else None}))
+"""
+                result=json.loads(run("nsenter","--net="+netns,sys.executable,"-c",code,
+                    data=json.dumps(request).encode(),timeout=20))
+                assert result["status"]==expected,f"private worker {path.split('/')[1]}: expected {expected}, got {result['status']}"
+                return result["body"]
+            # The actual UID 1000 scanners must publish successful scans
+            # on both roles before the native test mutates any Git branch.
+            history_ip=obj("-n",tenant,"get","pod","history-0")["status"]["podIP"]
+            deadline=time.monotonic()+90
+            while True:
+                renew_hosts()
+                try:
+                    health_metrics=[private_worker(ip+":8390","/metrics",200) for ip in (sync_ip,history_ip)]
+                    if all(re.search(r"gtmd_git_integrity_last_success_unixtime [1-9][0-9]*\.",m) for m in health_metrics):
+                        break
+                except (RuntimeError,ValueError,AssertionError):
+                    pass
+                assert time.monotonic()<deadline,"native integrity scanner has no successful scan"
+                time.sleep(2)
+            print("PASS: real native role scanners published private successful integrity observations",flush=True)
+            # Mandatory vault onboarding precedes the synthetic first
+            # note. Test the existing ciphertext-only private worker, not
+            # the still-disabled public /api/vault or actual user keys.
+            worker=sync_ip+":8385"
+            raw_vault=b"GTMV\x01"+secrets.token_bytes(136)
+            envelope={"ciphertext":base64.b64encode(raw_vault).decode()}
+            private_worker(worker,"/vault",404,key=server_key)
+            renew_hosts()
+            stored=json.loads(private_worker(worker,"/vault",200,key=server_key,body=envelope))
+            assert stored=={**envelope,"replicated":True}
+            assert json.loads(private_worker(worker,"/vault",200,key=server_key))==stored
+            assert json.loads(private_worker(worker,"/vault",200,key=server_key,body=envelope))==stored
+            private_worker(worker,"/vault",409,key=server_key,
+                body={"ciphertext":base64.b64encode(raw_vault[:-1]+bytes([raw_vault[-1]^1])).decode()})
+            for r in ROLES:
+                assert repo_cmd(r,"show","refs/heads/gtm-vault:vault.enc")==raw_vault
+                assert repo_cmd(r,"rev-parse","refs/heads/main").strip().decode()==final["refs"]["refs/heads/main"]
+            renew_hosts()
+            # Same existing private ciphertext queue: real authenticated
+            # HTTP ACK only after both native Git refs agree. The synthetic
+            # envelope contains no plaintext or user key.
+            message={"id":uuid.uuid4().hex,"wrappedKey":secrets.token_hex(32),
+                     "nonce":secrets.token_hex(12),"tag":secrets.token_hex(16),
+                     "ciphertext":secrets.token_hex(48),"receivedUtc":"2026-12-19T00:00:00Z"}
+            mail_id=hashlib.sha256(json.dumps(message,sort_keys=True).encode()).hexdigest()
+            path="/mail/"+mail_id
+            assert json.loads(private_worker(worker,path,200,key=server_key,body=message))==message
+            assert json.loads(private_worker(worker,path,200,key=server_key,body=message))==message
+            assert repo_cmd("sync","rev-parse","refs/heads/gtm-mail")==repo_cmd("history","rev-parse","refs/heads/gtm-mail")
+            for r in ROLES:
+                assert json.loads(repo_cmd(r,"show","refs/heads/gtm-mail:.gtmd/inbox/"+mail_id+".json"))==message
+            usage=json.loads(private_worker(worker,"/usage",200,key=server_key))
+            assert usage["quotaBytes"]==settings["quotaBytes"] and usage["freeBytes"]>usage["reserveBytes"]
+            print("PASS: native private ciphertext vault, exact retry/conflict, dual Git encrypted mail ACK and immutable quota observation",flush=True)
+            renew_hosts()
             for addr,key in ((client_addr,client_key),(server_addr,server_key)):
                 options=st(addr,key,"config/options")
                 options.update(globalAnnounceEnabled=False,localAnnounceEnabled=False,relaysEnabled=False,natEnabled=False)
@@ -1518,10 +1603,6 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout
             # Syncthing client runs as 1000 and must own the source note.
             os.chown(note,1000,1000)
             assert note.stat().st_uid==1000 and note.stat().st_mode & 0o400
-            def repo_cmd(role,*args):
-                repo=host_info[role][1]/REPOSITORY[role]
-                return run("nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
-                           "git","-c","safe.directory="+str(repo),"--git-dir",str(repo),*args)
             deadline=time.monotonic()+240
             while True:
                 renew_hosts()

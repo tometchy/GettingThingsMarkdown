@@ -274,6 +274,18 @@ def check_live_root(volumes, *, bound_only):
     # or permission to enroll/start a writer.
 
 
+def check_sync_runtime_root(root, *, initially_empty=False):
+    """Pinned worker-private scratch/status directory on the existing data LV."""
+    path=root/".gtmd-runtime"
+    local_tree(root,path,reason="account_sync_runtime_directory_invalid")
+    st=path.stat()
+    require(root.stat().st_uid==0 and not root.stat().st_mode&0o022
+            and st.st_uid==st.st_gid==UID and stat.S_IMODE(st.st_mode)==0o700,
+            "account_sync_runtime_directory_invalid")
+    if initially_empty:
+        empty_children(path,set())
+
+
 def check_history_root(root, *, bound_only):
     """Only a completed pre-writer promotion may have a worker-owned root."""
     st=root.stat()
@@ -766,18 +778,21 @@ def live_git_read(repo_fd,*args):
     require(args and args[0] in ("symbolic-ref","rev-parse","ls-tree","rev-list","log","cat-file","for-each-ref"),
             "account_live_git_read_only")
     env={"PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":"/nonexistent",
-         "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,
+         "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,"GIT_COMMON_DIR":".",
          "GIT_NO_REPLACE_OBJECTS":"1","GIT_NO_LAZY_FETCH":"1","GIT_TERMINAL_PROMPT":"0","GIT_OPTIONAL_LOCKS":"0"}
     command=["/usr/bin/setpriv","--reuid=1000","--regid=1000","--clear-groups",
              "--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all",
-             "/usr/bin/git","--no-pager","--git-dir=.","--work-tree=.","-c","protocol.allow=never",
+             "/usr/bin/git","--no-pager","--git-dir=.","--bare","-c","protocol.allow=never",
              "-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false",*args]
     # Enter the pinned directory before dropping privileges. Git uses a
     # relative path, so the role UID needs no access through root-owned
-    # pool ancestors. --work-tree=. explicitly overrides the Sync
-    # container's /data/files setting (which is not a host path). None
-    # of the allowed Git commands uses the worktree or mutates it.
-    # The directory FD is not inherited by Git.
+    # pool ancestors. Explicit GIT_COMMON_DIR=. with --bare uses the
+    # pinned directory as the common Git object/ref store and ignores
+    # the container-only core.worktree. --work-tree=. alone canonicalizes
+    # through inaccessible host ancestors on Git 2.56. Both Git 2.47
+    # and 2.56 support this bare/common-dir combination. None of the
+    # allowed commands uses a worktree or mutates it. The directory FD
+    # is not inherited by Git.
     deadline=time.monotonic()+15
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                           stdin=subprocess.DEVNULL,env=env,cwd=f"/proc/self/fd/{repo_fd}") as proc:
@@ -980,6 +995,7 @@ def read_checkpoint_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,re
                         "epoch":1,"mounts":mounts,"refs":snap["refs"],"anchor":state["anchor"]}
                 if role=="sync":
                     from sync_startup import configuration
+                    check_sync_runtime_root(root,initially_empty=True)
                     record.update({k:summary[k] for k in ("deviceId","folderId","identitySha256")})
                     record["checkpoint"]={k:summary[k] for k in ("engineVersion","homeDigest","markerDigest","filesDigest")}
                 else:
@@ -1204,8 +1220,9 @@ def prepare_sync_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
         manifest=refs(repo)
         require(not git(repo,"ls-tree","-r",manifest["refs/heads/main"]),
                 "account_sync_requires_empty_main")
-        require(not home.exists() and not home.is_symlink() and files.stat().st_uid==0,
-                "account_sync_stage_exists")
+        runtime=data/".gtmd-runtime"
+        require(not home.exists() and not home.is_symlink() and files.stat().st_uid==0
+                and not runtime.exists() and not runtime.is_symlink(),"account_sync_stage_exists")
         for root in (data,files):
             free=os.statvfs(root)
             require(free.f_bavail*free.f_frsize>=32*1024*1024,
@@ -1239,6 +1256,12 @@ def prepare_sync_role(kube,witness,storage,cfg,lvm,cri,machine_id,key_root,
         verify_state(home,files,result["checkpoint"],120)
         require(verify_worktree(repo,files,manifest["refs/heads/main"],120,sync_marker=True)["files"]==0,
                 "account_sync_requires_empty_main")
+        # No worker owns the entire data root. Only this empty sibling of
+        # Git and the native home is writable for the existing runtime
+        # status, local quota cache and transient alternate-index files.
+        runtime.mkdir(mode=0o700)
+        os.chown(runtime,UID,UID)
+        check_sync_runtime_root(data,initially_empty=True)
         for root in (data,files):
             command(["sync","-f",str(root)], operation="account_sync_fsync")
         check()

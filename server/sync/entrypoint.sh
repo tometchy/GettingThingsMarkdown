@@ -55,11 +55,15 @@ else
   git remote add origin "$GTM_GIT_URL"
 fi
 /usr/local/bin/commit-loop.sh &
+# The required initial-account layout has a protected data root and a
+# role-local writable sibling for runtime metadata. Legacy layout stays
+# unchanged. No monitor status belongs in the user notes or Git objects.
+RUNTIME_STATUS="${GTM_RUNTIME_DATA_ROOT:-/data}/integrity.json"
 # Read-only local Git integrity scan; structured logs + atomic status.
 # The worker does not authorize failover or destructive repair.
-python3 /usr/local/bin/git_integrity.py watch /data/git /data/integrity.json --role sync &
-python3 /usr/local/bin/git_integrity.py watchdog /data/integrity.json --role sync &
-python3 /usr/local/bin/git_integrity.py metrics /data/integrity.json &
+python3 /usr/local/bin/git_integrity.py watch /data/git "$RUNTIME_STATUS" --role sync &
+python3 /usr/local/bin/git_integrity.py watchdog "$RUNTIME_STATUS" --role sync &
+python3 /usr/local/bin/git_integrity.py metrics "$RUNTIME_STATUS" &
 # Already encrypted mail has a separate Git branch, never native receiveencrypted bytes.
 python3 /usr/local/bin/mail-files.py &
 if [ "${GTM_GIT_LFS_ENABLED:-false}" = "true" ]; then

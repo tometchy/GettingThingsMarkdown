@@ -631,35 +631,45 @@ class Tests(unittest.TestCase):
             # final component alone does not reproduce Git's path error.
             invisible=base/"missing-parent"/"files"
             git("config","core.worktree",str(invisible))
+            import shutil
+            executables=list(dict.fromkeys(("/usr/bin/git",shutil.which("git") or "/usr/bin/git")))
             real_popen=subprocess.Popen
             calls=[]
+            selected=executables[0]
             def run(command,**kwargs):
                 # Native CI executes the actual setpriv command as root;
                 # here exercise the real Git/FD/pipe logic as the already
                 # unprivileged fixture owner and verify every required flag.
                 self.assertEqual(command[:8],["/usr/bin/setpriv","--reuid=1000","--regid=1000",
                     "--clear-groups","--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all"])
-                self.assertEqual(command[8:12],["/usr/bin/git","--no-pager","--git-dir=.","--work-tree=."])
+                self.assertEqual(command[8:12],["/usr/bin/git","--no-pager","--git-dir=.","--bare"])
+                self.assertEqual(kwargs["env"]["GIT_COMMON_DIR"],".")
+                self.assertNotIn("GIT_WORK_TREE",kwargs["env"])
                 self.assertNotIn("pass_fds",kwargs)
                 calls.append(kwargs["cwd"])
-                return real_popen(command[8:],**kwargs)
+                return real_popen([selected,*command[9:]],**kwargs)
             with patch("account_host.UID",os.getuid()),patch("account_host.subprocess.Popen",side_effect=run):
                 with pinned_live_repository(root,"sync") as fd:
                     base.chmod(0)
                     try:
-                        self.assertEqual(live_git_read(fd,"symbolic-ref","-q","refs/heads/gtm-tenant"),b"")
-                        self.assertEqual(live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant").strip(),head)
-                        self.assertEqual(live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").strip(),
-                                         b"refs/heads/gtm-tenant "+head)
-                        self.assertIn(b"fixture",live_git_read(fd,"cat-file","-p",head.decode()))
-                        with self.assertRaisesRegex(RecoveryError,"account_live_git_read_only"):
-                            live_git_read(fd,"update-ref","refs/heads/gtm-tenant","0"*40)
-                        with patch("account_host.MAX",10):
-                            with self.assertRaisesRegex(RecoveryError,"account_live_git_read_failed"):
-                                live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant")
+                        for selected in executables:
+                            with self.subTest(git=selected):
+                                self.assertEqual(live_git_read(fd,"symbolic-ref","-q","refs/heads/gtm-tenant"),b"")
+                                self.assertEqual(live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant").strip(),head)
+                                self.assertEqual(live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").strip(),
+                                                 b"refs/heads/gtm-tenant "+head)
+                                self.assertIn(b"fixture",live_git_read(fd,"cat-file","-p",head.decode()))
+                                self.assertEqual(live_git_read(fd,"ls-tree","-r",head.decode()),b"")
+                                self.assertEqual(live_git_read(fd,"rev-list","--max-count=1",head.decode()).strip(),head)
+                                self.assertEqual(live_git_read(fd,"log","--format=%H","-1",head.decode()).strip(),head)
+                                with self.assertRaisesRegex(RecoveryError,"account_live_git_read_only"):
+                                    live_git_read(fd,"update-ref","refs/heads/gtm-tenant","0"*40)
+                                with patch("account_host.MAX",10):
+                                    with self.assertRaisesRegex(RecoveryError,"account_live_git_read_failed"):
+                                        live_git_read(fd,"rev-parse","--verify","refs/heads/gtm-tenant")
                     finally:
                         base.chmod(0o700)
-                    self.assertEqual(calls,[f"/proc/self/fd/{fd}"]*5)
+                    self.assertEqual(calls,[f"/proc/self/fd/{fd}"]*(8*len(executables)))
 
     def test_live_snapshot_ignores_only_lease_churn(self):
         from tenant_config import live_account_snapshot,load_live_account
