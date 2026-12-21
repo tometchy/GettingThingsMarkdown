@@ -790,6 +790,134 @@ class Tests(unittest.TestCase):
         with self.assertRaises(RecoveryError):
             self.permit("sync")
 
+    def test_live_retention_reserved_roots_only_and_dual_ack(self):
+        from retention_protection import PREFIX,MIN_SECONDS,reserve,open_intent,cancel_intent,extend_incident,intent_status
+        signed=self.consume()
+        receipt=verify(signed,self.keys["witness"][1])
+        cd=digest(signed)
+        public=self.keys["witness"][1]
+        old=self.w.status(TENANT)
+        hold="a"*32
+        path_digest="d"*64
+        reserved=open_intent(self.w,TENANT,hold,path_digest)
+        ticket=verify(reserved["ticket"],public)
+        ref=PREFIX+hold
+        root=old["refs"]["refs/heads/main"]
+        self.assertEqual(ticket["oid"],root)
+        self.assertEqual(ticket["ref"],ref)
+        self.assertIsNone(reserved["notBeforeUnix"])
+        self.assertFalse(reserved["retentionConfirmed"])
+        permits={r:self.permit(r) for r in ROLES}
+        ch=verify(self.w.challenge(TENANT,"anchor",purpose="account_live_append"),public)
+        self.assertEqual(ch["retentionRefs"],{ref:root})
+        # Resume the same reserved ticket after partial installation, even
+        # under an active challenge; do not introduce a new reservation.
+        self.assertEqual(verify(reserve(self.w,TENANT,hold,old["generation"])["ticket"],public),ticket)
+        with self.assertRaisesRegex(RecoveryError,"retention_requires_current_open_anchor"):
+            reserve(self.w,TENANT,"b"*32,old["generation"])
+        canceled=cancel_intent(self.w,TENANT,hold,path_digest)
+        self.assertEqual(canceled["intent"]["state"],"canceled")
+        def evidence(role,manifest):
+            return self.sign(role,{"schema":1,"kind":"replica_scan","tenant":TENANT,"role":role,"cloud":role,
+                "challengeDigest":digest(ch),"refs":manifest,"verifiedUnix":self.now,"appendOnlyVerified":True,
+                "consumptionDigest":cd,"startupDigest":receipt["startupDigests"][role],"permit":permits[role],
+                "runtimeId":("a" if role=="sync" else "b")*64})
+        new={**old["refs"],ref:root}
+        before=self.w.status(TENANT)
+        for sm,hm in ((new,old["refs"]),({**new,ref:"c"*40},)*2,
+                      ({**old["refs"],PREFIX+"b"*32:root},)*2):
+            with self.assertRaises(RecoveryError):
+                self.w.anchor(TENANT,evidence("sync",sm),evidence("history",hm))
+            self.assertEqual(before,self.w.status(TENANT))
+        self.backend.lose=True
+        with self.assertRaisesRegex(RecoveryError,"lost_response"):
+            self.w.anchor(TENANT,evidence("sync",new),evidence("history",new))
+        self.w=self.make_witness()
+        current=self.w.status(TENANT)
+        self.assertEqual(current["refs"],new)
+        self.assertEqual(current["generation"],old["generation"]+1)
+        self.assertEqual(current["accountAdmissionConsumed"],signed)
+        self.assertEqual(current["accountWatermark"],old["accountWatermark"])
+        status=intent_status(current,current["retentionHolds"][hold])
+        self.assertEqual(status["protectedSinceUnix"],self.now)
+        self.assertEqual(status["notBeforeUnix"],self.now+MIN_SECONDS)
+        self.assertEqual(status["confirmedGeneration"],current["generation"])
+        self.assertEqual(status["intent"]["state"],"canceled")
+        self.assertFalse(status["purgeAllowed"])
+        self.assertFalse(status["independentRetentionVerified"])
+        self.assertEqual(self.permit("sync"),permits["sync"])
+        until=self.now+MIN_SECONDS+3600
+        self.assertEqual(extend_incident(self.w,TENANT,until)["holdUntilUnix"],until)
+        after=self.w.status(TENANT)
+        self.assertEqual(intent_status(after,after["retentionHolds"][hold])["effectiveNotBeforeUnix"],until)
+        ch=verify(self.w.challenge(TENANT,"anchor",purpose="account_live_append"),public)
+        self.assertEqual(ch["retentionRefs"],{})
+        for manifest in (old["refs"],{**new,ref:"d"*40}):
+            with self.assertRaises(RecoveryError):
+                self.w.anchor(TENANT,evidence("sync",manifest),evidence("history",manifest))
+        self.assertEqual(self.w.anchor(TENANT,evidence("sync",new),evidence("history",new)),current["anchor"])
+
+    def test_private_live_retention_resumes_partial_hosts_and_lost_ack(self):
+        from account_coordinator import confirm_live_retention
+        from retention_protection import PREFIX,MIN_SECONDS
+        signed=self.consume()
+        receipt=verify(signed,self.keys["witness"][1])
+        cd=digest(signed)
+        public=self.keys["witness"][1]
+        old=self.w.status(TENANT)
+        hold="a"*32
+        ref=PREFIX+hold
+        root=old["refs"]["refs/heads/main"]
+        data={r:dict(old["refs"]) for r in ROLES}
+        permit={r:self.permit(r) for r in ROLES}
+        missing=True
+        class Client:
+            def call(_,request):
+                if request["action"]=="alias-status":
+                    return {"tenant":TENANT,"state":"bound","routingAllowed":False}
+                return dispatch(self.w,request)
+        client=Client()
+        def receive(host,request):
+            action=request["action"]
+            common={"schema":1,"tenant":TENANT,"role":host,"consumptionDigest":cd,
+                    "startupDigest":receipt["startupDigests"][host],"permit":permit[host],
+                    "runtimeId":("a" if host=="sync" else "b")*64,"verifiedUnix":self.now}
+            if action=="handoff-retention-install":
+                ticket=verify(request["ticket"],public)
+                self.assertEqual(ticket["oid"],root)
+                self.assertEqual(ticket["ref"],ref)
+                if host=="history" and missing:
+                    raise RecoveryError("host_unavailable")
+                present=ref in data[host]
+                data[host][ref]=root
+                return self.sign(host,{**common,"kind":"account_retention_root_installed",
+                  "ticketDigest":digest(request["ticket"]),"ref":ref,"oid":root,"alreadyPresent":present})
+            self.assertEqual(action,"handoff-live-scan")
+            ch=verify(request["challenge"],public)
+            return self.sign(host,{**common,"kind":"replica_scan","cloud":host,
+                   "challengeDigest":digest(ch),"refs":data[host],"appendOnlyVerified":True})
+        def call(h=hold):
+            return confirm_live_retention(None,client,client,None,TENANT,ALIAS,public,cd,old["generation"],
+                                          old["anchorDigest"],h,clock=lambda:self.now,receive=receive)
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}), \
+                patch("account_coordinator.publish_writer_permits"), \
+                patch("account_workload.paired_workloads",return_value=(self.identities,{r:"scheduled" for r in ROLES})):
+            with self.assertRaisesRegex(RecoveryError,"host_unavailable"):
+                call()
+            self.assertNotIn(ref,self.w.status(TENANT)["refs"])
+            self.assertIsNone(self.w.status(TENANT)["retentionHolds"][hold]["protectedSinceUnix"])
+            self.assertIn(ref,data["sync"])
+            self.assertNotIn(ref,data["history"])
+            self.w.challenge(TENANT,"anchor",purpose="account_live_append")
+            missing=False
+            result=call()
+            self.assertEqual(result["state"],"account_retention_dual_anchored")
+            self.assertEqual(result["hold"]["notBeforeUnix"]-result["hold"]["protectedSinceUnix"],MIN_SECONDS)
+            self.assertEqual(call(),result)
+            with self.assertRaisesRegex(RecoveryError,"account_live_append_generation_conflict"):
+                call("b"*32)
+            self.assertEqual(data["sync"],data["history"])
+
     def test_public_vault_ack_requires_existing_signed_dual_anchor(self):
         from account_coordinator import account_vault
         from tenant_config import vault_ciphertext

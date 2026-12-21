@@ -412,7 +412,9 @@ class Witness:
                 require(s.get("accountBootstrapAlias") is None or s.get("writerFence") is not None,
                         "account_pre_enrollment_requires_alias_challenge")
             if purpose=="account_live_append":
-                challenge.update(purpose=purpose,consumptionDigest=consumption,expiresUnix=now+120)
+                from retention_protection import pending_roots
+                challenge.update(purpose=purpose,consumptionDigest=consumption,expiresUnix=now+120,
+                                 retentionRefs=pending_roots(s))
             s["challenge"] = challenge
             return sign(challenge, self.key)
 
@@ -463,7 +465,12 @@ class Witness:
                 require(not vault_created or a[vault]==old[vault],"account_live_append_vault_already_created")
                 vault_created=vault_created or a[vault]!=old[vault]
                 mutable={"refs/heads/main","refs/heads/gtm-vault","refs/heads/gtm-mail"}
-                require(set(a)==set(old) and all(a[k]==old[k] for k in set(old)-mutable),
+                from retention_protection import pending_roots
+                allowed=pending_roots(s)
+                added=set(a)-set(old)
+                require(ch.get("retentionRefs",{})==allowed and set(old)<=set(a)
+                        and added<=set(allowed) and all(a[k]==old[k] for k in set(old)-mutable)
+                        and all(a[k]==allowed[k] for k in added),
                         "account_live_append_protected_ref_changed")
                 # No generation churn on an empty scan, but clear this exact
                 # verified challenge in the existing watermarked CAS.

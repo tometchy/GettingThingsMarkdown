@@ -324,7 +324,13 @@ def account_admission_consumed(s,key,*,private=False):
 
 def live_append_challenge_matches(s, challenge, consumption_digest):
     """An append-only scan may coexist with the same original running epoch."""
-    return (isinstance(challenge,dict) and challenge.get("schema")==1
+    from git_integrity import IntegrityError,retention_roots
+    try:
+        roots=retention_roots(challenge.get("retentionRefs",{})) if isinstance(challenge,dict) else None
+    except IntegrityError:
+        return False
+    return (roots is not None and not set(roots)&set(s["refs"])
+            and isinstance(challenge,dict) and challenge.get("schema")==1
             and challenge.get("kind")=="anchor" and challenge.get("purpose")=="account_live_append"
             and challenge.get("tenant")==s["tenant"] and challenge.get("generation")==s["generation"]
             and challenge.get("anchorDigest")==s["anchorDigest"]

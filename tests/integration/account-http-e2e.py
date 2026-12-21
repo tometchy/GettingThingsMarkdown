@@ -354,7 +354,7 @@ def native_live_git_preflight():
     """Real root-to-role privilege drop and private mount before long E2E."""
     import account_host
     from unittest.mock import patch
-    from account_host import live_git_read,pinned_live_repository,scan_live_repository
+    from account_host import live_git_read,pinned_live_repository,scan_live_repository,pinned_repo_operation
     with tempfile.TemporaryDirectory(prefix="gtmd-live-git-preflight-",dir="/run") as tmp:
         base=Path(tmp)
         root=base/"volume"
@@ -385,12 +385,18 @@ def native_live_git_preflight():
             assert dict(line.split(" ") for line in live_git_read(fd,"for-each-ref","--format=%(refname) %(objectname)").decode().splitlines())==expected
             assert live_git_read(fd,"rev-parse","--verify","refs/heads/main").strip()==head.encode()
             assert b"synthetic role" in live_git_read(fd,"cat-file","-p",head)
-            assert not any(m["path"].startswith("/run/gtmd-live-read-") for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
+            assert not any(m["path"].startswith(("/run/gtmd-live-read-","/run/gtmd-live-retention-")) for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
             with patch.object(account_host,"__file__",str(code/"account_host.py")):
                 assert scan_live_repository(fd,previous,15)==expected
-            assert not any(m["path"].startswith("/run/gtmd-live-read-") for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
+                ref="refs/gtmd/protected/retention-"+"a"*32
+                root={"ref":ref,"oid":first}
+                assert pinned_repo_operation(fd,"install-live-retention-root",root,15)=={**root,"alreadyPresent":False}
+                assert pinned_repo_operation(fd,"install-live-retention-root",root,15)=={**root,"alreadyPresent":True}
+                assert live_git_read(fd,"rev-parse","--verify",ref).strip()==first.encode()
+                assert scan_live_repository(fd,previous,15,{ref:first})=={**expected,ref:first}
+            assert not any(m["path"].startswith(("/run/gtmd-live-read-","/run/gtmd-live-retention-")) for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
         assert not (base/"absent").exists()
-    print("PASS: real UID/GID 1000 pinned Git reads and complete append-only fsck in a private read-only mount namespace",flush=True)
+    print("PASS: real UID/GID 1000 pinned Git reads, complete append-only fsck in a private read-only mount namespace, exact retention create-only CAS and retry",flush=True)
 
 
 def native_history_preflight(image,root):
@@ -1706,6 +1712,34 @@ with res:
             assert http(a,"/api/account",200,token=updated["accessToken"])==view
             renew_hosts()
             print("PASS: existing native dual append-only witness CAS advanced main/mail anchor preserving vault with same running writers, account watermark and live permits; public routing remains disabled",flush=True)
+
+            # Existing witness reservation, exact native protected refs on
+            # both original mounted repositories, and dual verified CAS.
+            retention_args=[*project_args[:project_args.index("--prepare-writer-runtime-config")],"--confirm-live-retention"]
+            hold_id=uuid.uuid4().hex
+            ref="refs/gtmd/protected/retention-"+hold_id
+            retention_input={"consumptionDigest":permit_input["consumptionDigest"],"expectedGeneration":after["generation"],
+                             "expectedAnchorDigest":after["anchorDigest"],"holdId":hold_id}
+            renew_hosts()
+            protected=operation(retention_args,retention_input)
+            assert protected.get("state")=="account_retention_dual_anchored",protected.get("reason")
+            hold=protected["hold"]
+            assert hold["ref"]==ref and hold["oid"]==after["refs"]["refs/heads/main"]
+            assert hold["confirmedGeneration"]==after["generation"]+1
+            assert hold["notBeforeUnix"]-hold["protectedSinceUnix"]==7*86400
+            assert hold["purgeAllowed"] is False and hold["independentRetentionVerified"] is False
+            latest=witness.status(tenant)
+            assert latest["generation"]==after["generation"]+1 and latest["anchor"]==protected["anchor"]
+            assert latest["refs"]=={**after["refs"],ref:hold["oid"]}
+            assert latest["accountAdmissionConsumed"]==after["accountAdmissionConsumed"]
+            for role in ROLES:
+                lines=repo_cmd(role,"for-each-ref","--format=%(refname) %(objectname)").decode().splitlines()
+                assert dict(line.split(" ") for line in lines)==latest["refs"]
+            assert operation(retention_args,retention_input)==protected
+            assert operation(retention_args,{**retention_input,"holdId":uuid.uuid4().hex})["state"]=="blocked"
+            renew_hosts()
+            assert http(a,"/api/account",200,token=updated["accessToken"])==view
+            print("PASS: native original-pair retention ref CAS and dual signed anchor; exact lost ACK, seven-day logical hold, no purge",flush=True)
 
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")

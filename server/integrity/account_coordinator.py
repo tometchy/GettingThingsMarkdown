@@ -86,6 +86,45 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_live_snapshot_mismatch account_live_config_ref_changed account_live_config_symbolic_ref
     account_live_repository_path_mismatch account_live_git_read_only account_live_git_read_failed
     account_live_append_challenge_required account_live_append_scan_timeout account_live_append_scan_failed account_live_append_scan_mount_leaked
+    account_live_append_scan_failed_live_bind_failed
+    account_live_append_scan_failed_live_readonly_remount_failed
+    account_live_append_scan_failed_live_bind_identity_failed
+    account_live_append_scan_failed_live_bind_io_failed
+    account_live_append_scan_failed_live_role_exec_failed
+    account_live_append_scan_failed_invalid_manifest
+    account_live_append_scan_failed_invalid_pinned_repository
+    account_live_append_scan_failed_external_or_incomplete_object_store
+    account_live_append_scan_failed_repository_missing
+    account_live_append_scan_failed_partial_clone
+    account_live_append_scan_failed_symbolic_ref
+    account_live_append_scan_failed_invalid_ref
+    account_live_append_scan_failed_protected_ref_changed
+    account_live_append_scan_failed_main_missing
+    account_live_append_scan_failed_manifest_mismatch
+    account_live_append_scan_failed_pack_index_mismatch
+    account_live_append_scan_failed_refs_changed_during_scan
+    account_live_append_scan_failed_packs_changed_during_scan
+    account_live_append_scan_failed_vault_not_initial_creation
+    account_live_append_scan_failed_scan_timeout
+    account_live_append_scan_failed_git_for-each-ref_failed
+    account_live_append_scan_failed_git_merge-base_failed
+    account_live_append_scan_failed_git_fsck_failed
+    account_live_append_scan_failed_git_verify-pack_failed
+    account_live_append_scan_failed_git_ls-tree_failed
+    account_live_append_scan_failed_git_rev-list_failed
+    account_live_append_scan_failed_git_cat-file_failed
+    account_live_append_scan_failed_git_-c_failed
+    account_live_append_scan_failed_OSError
+    account_live_append_scan_failed_ValueError
+    account_live_append_scan_failed_invalid_retention_roots
+    account_live_append_scan_failed_unsafe_retention_path
+    account_live_append_scan_failed_retention_root_not_commit
+    account_live_append_scan_failed_symbolic_retention_ref
+    account_live_append_scan_failed_retention_ref_conflict
+    account_live_append_scan_failed_retention_root_not_installed
+    account_live_append_scan_failed_PermissionError
+    account_live_append_scan_failed_FileNotFoundError
+    account_retention_ticket_not_current account_retention_root_not_installed
     account_vault_invalid_ciphertext account_vault_ref_changed account_vault_account_changed account_vault_not_authorized
     account_vault_worker_unavailable account_vault_lease_expiring
     writer_permit_expired_or_invalid writer_permit_identity_mismatch returned_permit_identity_mismatch
@@ -854,6 +893,113 @@ def anchor_live_append(kube,alias_client,coordinator,cfg,tenant,alias,public,con
     return {"state":"account_live_anchor_verified","tenant":tenant,"anchor":result,"activationAllowed":False}
 
 
+def confirm_live_retention(kube,alias_client,coordinator,cfg,tenant,alias,public,consumption_digest,
+                           expected_generation,expected_anchor,hold_id,*,clock=time.time,receive=call_host_request):
+    """Private logical hold on the current signed main; never purge authority.
+
+    Reserve in the existing witness, install exact root independently on
+    both existing roles and confirm only by the existing full dual CAS.
+    """
+    from account_workload import paired_workloads
+    from retention_protection import HOLD_ID,PREFIX,MIN_SECONDS,inspect_ticket
+    from writer_fence import first_account_writer_state
+    from writer_guard import Guard
+    from tenant_config import bootstrap_trust
+    require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
+            and type(expected_generation) is int and expected_generation>0
+            and isinstance(expected_anchor,str) and re.fullmatch(r"[a-f0-9]{64}",expected_anchor),
+            "invalid_retention_request")
+    ref=PREFIX+hold_id
+    def current():
+        reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+        s=coordinator.call({"action":"status","tenant":tenant})
+        receipt=first_account_writer_state(s,public,tenant,alias,consumption_digest)
+        pair,phases=paired_workloads(kube,tenant,receipt["plan"],released=True)
+        require(pair==receipt["writers"] and all(v=="scheduled" for v in phases.values()),
+                "account_live_identity_mismatch")
+        return s,receipt
+    def confirmed():
+        s,_=current()
+        anchor=verify(s["anchor"],public)
+        status=coordinator.call({"action":"retention-status","tenant":tenant,"holdId":hold_id})
+        require(anchor["refsDigest"]==digest(s["refs"])
+                and status["state"]=="logical_retention_confirmed"
+                and status["holdId"]==hold_id and status["ref"]==ref
+                and s["refs"].get(ref)==status["oid"] and ref in s["refs"]
+                and type(status["protectedSinceUnix"]) is int and status["protectedSinceUnix"]>0
+                and status["notBeforeUnix"]==status["protectedSinceUnix"]+MIN_SECONDS
+                and type(status["sourceGeneration"]) is int and type(status["confirmedGeneration"]) is int
+                and 0<status["sourceGeneration"]<status["confirmedGeneration"]<=s["generation"]
+                and status["purgeAllowed"] is False and status["independentRetentionVerified"] is False,
+                "account_retention_ack_uncertain")
+        return {"state":"account_retention_dual_anchored","tenant":tenant,"anchor":s["anchor"],
+                "hold":status,"activationAllowed":False}
+    state,receipt=current()
+    if state["generation"]==expected_generation+1:
+        require(verify(state["anchor"],public)["previousDigest"]==expected_anchor and ref in state["refs"],
+                "account_live_append_generation_conflict")
+        return confirmed()
+    require(state["generation"]==expected_generation and state["anchorDigest"]==expected_anchor,
+            "account_live_append_generation_conflict")
+    if ref in state["refs"]:
+        return confirmed()
+    reserved=coordinator.call({"action":"reserve-retention","tenant":tenant,"holdId":hold_id,
+                               "generation":expected_generation})
+    require(reserved["state"]=="retention_reserved" and reserved["purgeAllowed"] is False,
+            "account_retention_ticket_not_current")
+    ticket=reserved["ticket"]
+    data=inspect_ticket(ticket,public,tenant,int(clock()))
+    require(data["holdId"]==hold_id and data["ref"]==ref
+            and data["sourceGeneration"]<=expected_generation
+            and (data["sourceGeneration"]<expected_generation
+                 or (data["sourceAnchorDigest"]==expected_anchor
+                     and data["oid"]==state["refs"]["refs/heads/main"])),
+            "account_retention_ticket_not_current")
+    publish_writer_permits(kube,coordinator,cfg,tenant,alias,public,consumption_digest,
+                           clock=clock,receive=receive,released=True)
+    state,same=current()
+    require(same==receipt and state["generation"]==expected_generation and state["anchorDigest"]==expected_anchor,
+            "account_live_append_generation_conflict")
+    hosts=enrolled_hosts(state,cfg)
+    trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
+    request={"tenant":tenant,"alias":alias,"action":"handoff-retention-install",
+             "consumptionDigest":consumption_digest,"ticket":ticket}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending={r:pool.submit(receive,hosts[r],request) for r in ROLES}
+        proofs={r:verify(pending[r].result(),trust[r]["publicKey"]) for r in ROLES}
+    before,same=current()
+    require(same==receipt and before["generation"]==expected_generation and before["anchorDigest"]==expected_anchor,
+            "account_live_append_generation_conflict")
+    runtime_ids={}
+    for role,proof in proofs.items():
+        fields={"schema","kind","tenant","role","ticketDigest","consumptionDigest","startupDigest",
+                "permit","runtimeId","verifiedUnix","ref","oid","alreadyPresent"}
+        require(isinstance(proof,dict) and set(proof)==fields
+                and proof["schema"]==1 and proof["kind"]=="account_retention_root_installed"
+                and proof["tenant"]==tenant and proof["role"]==role
+                and proof["ticketDigest"]==digest(ticket) and proof["consumptionDigest"]==consumption_digest
+                and proof["startupDigest"]==receipt["startupDigests"][role]
+                and proof["ref"]==ref and proof["oid"]==data["oid"]
+                and type(proof["alreadyPresent"]) is bool and type(proof["verifiedUnix"]) is int
+                and data["issuedUnix"]<=proof["verifiedUnix"]<=clock()<data["expiresUnix"]
+                and isinstance(proof["runtimeId"],str) and re.fullmatch(r"[a-f0-9]{64}",proof["runtimeId"]),
+                "account_retention_root_not_installed")
+        guard=Guard(tenant,role,receipt["writers"][role],public,wall=clock)
+        guard.check(proof["permit"])
+        permit=verify(proof["permit"],public)
+        require(permit["issuedUnix"]<=proof["verifiedUnix"]<permit["expiresUnix"]
+                and before["writerFence"]["leases"][role]["sequence"]>=permit["sequence"],
+                "account_retention_root_not_installed")
+        runtime_ids[role]=proof["runtimeId"]
+    require(len(set(runtime_ids.values()))==2 and (before.get("accountLiveAnchor") is None
+            or verify(before["accountLiveAnchor"],public)["runtimeIds"]==runtime_ids),
+            "account_retention_root_not_installed")
+    anchor_live_append(kube,alias_client,coordinator,cfg,tenant,alias,public,consumption_digest,
+                       expected_generation,expected_anchor,clock=clock,receive=receive)
+    return confirmed()
+
+
 def account_vault(kube,alias_client,coordinator,cfg,tenant,alias,public,record,ciphertext=None,
                   *,clock=time.time,receive=call_host_request):
     """Only acknowledge a vault committed to both original native writers
@@ -1419,6 +1565,7 @@ def main():
     operation.add_argument("--release-writer-gates",action="store_true")
     operation.add_argument("--start-initial-writers",action="store_true")
     operation.add_argument("--anchor-live-append",action="store_true")
+    operation.add_argument("--confirm-live-retention",action="store_true")
     p.add_argument("--creator-token")
     p.add_argument("--releaser-token")
     p.add_argument("--witness-public")
@@ -1490,6 +1637,15 @@ def main():
                     "invalid_account_update_request")
             result=update(alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
                           request["expectedVersion"],request["previousDigest"],request["technical"],request["account"])
+        elif a.confirm_live_retention:
+            import sys
+            trust_file(a.witness_public)
+            request=decode(sys.stdin.buffer.read(MAX+1))
+            require(isinstance(request,dict) and set(request)=={"consumptionDigest","expectedGeneration","expectedAnchorDigest","holdId"},
+                    "invalid_retention_request")
+            result=confirm_live_retention(args[0],alias,coordinator,args[4],a.tenant,a.alias,a.witness_public,
+                        request["consumptionDigest"],request["expectedGeneration"],request["expectedAnchorDigest"],
+                        request["holdId"])
         elif a.anchor_live_append:
             import sys
             trust_file(a.witness_public)

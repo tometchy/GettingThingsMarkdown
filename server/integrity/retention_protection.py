@@ -34,11 +34,19 @@ def reserve(w,tenant,hold_id,expected_generation,*,path_digest=None):
             "invalid_intent_path_digest")
     with w.transaction(tenant) as s:
         require(s["generation"]==expected_generation and s["repair"] is None
-                and s["challenge"] is None and s.get("writerFence",{}).get("phase")=="open",
+                and s.get("writerFence",{}).get("phase")=="open",
                 "retention_requires_current_open_anchor")
         holds=s.setdefault("retentionHolds",{})
         require(hold_id not in s.get("retentionCanceledIntents",{}),"retention_intent_conflict_or_canceled")
         existing=holds.get(hold_id)
+        ch=s["challenge"]
+        # A partial root install may race an append review. Resume the
+        # exact existing hold/ticket even after its expiry, but never
+        # create another reservation under an active challenge.
+        require(ch is None or (existing is not None
+                    and ch.get("purpose")=="account_live_append"
+                    and ch.get("retentionRefs",{}).get(existing["ref"])==existing["oid"]),
+                "retention_requires_current_open_anchor")
         if existing is None:
             require(len(holds)<MAX_HOLDS,"retention_hold_limit")
             ref=PREFIX+hold_id
@@ -117,6 +125,23 @@ def intent_status(s,h):
                                          s.get("retentionIncidentUntilUnix",0)) or None
     result["retentionConfirmed"]=h["protectedSinceUnix"] is not None
     return result
+
+
+def pending_roots(s):
+    """The existing bounded reservation set; cancellation never releases it."""
+    from git_integrity import retention_roots
+    holds=s.get("retentionHolds",{})
+    require(isinstance(holds,dict) and len(holds)<=MAX_HOLDS,"invalid_retention_roots")
+    roots={}
+    for hold_id,h in holds.items():
+        require(isinstance(hold_id,str) and HOLD_ID.fullmatch(hold_id)
+                and isinstance(h,dict) and h.get("holdId")==hold_id
+                and h.get("ref")==PREFIX+hold_id and isinstance(h.get("oid"),str)
+                and OID.fullmatch(h["oid"]),"invalid_retention_roots")
+        if h["protectedSinceUnix"] is None:
+            require(h["ref"] not in s["refs"],"invalid_retention_roots")
+            roots[h["ref"]]=h["oid"]
+    return retention_roots(roots)
 
 
 def record_anchor(s,manifest,generation,now):

@@ -96,6 +96,47 @@ class IntegrityTests(unittest.TestCase):
         self.flip(next((self.repo / "objects/pack").glob("*.idx")))
         self.assertNotEqual(pinned(self.expected).returncode,0)
 
+    def test_live_retention_uses_exact_create_only_git_cas(self):
+        import sys
+        script=Path(integrity.__file__).resolve().read_text()
+        ref="refs/gtmd/protected/retention-"+"a"*32
+        oid=self.expected["refs/heads/main"]
+        self.git("gc","--prune=now")
+        def call(action,value):
+            return subprocess.run([sys.executable,"-I","-B","-c",script,action,"--timeout","20"],
+                       cwd=self.repo,input=json.dumps(value).encode(),capture_output=True,timeout=25)
+        def install(r,o):
+            return call("install-live-retention-root",{"ref":r,"oid":o})
+        result=install(ref,oid)
+        self.assertEqual(result.returncode,0,result.stdout)
+        self.assertEqual(json.loads(result.stdout),{"ref":ref,"oid":oid,"alreadyPresent":False})
+        self.assertEqual(json.loads(install(ref,oid).stdout),{"ref":ref,"oid":oid,"alreadyPresent":True})
+        self.assertNotEqual(install(ref,self.git("rev-parse","HEAD~1")).returncode,0)
+        self.assertNotEqual(install("refs/heads/another",oid).returncode,0)
+        self.assertNotEqual(install("refs/gtmd/protected/retention-"+"b"*32,
+                                    self.expected["refs/heads/gtm-tenant"]).returncode,0)
+        self.assertNotEqual(call("scan-live-append",self.expected).returncode,0)
+        self.assertNotEqual(call("scan-live-append",{"previous":self.expected,"retentionRoots":{ref:"f"*40}}).returncode,0)
+        allowed={"previous":self.expected,"retentionRoots":{ref:oid}}
+        result=call("scan-live-append",allowed)
+        self.assertEqual(result.returncode,0,result.stdout)
+        manifest={**self.expected,ref:oid}
+        self.assertEqual(json.loads(result.stdout),manifest)
+        self.git("update-ref","-d",ref,oid)
+        self.assertNotEqual(call("scan-live-append",manifest).returncode,0)
+        self.git("symbolic-ref",ref,"refs/heads/main")
+        self.assertNotEqual(install(ref,oid).returncode,0)
+        self.git("symbolic-ref","--delete",ref)
+        self.assertEqual(integrity.refs(self.repo),self.expected)
+        # Reject any symlinked parent even when target is on the same LV.
+        protected=self.repo/"refs/gtmd/protected"
+        outside=self.root/"outside";outside.mkdir()
+        if protected.exists(): protected.rmdir()
+        protected.parent.mkdir(parents=True,exist_ok=True)
+        protected.symlink_to(outside,target_is_directory=True)
+        self.assertNotEqual(install(ref,oid).returncode,0)
+        self.assertEqual(list(outside.iterdir()),[])
+
     def test_live_vault_requires_exact_single_initial_ciphertext_commit(self):
         import sys
         script=Path(integrity.__file__).resolve().read_text()
