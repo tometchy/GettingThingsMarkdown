@@ -918,6 +918,62 @@ class Tests(unittest.TestCase):
                 call("b"*32)
             self.assertEqual(data["sync"],data["history"])
 
+    def test_public_history_accounting_requires_exact_dual_anchored_measurement(self):
+        from account_coordinator import account_history_accounting
+        record=self.account_record
+        public=self.keys["witness"][1]
+        class Client:
+            def call(_,request):
+                if request["action"]=="alias-status":
+                    return {"tenant":TENANT,"state":"bound","routingAllowed":False}
+                return dispatch(self.w,request)
+        client=Client()
+        def call(receive):
+            return account_history_accounting(None,client,client,None,TENANT,ALIAS,public,record,
+                                              clock=lambda:self.now,receive=receive)
+        self.assertEqual(call(None),{"state":"history_accounting_not_ready"})
+        consumed=self.consume()
+        receipt=verify(consumed,public)
+        state=self.w.status(TENANT)
+        permits={r:self.permit(r) for r in ROLES}
+        measures={"logicalHistoryBytes":17,"blobCount":2,"objectCount":4,
+                  "mainRevision":state["refs"]["refs/heads/main"],"protectedRevisions":[],
+                  "representation":"git-ciphertext-blob-bytes"}
+        def response(role,request):
+            self.assertEqual(request["expectedGeneration"],state["generation"])
+            self.assertEqual(request["expectedAnchorDigest"],state["anchorDigest"])
+            self.assertEqual(request["previousDigest"],digest(record))
+            return self.sign(role,{"schema":1,"kind":"account_history_accounting","tenant":TENANT,
+                "role":role,"generation":state["generation"],"anchorDigest":state["anchorDigest"],
+                "refsDigest":digest(state["refs"]),"accountVersion":record["version"],"accountDigest":digest(record),
+                "consumptionDigest":digest(consumed),"startupDigest":receipt["startupDigests"][role],
+                "runtimeId":("a" if role=="sync" else "b")*64,"permit":permits[role],
+                "verifiedUnix":self.now,"measurement":measures})
+        with patch("account_coordinator.enrolled_hosts",return_value={r:r for r in ROLES}), \
+                patch("account_workload.paired_workloads",return_value=(self.identities,{r:"scheduled" for r in ROLES})):
+            result=call(response)
+            self.assertEqual(result["state"],"history_accounting_verified")
+            self.assertEqual(result["historyAccounting"]["logicalHistoryBytes"],17)
+            self.assertEqual(result["historyAccounting"]["generation"],state["generation"])
+            def substituted(role,request):
+                answer=response(role,request)
+                if role=="history":
+                    return self.sign(role,{**answer["payload"],"measurement":{**measures,"logicalHistoryBytes":18}})
+                return answer
+            with self.assertRaisesRegex(RecoveryError,"replicas_disagree"):
+                call(substituted)
+            def wrong_root(role,request):
+                answer=response(role,request)
+                return self.sign(role,{**answer["payload"],"measurement":{**measures,"mainRevision":"d"*40}})
+            with self.assertRaisesRegex(RecoveryError,"invalid_measurement"):
+                call(wrong_root)
+            def bad_permit(role,request):
+                answer=response(role,request)
+                return self.sign(role,{**answer["payload"],"permit":permits["history" if role=="sync" else "sync"]})
+            with self.assertRaises(RecoveryError):
+                call(bad_permit)
+            self.assertEqual(self.w.status(TENANT)["generation"],state["generation"])
+
     def test_public_vault_ack_requires_existing_signed_dual_anchor(self):
         from account_coordinator import account_vault
         from tenant_config import vault_ciphertext

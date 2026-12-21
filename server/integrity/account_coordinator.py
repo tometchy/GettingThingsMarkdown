@@ -124,6 +124,7 @@ HOST_DIAGNOSTIC_CODES = frozenset("""
     account_live_append_scan_failed_retention_root_not_installed
     account_live_append_scan_failed_PermissionError
     account_live_append_scan_failed_FileNotFoundError
+    account_live_append_scan_failed_logical_history_measure_failed account_history_accounting_not_current account_history_accounting_invalid_measurement account_history_accounting_replicas_disagree
     account_retention_ticket_not_current account_retention_root_not_installed
     account_vault_invalid_ciphertext account_vault_ref_changed account_vault_account_changed account_vault_not_authorized
     account_vault_worker_unavailable account_vault_lease_expiring
@@ -1000,6 +1001,82 @@ def confirm_live_retention(kube,alias_client,coordinator,cfg,tenant,alias,public
     return confirmed()
 
 
+def account_history_accounting(kube,alias_client,coordinator,cfg,tenant,alias,public,record,
+                               *,clock=time.time,receive=call_host_request):
+    """Authenticated accounting of the current signed generation, not admission.
+
+    Compare both original independently authenticated physical role
+    measurements. Return no plaintext, raw Git credentials or ref authority.
+    """
+    from tenant_config import live_account_snapshot,validate_history_measurement,bootstrap_trust
+    from account_workload import paired_workloads
+    from writer_guard import Guard
+    if record["account"]["emailVerifiedUnix"] is None:
+        return {"state":"history_accounting_forbidden"}
+    state=coordinator.call({"action":"status","tenant":tenant})
+    if state.get("writerFence") is None:
+        return {"state":"history_accounting_not_ready"}
+    cd=digest(state["accountAdmissionConsumed"])
+    def current():
+        reservation_guard(alias_client,tenant,alias,clock(),bound_only=True)
+        s=coordinator.call({"action":"status","tenant":tenant})
+        snap=live_account_snapshot(s,public,tenant,alias,cd)
+        receipt=snap[1]["receipt"]
+        require(snap[1]["accountWatermark"]["recordDigest"]==digest(record)
+               and snap[1]["accountWatermark"]["version"]==record["version"],
+               "account_history_accounting_not_current")
+        pair,phases=paired_workloads(kube,tenant,receipt["plan"],released=True)
+        require(pair==receipt["writers"] and all(v=="scheduled" for v in phases.values()),
+                "account_live_identity_mismatch")
+        return s,snap
+    state,snap=current()
+    receipt=snap[1]["receipt"]
+    hosts=enrolled_hosts(state,cfg)
+    trust=bootstrap_trust(state,{"tenant":tenant,"alias":alias})
+    request={"tenant":tenant,"alias":alias,"action":"handoff-history-accounting","consumptionDigest":cd,
+             "expectedVersion":record["version"],"previousDigest":digest(record),
+             "expectedGeneration":state["generation"],"expectedAnchorDigest":state["anchorDigest"]}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending={r:pool.submit(receive,hosts[r],request) for r in ROLES}
+        proofs={r:verify(pending[r].result(),trust[r]["publicKey"]) for r in ROLES}
+    after,confirmed=current()
+    require(snap==confirmed and after["refs"]==state["refs"],
+            "account_history_accounting_not_current")
+    runtime_ids={}
+    measurement={}
+    for role,proof in proofs.items():
+        fields={"schema","kind","tenant","role","generation","anchorDigest","refsDigest",
+                "accountVersion","accountDigest","consumptionDigest","startupDigest","permit",
+                "runtimeId","verifiedUnix","measurement"}
+        require(isinstance(proof,dict) and set(proof)==fields
+                and proof["schema"]==1 and proof["kind"]=="account_history_accounting"
+                and proof["tenant"]==tenant and proof["role"]==role
+                and proof["generation"]==state["generation"] and proof["anchorDigest"]==state["anchorDigest"]
+                and proof["refsDigest"]==digest(state["refs"])
+                and proof["accountVersion"]==record["version"] and proof["accountDigest"]==digest(record)
+                and proof["consumptionDigest"]==cd and proof["startupDigest"]==receipt["startupDigests"][role]
+                and type(proof["verifiedUnix"]) is int and clock()-60<=proof["verifiedUnix"]<=clock()+5
+                and isinstance(proof["runtimeId"],str) and re.fullmatch(r"[a-f0-9]{64}",proof["runtimeId"]),
+                "account_history_accounting_not_current")
+        guard=Guard(tenant,role,receipt["writers"][role],public,wall=clock)
+        guard.check(proof["permit"])
+        permit=verify(proof["permit"],public)
+        require(permit["issuedUnix"]<=proof["verifiedUnix"]<permit["expiresUnix"]
+                and after["writerFence"]["leases"][role]["sequence"]>=permit["sequence"],
+                "account_history_accounting_not_current")
+        runtime_ids[role]=proof["runtimeId"]
+        measurement[role]=validate_history_measurement(proof["measurement"],state["refs"])
+    require(len(set(runtime_ids.values()))==2 and (after.get("accountLiveAnchor") is None
+            or verify(after["accountLiveAnchor"],public)["runtimeIds"]==runtime_ids),
+            "account_history_accounting_not_current")
+    require(measurement["sync"]==measurement["history"],"account_history_accounting_replicas_disagree")
+    data=measurement["sync"]
+    return {"state":"history_accounting_verified","tenant":tenant,"version":record["version"],"recordDigest":digest(record),
+            "historyAccounting":{"generation":state["generation"],"asOfUnix":snap[0]["committedUnix"],
+               **{k:data[k] for k in ("logicalHistoryBytes","blobCount","objectCount","representation")}}}
+
+
 def account_vault(kube,alias_client,coordinator,cfg,tenant,alias,public,record,ciphertext=None,
                   *,clock=time.time,receive=call_host_request):
     """Only acknowledge a vault committed to both original native writers
@@ -1307,7 +1384,7 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     """Existing pre-writer operations for the trusted ControlPlane process.
 
     Never accept arbitrary repository paths, host destinations, technical
-    credentials or proofs from HTTP. No live writer, DNS or repair authority.
+    credentials or proofs from HTTP. No arbitrary live writer, DNS or repair authority.
     """
     import secrets
     from account_alias import derive_alias, derive_auth_source
@@ -1321,6 +1398,7 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
         "create":{"action","tenant","account","source"},
         "update":{"action","tenant","expectedVersion","previousDigest","account"},
         "change-password":{"action","tenant","expectedVersion","previousDigest","account"},
+        "history-accounting":{"action","tenant","expectedVersion","previousDigest"},
         "vault-read":{"action","tenant","expectedVersion","previousDigest"},
         "vault-create":{"action","tenant","expectedVersion","previousDigest","ciphertext"}}
     require(isinstance(action,str) and action in fields and set(request)==fields[action],
@@ -1440,6 +1518,10 @@ def api_request(request,kube,alias_client,coordinator,storage,cfg,witness_public
     record=load(tenant,alias)
     if action in ("lookup-id","lookup-id-for-auth"):
         return api_projection(record)
+    if action=="history-accounting":
+        require(type(request["expectedVersion"]) is int and request["expectedVersion"]==record["version"]
+                and request["previousDigest"]==digest(record),"account_history_accounting_not_current")
+        return account_history_accounting(kube,alias_client,coordinator,cfg,tenant,alias,witness_public,record,clock=clock)
     if action in ("vault-read","vault-create"):
         require(type(request["expectedVersion"]) is int and request["expectedVersion"]==record["version"]
                 and request["previousDigest"]==digest(record),"account_vault_account_changed")

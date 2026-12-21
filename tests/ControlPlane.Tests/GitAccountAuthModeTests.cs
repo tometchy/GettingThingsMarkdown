@@ -96,6 +96,7 @@ public sealed class GitAccountAuthModeTests
             using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
                 { AllowAutoRedirect = false });
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/readyz")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/storage/logical-history")).StatusCode);
             using var registration = await client.PostAsJsonAsync("/api/auth/register",
                 new { email = "other@example.test", password = "another fixture password", plan = "basic" });
             Assert.Equal(HttpStatusCode.ServiceUnavailable, registration.StatusCode);
@@ -129,6 +130,7 @@ public sealed class GitAccountAuthModeTests
             var tenant = await client.GetFromJsonAsync<TenantStatusView>("/api/tenant");
             Assert.Equal("Pending", tenant!.Status);
             Assert.Null(tenant.ServerDeviceId);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/storage/logical-history")).StatusCode);
             Assert.False(File.Exists(db));
             using var scope = factory.Services.CreateScope();
             Assert.Null(scope.ServiceProvider.GetService<AppDb>());

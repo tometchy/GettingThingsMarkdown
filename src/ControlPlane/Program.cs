@@ -59,6 +59,15 @@ builder.Services.AddRateLimiter(o =>
             {
                 PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0
             }));
+    // Expensive dual native Git scans have a separate Development budget.
+    // No queue, no shared login lockout; production ingress/abuse limits
+    // are still required and this local limit is not a distributed quota.
+    o.AddPolicy("history-accounting", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ =>
+            new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 3, Window = TimeSpan.FromMinutes(1), QueueLimit = 0
+            }));
 });
 builder.Services.AddCors(o => o.AddPolicy("browser", policy =>
 {
@@ -377,12 +386,13 @@ authenticated.MapGet("/account", async (HttpContext context, IAccountAuthStore s
         Results.Ok(AuthView(account, clock.GetUtcNow()));
 });
 
-// The verified account exists, but no live writer or route is authorized.
-// Keep readiness false until the remaining stage-2 operations are integrated.
+// The original private writers may already be running. Do not mistake
+// signed private runtime readiness for authorization of public routing.
+// Keep public readiness false until the remaining stage-2 operations are integrated.
 if (gitAccountMode)
 {
     authenticated.MapGet("/tenant", () => Results.Ok(new TenantStatusView(
-        "Pending", null, "Writer activation not started.", TenantNames.FolderId, null)));
+        "Pending", null, "Public device routing is not authorized.", TenantNames.FolderId, null)));
     authenticated.MapPost("/account/password", async (ChangePasswordRequest input, HttpContext context,
         IAccountAuthStore store, IPasswordHasher<Account> hasher, TokenService tokens, CancellationToken ct) =>
     {
@@ -437,6 +447,22 @@ if (gitAccountMode)
     }
     authenticated.MapGet("/vault", GitVaultAsync);
     authenticated.MapPost("/vault", GitVaultAsync).RequireRateLimiting("auth");
+    // Expose an independently measured signed generation, not physical
+    // LV bytes, current unanchored content, or a quota-admission guarantee.
+    authenticated.MapGet("/storage/logical-history", async (HttpContext context, IAccountAuthStore store,
+        CancellationToken ct) =>
+    {
+        var record = (AuthAccountRecord)context.Items[typeof(AuthAccountRecord)]!;
+        if (record.Account.EmailVerifiedUtc is null) return Results.StatusCode(403);
+        if (store is not GitAccountAuthStore gitStore) return Results.StatusCode(503);
+        var (status, reading) = await gitStore.HistoryAccountingAsync(record, ct);
+        if (status != 200) return Results.StatusCode(status);
+        if (reading is null) return Results.StatusCode(503);
+        var quota = PlanCatalog.View(record.Account, clock.GetUtcNow()).QuotaBytes;
+        return Results.Ok(new { reading.Generation, reading.AsOfUnix, reading.LogicalHistoryBytes,
+            reading.BlobCount, reading.ObjectCount, reading.Representation, quotaBytes = quota,
+            overQuota = reading.LogicalHistoryBytes > quota, admissionEnforced = false });
+    }).RequireRateLimiting("history-accounting");
     app.Run();
     return;
 }

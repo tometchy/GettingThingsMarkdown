@@ -52,11 +52,17 @@ public sealed class PreviewAccountAuthStore(AppDb db) : IAccountAuthStore
         await db.SaveChangesAsync(ct);
 }
 
+// Exact signed-generation ciphertext history usage; never a reservation
+// or assertion that Syncthing admission is enforced.
+public sealed record HistoryAccountingReading(long Generation, long AsOfUnix,
+    long LogicalHistoryBytes, long BlobCount, long ObjectCount, string Representation);
+
 public sealed class AccountStoreUnavailableException() : Exception("account_store_unavailable") { }
 public sealed class AccountRateLimitedException() : Exception("account_rate_limited") { }
 
 /// <summary>One-shot private coordinator, no account cache or second store.
-/// Only the existing pre-writer Git/age/witness path may acknowledge writes.
+/// Account mutations remain pre-writer; the first live vault uses the existing signed dual Git CAS.
+/// Logical history reads compare the same signed generation on both hosts.
 /// The HTTP caller cannot choose paths, hosts, credentials or command arguments.</summary>
 public sealed class GitAccountAuthStore(IConfiguration configuration,
     ILogger<GitAccountAuthStore> logger, IHttpContextAccessor httpContext) : IAccountAuthStore
@@ -69,7 +75,8 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
     private const string Coordinator = "/opt/gtmd-account/account_coordinator.py";
 
     private sealed record Reply(string State, string? Tenant, long? Version, string? RecordDigest,
-        AccountGitSnapshot? Account, string? Reason, string? Ciphertext, bool? Replicated);
+        AccountGitSnapshot? Account, string? Reason, string? Ciphertext, bool? Replicated,
+        HistoryAccountingReading? HistoryAccounting);
 
     // Do not trust X-Forwarded-For from an unauthenticated caller. The
     // current Development deployment uses the direct peer, conservatively
@@ -157,6 +164,36 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
         };
     }
 
+    public async Task<(int Status, HistoryAccountingReading? Reading)> HistoryAccountingAsync(
+        AuthAccountRecord record, CancellationToken ct)
+    {
+        if (record.Version is not { } version || version < 1 ||
+            record.Digest is not { } digest || !DigestPattern.IsMatch(digest))
+            throw new AccountStoreUnavailableException();
+        var tenant = Tenant(record.Account.Id);
+        var reply = await CallAsync(new { action = "history-accounting", tenant,
+            expectedVersion = version, previousDigest = digest }, ct, historyAccounting: true);
+        if (reply.State == "history_accounting_verified")
+        {
+            if (reply.Tenant != tenant || reply.Version != version || reply.RecordDigest != digest ||
+                reply.HistoryAccounting is not { } value || value.Generation < 1 ||
+                value.AsOfUnix < 1 || value.AsOfUnix > DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 5 ||
+                value.LogicalHistoryBytes < 0 || value.BlobCount < 0 ||
+                value.ObjectCount < 1 || value.ObjectCount < value.BlobCount ||
+                value.Representation != "git-ciphertext-blob-bytes")
+                throw new AccountStoreUnavailableException();
+            return (200, value);
+        }
+        if (reply.HistoryAccounting is not null)
+            throw new AccountStoreUnavailableException();
+        return reply.State switch
+        {
+            "history_accounting_not_ready" => (409, null),
+            "history_accounting_forbidden" => (403, null),
+            _ => throw new AccountStoreUnavailableException()
+        };
+    }
+
     internal static bool ValidVault(string? ciphertext)
     {
         if (ciphertext is not { Length: 188 }) return false;
@@ -205,7 +242,7 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
         return result.ToString();
     }
 
-    private async Task<Reply> CallAsync(object request, CancellationToken ct, bool vault = false)
+    private async Task<Reply> CallAsync(object request, CancellationToken ct, bool vault = false, bool historyAccounting = false)
     {
         var configPath = configuration["GTM_GIT_ACCOUNT_CONFIG"];
         if (string.IsNullOrWhiteSpace(configPath) || !Path.IsPathFullyQualified(configPath))
@@ -250,7 +287,9 @@ public sealed class GitAccountAuthStore(IConfiguration configuration,
                     ?? throw new AccountStoreUnavailableException();
                 if (process.ExitCode == 0 && reply.State == "rate_limited")
                     throw new AccountRateLimitedException();
-                var accepted = vault
+                var accepted = historyAccounting
+                    ? reply.State is "history_accounting_verified" or "history_accounting_not_ready" or "history_accounting_forbidden"
+                    : vault
                     ? reply.State is "vault_found" or "vault_missing" or "vault_conflict" or "vault_not_ready" or "vault_forbidden"
                     : reply.State is "found" or "missing" or "conflict";
                 if (process.ExitCode != 0 || !accepted)

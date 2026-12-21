@@ -256,6 +256,20 @@ def load(repo, api, witness_public, tenant, config_public, age_key, *,
     return record
 
 
+def validate_history_measurement(value,manifest):
+    """Closed small projection for two independently measured signed roots."""
+    require(isinstance(value,dict) and set(value)=={"logicalHistoryBytes","blobCount","objectCount",
+            "mainRevision","protectedRevisions","representation"}
+            and all(type(value[k]) is int and 0<=value[k]<=2**63-1
+                    for k in ("logicalHistoryBytes","blobCount","objectCount"))
+            and value["objectCount"]>=value["blobCount"]
+            and value["mainRevision"]==manifest["refs/heads/main"]
+            and value["protectedRevisions"]==[manifest[k] for k in sorted(manifest) if k.startswith("refs/gtmd/protected/")]
+            and value["representation"]=="git-ciphertext-blob-bytes",
+            "account_history_accounting_invalid_measurement")
+    return value
+
+
 def live_account_snapshot(state,public,tenant,alias,consumption_digest):
     """Read-only authorization for precisely the consumed first writer epoch.
 

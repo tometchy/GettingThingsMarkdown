@@ -378,6 +378,8 @@ def native_live_git_preflight():
         code=base/"code"
         code.mkdir(mode=0o700)
         shutil.copyfile(ROOT/"server/integrity/git_integrity.py",code/"git_integrity.py")
+        (base/"sync").mkdir(mode=0o700)
+        shutil.copyfile(ROOT/"server/sync/logical_history.py",base/"sync/logical_history.py")
         # Both ancestors remain root-only. The native scan temporarily
         # obtains an accessible *read-only* path inside a private mount
         # namespace; no role process can traverse this host pool.
@@ -394,6 +396,9 @@ def native_live_git_preflight():
                 assert pinned_repo_operation(fd,"install-live-retention-root",root,15)=={**root,"alreadyPresent":True}
                 assert live_git_read(fd,"rev-parse","--verify",ref).strip()==first.encode()
                 assert scan_live_repository(fd,previous,15,{ref:first})=={**expected,ref:first}
+                measured=pinned_repo_operation(fd,"measure-live-history",{**expected,ref:first},15)
+                assert measured["mainRevision"]==head and measured["protectedRevisions"]==[first]
+                assert measured["logicalHistoryBytes"]==0 and measured["blobCount"]==0
             assert not any(m["path"].startswith(("/run/gtmd-live-read-","/run/gtmd-live-retention-")) for m in mount_entries(Path("/proc/self/mountinfo").read_text()))
         assert not (base/"absent").exists()
     print("PASS: real UID/GID 1000 pinned Git reads, complete append-only fsck in a private read-only mount namespace, exact retention create-only CAS and retry",flush=True)
@@ -556,6 +561,9 @@ def main(endpoints):
             dest.mkdir(parents=True)
             for py in (ROOT/folder).glob("*.py"):
                 copy(py,dest/py.name)
+        meter_dir=code/"server/sync"
+        meter_dir.mkdir()
+        copy(ROOT/"server/sync/logical_history.py",meter_dir/"logical_history.py")
         k("create","namespace","gtm-storage-reports",check=False)
         apply({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":CLASS},
                "provisioner":"kubernetes.io/no-provisioner","volumeBindingMode":"Immediate"})
@@ -1131,6 +1139,7 @@ def main(endpoints):
             after_cancel_password=secrets.token_hex(20)
             updated=http(a,"/api/account/password",200,{"currentPassword":new_password,
                 "newPassword":after_cancel_password},token=changed["accessToken"])
+            http(a,"/api/storage/logical-history",409,token=updated["accessToken"])
             assert updated["account"]==view
             committed(tenant,5,6)
             advanced=witness.status(tenant)
@@ -1472,8 +1481,14 @@ def main(endpoints):
                     assert proof["expiresUnix"]>time.time()+10
             sync_pod=obj("-n",tenant,"get","pod","sync-0")
             sync_ip=sync_pod["status"]["podIP"]
-            node_pid=int(run("docker","inspect","-f","{{.State.Pid}}",host_info["sync"][4]))
-            netns=f"/proc/{node_pid}/ns/net"
+            # Probe a role from the network namespace of its *own* exact
+            # kind node. Kubernetes permits node-local traffic to its Pod;
+            # cross-node monitoring is not authorized by the initial
+            # isolation policy. Do not open metrics ports to other Pods.
+            role_netns={r:f"/proc/{int(run('docker','inspect','-f','{{.State.Pid}}',host_info[r][4]))}/ns/net"
+                        for r in ROLES}
+            assert len(set(role_netns.values()))==2
+            netns=role_netns["sync"]
             client_name="gtmd-account-client-"+suffix
             client_root=root/"client"
             for d in (client_root,client_root/"state",client_root/"files"):
@@ -1527,7 +1542,7 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r,timeout
                 # container worktree setting as a host directory.
                 return run("nsenter","--mount=/proc/"+str(daemons[role].pid)+"/ns/mnt",
                            "git","-c","safe.directory="+str(repo),"--git-dir",str(repo),"--work-tree=.",*args)
-            def private_worker(host,path,expected,key=None,body=None):
+            def private_worker(host,path,expected,key=None,body=None,network=None):
                 # Private synthetic test from the kind node namespace; no
                 # public route, secret command arguments or raw error log.
                 request={"url":"http://"+host+path,"key":key,"body":body}
@@ -1544,7 +1559,7 @@ with res:
  if len(raw)>4194304: raise ValueError('oversized response')
  print(json.dumps({'status':res.status,'body':raw.decode() if res.status==200 else None}))
 """
-                result=json.loads(run("nsenter","--net="+netns,sys.executable,"-c",code,
+                result=json.loads(run("nsenter","--net="+(network or netns),sys.executable,"-c",code,
                     data=json.dumps(request).encode(),timeout=20))
                 assert result["status"]==expected,f"private worker {path.split('/')[1]}: expected {expected}, got {result['status']}"
                 return result["body"]
@@ -1552,15 +1567,33 @@ with res:
             # on both roles before the native test mutates any Git branch.
             history_ip=obj("-n",tenant,"get","pod","history-0")["status"]["podIP"]
             deadline=time.monotonic()+90
+            metrics_ip={"sync":sync_ip,"history":history_ip}
             while True:
                 renew_hosts()
-                try:
-                    health_metrics=[private_worker(ip+":8390","/metrics",200) for ip in (sync_ip,history_ip)]
-                    if all(re.search(r"gtmd_git_integrity_last_success_unixtime [1-9][0-9]*\.",m) for m in health_metrics):
-                        break
-                except (RuntimeError,ValueError,AssertionError):
-                    pass
-                assert time.monotonic()<deadline,"native integrity scanner has no successful scan"
+                observed={}
+                for role in ROLES:
+                    try:
+                        metrics=private_worker(metrics_ip[role]+":8390","/metrics",200,
+                                               network=role_netns[role])
+                        match=re.search(r"(?m)^gtmd_git_integrity_last_success_unixtime ([0-9]+\.[0-9]+)$",metrics)
+                        if match is None:
+                            observed[role]="invalid_metrics"
+                        elif float(match.group(1))<=0:
+                            observed[role]="never_verified"
+                        elif 'gtmd_git_integrity_health{severity="info"} 1' not in metrics:
+                            observed[role]="unhealthy"
+                        else:
+                            observed[role]="verified"
+                    except (RuntimeError,ValueError,AssertionError,subprocess.TimeoutExpired):
+                        observed[role]="metrics_unavailable"
+                if all(v=="verified" for v in observed.values()):
+                    break
+                if time.monotonic()>=deadline:
+                    # Only fixed role names and closed outcome codes. No
+                    # raw HTTP body, path, IP, credentials or command output.
+                    for role in ROLES:
+                        print("native integrity observation:",role,observed[role],flush=True)
+                    raise AssertionError("native integrity scanner has no successful scan")
                 time.sleep(2)
             print("PASS: real native role scanners published private successful integrity observations",flush=True)
             # Public authenticated vault onboarding. The synthetic opaque
@@ -1740,6 +1773,27 @@ with res:
             renew_hosts()
             assert http(a,"/api/account",200,token=updated["accessToken"])==view
             print("PASS: native original-pair retention ref CAS and dual signed anchor; exact lost ACK, seven-day logical hold, no purge",flush=True)
+            # Public Git-mode account reads the independently measured
+            # logical size of the signed generation, including retained
+            # roots exactly once and excluding mail/vault/config objects.
+            renew_hosts()
+            http(a,"/api/storage/logical-history",401)
+            usage=http(a,"/api/storage/logical-history",200,token=updated["accessToken"])
+            assert usage["generation"]==latest["generation"]
+            assert usage["representation"]=="git-ciphertext-blob-bytes" and usage["admissionEnforced"] is False
+            assert usage["logicalHistoryBytes"]>0 and usage["blobCount"]>0
+            assert usage["quotaBytes"]==view["quotaBytes"] and usage["overQuota"]==(usage["logicalHistoryBytes"]>view["quotaBytes"])
+            renew_hosts()
+            assert http(b,"/api/storage/logical-history",200,token=updated["accessToken"])==usage
+            # The disposable native fixture may inspect its synthetic data
+            # directly. Check real Git object sizes of the exact signed roots.
+            object_ids=repo_cmd("history","rev-list","--objects","--no-object-names",hold["oid"],latest["refs"]["refs/heads/main"]).decode().splitlines()
+            billed=0
+            for oid in set(object_ids):
+                if repo_cmd("history","cat-file","-t",oid).strip()==b"blob":
+                    billed+=int(repo_cmd("history","cat-file","-s",oid))
+            assert usage["logicalHistoryBytes"]==billed
+            print("PASS: authenticated logical-history accounting from both APIs and independent real native Git roots; no quota-admission claim",flush=True)
 
             for name in containers:
                 run("docker","exec",name,"test","!","-e","/app/data/forbidden.sqlite")
@@ -1776,6 +1830,18 @@ with res:
                                 print("native writer:",role,event["state"],flush=True)
                             reason=event.get("reason")
                             kind=event.get("event")
+                            if kind=="gtmd_git_integrity" and event.get("role")==role:
+                                scan_state=event.get("state")
+                                if scan_state in ("scanning","verified","unverified","degraded","watchdog"):
+                                    print("native integrity scan:",role,scan_state,flush=True)
+                                if reason in ("refs_changed_during_scan","packs_changed_during_scan","main_missing",
+                                              "repository_missing","external_or_incomplete_object_store","partial_clone",
+                                              "pack_index_mismatch","invalid_ref","manifest_mismatch","scan_timeout",
+                                              "git_for-each-ref_failed","git_fsck_failed","git_verify-pack_failed",
+                                              "OSError","PermissionError","UnicodeDecodeError","FileNotFoundError",
+                                              "never_verified","scanner_stalled","corruption_or_scan_failure",
+                                              "status_missing_or_invalid","invalid_status","verification_overdue","within_budget"):
+                                    print("native integrity scan reason:",role,reason,flush=True)
                             if (kind in ("gtmd_sync_startup","gtmd_history_startup","gtmd_writer_guard","gtmd_sync_entrypoint")
                                     and isinstance(reason,str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,100}",reason)):
                                 print("native writer:",role,kind,reason,flush=True)
