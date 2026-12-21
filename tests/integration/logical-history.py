@@ -127,6 +127,50 @@ class LogicalHistoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"roots changed"):
                 self.projection(base,head,100)
 
+    def test_anchored_read_measures_only_signed_roots_not_unanchored_append(self):
+        import json
+        import sys
+        self.commit("first",b"123")
+        first=self.git("rev-parse","HEAD").decode()
+        hold="refs/gtmd/protected/retention-"+"a"*32
+        self.git("update-ref",hold,first)
+        expected={"refs/heads/main":first,hold:first}
+        self.commit("second",b"34567")
+        second=self.git("rev-parse","HEAD").decode()
+        self.git("gc","--prune=now")
+        self.git("config","core.worktree","/nonexistent/native/files")
+        source=Path(meter.__file__).resolve().read_text()
+        script="import json,sys\nns={'__name__':'meter'}\nexec(compile("+repr(source)+",'<meter>','exec'),ns)\nprint(json.dumps(ns['measure_anchored'](json.load(sys.stdin),15)))"
+        def call(manifest):
+            return subprocess.run([sys.executable,"-I","-B","-c",script],cwd=self.root/".git",
+                input=json.dumps(manifest).encode(),capture_output=True,timeout=20)
+        result=call(expected)
+        self.assertEqual(result.returncode,0,result.stderr)
+        view=json.loads(result.stdout)
+        self.assertEqual(view["logicalHistoryBytes"],3)
+        self.assertEqual(view["blobCount"],1)
+        self.assertEqual(view["mainRevision"],first)
+        self.assertEqual(view["protectedRevisions"],[first])
+        self.assertEqual(json.loads(call({**expected,"refs/heads/main":second}).stdout)["logicalHistoryBytes"],8)
+        self.assertNotEqual(call({**expected,hold:second}).returncode,0)
+
+    def test_anchored_read_rejects_symlinked_object_store(self):
+        import json
+        import sys
+        self.commit("first",b"123")
+        first=self.git("rev-parse","HEAD").decode()
+        expected={"refs/heads/main":first}
+        objects=self.root/".git"/"objects"
+        outside=self.root/"outside-objects"
+        objects.rename(outside)
+        objects.symlink_to(outside,target_is_directory=True)
+        source=Path(meter.__file__).resolve().read_text()
+        script="import json,sys\nns={'__name__':'meter'}\nexec(compile("+repr(source)+",'<meter>','exec'),ns)\nprint(json.dumps(ns['measure_anchored'](json.load(sys.stdin),15)))"
+        result=subprocess.run([sys.executable,"-I","-B","-c",script],cwd=self.root/".git",
+                input=json.dumps(expected).encode(),capture_output=True,timeout=20)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn(b"External or incomplete Git history",result.stderr)
+
     def test_external_object_store_rejected(self):
         self.commit("one",b"abc")
         (self.root/".git"/"objects/info/alternates").write_text("/nonexistent\n")

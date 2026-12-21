@@ -71,6 +71,11 @@ public sealed class AppDb(DbContextOptions<AppDb> options) : DbContext(options)
 public record RegisterRequest(string Email, string Password, string Plan);
 public record ResendVerificationRequest(string Email);
 public record LoginRequest(string Email, string Password);
+public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword)
+{
+    public override string ToString() => "ChangePasswordRequest [redacted]";
+}
+public sealed class PasswordReauthentication { }
 public record ExtendTrialRequest(int Days, string? Reason);
 public record TemporaryQuotaRequest(int ExtraGiB, int Days, string? Reason);
 public record CheckoutRequest(string Plan, string BillingInterval = "month");

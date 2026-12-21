@@ -16,6 +16,14 @@ elif [ "$STRICT" != development ]; then
   echo 'Invalid writer fence mode' >&2
   exit 1
 fi
+# For new account admission, both roles trust the operator-verified CA.
+# Legacy preview mounts its existing self-signed certificate as the CA.
+HISTORY_CA="${GTM_HISTORY_TLS_CA:-/tls/tls.crt}"
+case "$HISTORY_CA" in
+  /tls/ca.crt|/tls/tls.crt) ;;
+  *) echo 'Invalid History TLS trust path' >&2; exit 1 ;;
+esac
+[ -r "$HISTORY_CA" ] || { echo 'History TLS trust missing' >&2; exit 1; }
 /usr/local/bin/docker-setup.sh
 GITEA="/usr/local/bin/gitea -c ${GITEA_APP_INI}"
 $GITEA migrate
@@ -36,6 +44,21 @@ if ! $GITEA admin user list | grep -Eq '[[:space:]]sync[[:space:]]'; then
     --password "$GTM_GITEA_SYNC_PASSWORD" --must-change-password=false
 fi
 
+REPO="/var/lib/gitea/git/repositories/archive/history.git"
+protect_repository() {
+  git --git-dir="$REPO" config receive.denyNonFastForwards true
+  git --git-dir="$REPO" config receive.denyDeletes true
+  git --git-dir="$REPO" config receive.fsckObjects true
+  git --git-dir="$REPO" config transfer.fsckObjects true
+}
+
+if [ "$STRICT" = required ]; then
+  # The runtime configuration, not the isolated rebuild app.ini, is
+  # authoritative. Apply native hooks and receive guards before serving.
+  $GITEA admin regenerate hooks
+  protect_repository
+fi
+
 $GITEA web &
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true' INT TERM EXIT
@@ -43,7 +66,7 @@ trap 'kill "$server_pid" 2>/dev/null || true' INT TERM EXIT
 # Use the exact Kubernetes Service hostname for correct TLS verification.
 HOST="$GITEA__server__DOMAIN"
 ROOT="https://${HOST}:3000"
-CURL="curl --silent --show-error --fail --cacert /tls/tls.crt --resolve ${HOST}:3000:127.0.0.1 --noproxy '*'"
+CURL="curl --silent --show-error --fail --cacert ${HISTORY_CA} --resolve ${HOST}:3000:127.0.0.1 --noproxy '*'"
 count=0
 until $CURL --user "archive:$GTM_GITEA_ADMIN_PASSWORD" "$ROOT/api/v1/version" >/dev/null 2>&1; do
   count=$((count+1))
@@ -68,12 +91,8 @@ $CURL --user "archive:$GTM_GITEA_ADMIN_PASSWORD" -X PUT \
 
 # A's Git credential only has write access as a collaborator, not repository
 # ownership. Reject force pushes and branch deletion even before protection API.
-REPO="/var/lib/gitea/git/repositories/archive/history.git"
 if [ -d "$REPO" ]; then
-  git --git-dir="$REPO" config receive.denyNonFastForwards true
-  git --git-dir="$REPO" config receive.denyDeletes true
-  git --git-dir="$REPO" config receive.fsckObjects true
-  git --git-dir="$REPO" config transfer.fsckObjects true
+  protect_repository
 fi
 
 if [ "${GTM_WORM_BACKUP_ENABLED:-false}" = "true" ]; then

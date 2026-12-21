@@ -1,0 +1,21 @@
+[Unit]
+Description=GTMD renew first-epoch writer permit for %i on this role host
+Wants=network-online.target
+After=network-online.target containerd.service kubelet.service gtmd-disk-report.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+# Root-owned file contains ONLY tenant, opaque alias, handoff-renew and
+# the exact signed consumption digest. The installed wrapper fixes all
+# local inventory, key, API and CRI paths.
+StandardInput=file:/etc/gtmd/account-host/renew/%i.json
+ExecStart=/etc/gtmd/account-host/gtmd-account-host
+# Do not print the signed response or permit to the journal. Failed units
+# can be diagnosed via the same one-shot local command.
+StandardOutput=null
+TimeoutStartSec=40
+PrivateMounts=no
+NoNewPrivileges=yes

@@ -28,7 +28,7 @@ class Client:
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=tls), NoRedirect())
 
-    def call(self, value):
+    def call(self, value, *, missing_ok=False):
         req = urllib.request.Request(self.url, data=canonical(value), method="POST",
                                     headers={"Content-Type": "application/json"})
         try:
@@ -37,7 +37,14 @@ class Client:
         except urllib.error.HTTPError as exc:
             # Server sends only fixed rejection categories, no credentials.
             code = exc.code
-            exc.close()
+            try:
+                # Only an authenticated, explicit absent tenant response
+                # permits initial allocation. Other 409s remain failures.
+                if (missing_ok and value.get("action") == "status" and code == 409
+                        and decode(exc.read(MAX+1)) == {"error":"witness_state_missing"}):
+                    return None
+            finally:
+                exc.close()
             raise RecoveryError("witness_http_" + str(code)) from None
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Private, ciphertext-only ingress to the existing tenant Git repository."""
-import base64, hmac, http.server, json, os, pathlib, re, subprocess, tempfile, sys
+import base64, hmac, http.server, json, os, pathlib, re, subprocess, tempfile, sys, stat
 
 import importlib.util
 spec = importlib.util.spec_from_file_location("storage_budget", pathlib.Path(__file__).with_name("storage_budget.py"))
@@ -8,14 +8,29 @@ budget = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(budget)
 
 ROOT = pathlib.Path(os.environ.get("GTM_MAIL_DATA_ROOT", "/data"))
+# Initial accounts keep the data-root mountpoint protected. The same
+# existing data filesystem contains a host-prepared worker-only directory
+# for status, local caches and temporary Git indexes. Legacy unchanged.
+RUNTIME = pathlib.Path(os.environ.get("GTM_RUNTIME_DATA_ROOT", str(ROOT)))
+if RUNTIME != ROOT:
+    if RUNTIME != ROOT / ".gtmd-runtime":
+        raise ValueError("Invalid runtime data directory")
+    st=RUNTIME.lstat()
+    if (not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o700
+            or st.st_dev!=ROOT.stat().st_dev or st.st_uid!=os.geteuid()
+            or st.st_gid!=os.getegid()):
+        raise ValueError("Invalid runtime data directory")
 GIT = ROOT / "git"
 WORK = ROOT / "files"
 REF = "refs/heads/gtm-mail"
 VAULT_REF = "refs/heads/gtm-vault"
 VAULT_SIZE = 141
 LIMIT = 120 * 1024 * 1024
+# Independent development transport limits, not billable main history.
+MAX_PENDING = 200
+MAX_QUEUE_BYTES = 512 * 1024 * 1024
 TOKEN = os.environ["GTM_SYNCTHING_API_KEY"]
-QUOTA = ROOT / "storage-quota-bytes"
+QUOTA = RUNTIME / "storage-quota-bytes"
 
 def quota():
     return int(QUOTA.read_text() if QUOTA.exists() else os.environ.get("GTM_STORAGE_QUOTA_BYTES", "0"))
@@ -42,13 +57,16 @@ def git(*args, data=None, index=None, check=True):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           check=check, timeout=90)
 
-def commit_file(ref, path, body, message, *, create_only=False):
-    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+UNPINNED = object()
+
+def commit_file(ref, path, body, message, *, create_only=False, expected_parent=UNPINNED):
+    with tempfile.TemporaryDirectory(dir=RUNTIME) as tmp:
         index = str(pathlib.Path(tmp) / "index")
-        parent = git("rev-parse", "--verify", ref, check=False)
-        if parent.returncode == 0:
+        parent_id = local_ref(ref)
+        if expected_parent is not UNPINNED and parent_id != expected_parent:
+            raise VaultConflict()
+        if parent_id is not None:
             if create_only: raise VaultConflict()
-            parent_id = parent.stdout.decode().strip()
             git("read-tree", parent_id, index=index)
         else:
             parent_id = None
@@ -59,31 +77,93 @@ def commit_file(ref, path, body, message, *, create_only=False):
         args = ["commit-tree", tree, "-m", message]
         if parent_id: args += ["-p", parent_id]
         commit = git(*args).stdout.decode().strip()
-        git("update-ref", ref, commit, parent_id or "0" * 40)
+        git("update-ref", ref, commit, parent_id or "0" * len(commit))
+
+def replicate_ref(ref):
+    """Normal Git push only; confirm exactly the same head in both repositories."""
+    local, remote = local_ref(ref), remote_ref(ref)
+    if local is None:
+        if remote is not None:
+            raise ValueError("mail_remote_only_ref")
+        return None
+    if remote != local:
+        # Never overwrite divergent/remote-only data, even if a caller retries.
+        if remote is not None and git("merge-base", "--is-ancestor", remote, local,
+                                      check=False).returncode != 0:
+            raise ValueError("mail_replica_divergence")
+        git("push", "origin", local + ":" + ref)
+    if local_ref(ref) != local or remote_ref(ref) != local:
+        raise ValueError("mail_dual_ref_not_confirmed")
+    return local
+
+
+def ensure_mail_base():
+    # Main exists independently of mail and is written by commit-loop.
+    # Bootstrap the remote default branch only if it is missing. Do not
+    # require continuously equal main heads while normal sync is running.
+    if remote_ref("refs/heads/main") is None:
+        main = local_ref("refs/heads/main")
+        if main is None:
+            raise ValueError("mail_missing_main")
+        git("push", "origin", main + ":refs/heads/main")
+        if remote_ref("refs/heads/main") is None:
+            raise ValueError("mail_missing_remote_main")
+
+
+def queue_usage(head):
+    if head is None:
+        return 0, 0
+    count, size = 0, 0
+    # Bound traversal by the existing queue count limit. Only our immutable
+    # ciphertext envelope files belong in this prefix, never user notes.
+    rows = git("ls-tree", "-r", "-l", "-z", head, "--", ".gtmd/inbox/").stdout
+    for row in rows.split(b"\x00"):
+        if not row:
+            continue
+        meta, sep, path = row.partition(b"\t")
+        mode, kind, oid, length = meta.split()
+        if (not sep or mode != b"100644" or kind != b"blob" or
+                not re.fullmatch(rb"\.gtmd/inbox/[a-f0-9]{64}\.json", path) or
+                not length.isdigit()):
+            raise ValueError("mail_invalid_queue_tree")
+        count += 1
+        size += int(length)
+        if count > MAX_PENDING or size > MAX_QUEUE_BYTES:
+            raise QuotaExceeded()
+    return count, size
+
+
+def admit_mail(head, incoming):
+    if head is not None:
+        recent = git("rev-list", "--since-as-filter=24 hours ago", "--max-count=100",
+                     head, "--", ".gtmd/inbox/").stdout.splitlines()
+        if len(recent) >= 100:
+            raise RateExceeded()
+    count, size = queue_usage(head)
+    if count >= MAX_PENDING or size + incoming > MAX_QUEUE_BYTES:
+        raise QuotaExceeded()
+    # Queue bytes are not part of the subscriber's logical main budget.
+    # Physical reserve remains mandatory, even if the user's plan has space.
+    fs = os.statvfs(GIT)
+    free, capacity = fs.f_bavail * fs.f_frsize, fs.f_blocks * fs.f_frsize
+    reserve = max(64 * 1024 * 1024, min(capacity // 10, MAX_QUEUE_BYTES // 10))
+    if free - incoming * 2 - 1024 * 1024 <= reserve:
+        raise QuotaExceeded()
+
 
 def store_file(path, body, immutable=True):
-    old = git("show", REF + ":" + path, check=False)
-    if old.returncode == 0 and immutable:
-        # An SMTP retry after a failed push or lost HTTP response must reuse
-        # the already-committed ciphertext and its original message ID.
-        body = old.stdout
-    else:
-        if immutable:
-            # The single HTTP writer serializes admissions. Git commit history
-            # is the durable rate ledger, independent of Control Plane SQLite.
-            if git("rev-parse", "--verify", REF, check=False).returncode == 0:
-                recent = git("rev-list", "--since-as-filter=24 hours ago", "--max-count=100",
-                    REF, "--", ".gtmd/inbox/").stdout.splitlines()
-                if len(recent) >= 100: raise RateExceeded()
-            if quota() > 0 and budget.usage(ROOT, quota(), len(body))["blocked"]:
-                raise QuotaExceeded()
-        commit_file(REF, path, body, "Encrypted inbound mail")
-    # Push the default branch first for a brand-new empty Gitea repository.
-    # A's main must exist even if no device has synced any notes yet.
-    git("push", "origin", "refs/heads/main:refs/heads/main")
-    # No checkout and no writes to Syncthing. Only Git objects and the
-    # separate ref are changed. SMTP is confirmed after the second replica.
-    git("push", "origin", REF + ":" + REF)
+    # Finish any prior unacknowledged Git write before accepting another.
+    # A missing/unavailable remote must never be treated as an empty repo.
+    ensure_mail_base()
+    head = replicate_ref(REF)
+    old = git("show", head + ":" + path, check=False) if head else None
+    if old is not None and old.returncode == 0 and immutable:
+        # Retry exact already committed ciphertext, not regenerated encryption.
+        return old.stdout
+    if immutable:
+        admit_mail(head, len(body))
+    commit_file(REF, path, body, "Encrypted inbound mail")
+    replicate_ref(REF)
     return body
 
 def store(digest, body):
@@ -120,17 +200,43 @@ def remote_ref(ref):
     return oid
 
 
+def original_empty_main():
+    # The existing Git-only enrollment creates all required branches
+    # (including gtm-vault) at the same original empty root commit.
+    # An empty *later* commit is never permission to mint another key.
+    main = local_ref("refs/heads/main")
+    if (main is None or main != remote_ref("refs/heads/main")
+            or git("rev-list", "--count", main).stdout.strip() != b"1"
+            or git("ls-tree", "-r", "--name-only", main).stdout.strip()):
+        return None
+    return main
+
+
+def empty_vault_ref(local, remote):
+    return (local is not None and local==remote
+            and not git("ls-tree","-r","--name-only",local).stdout.strip()
+            and local==original_empty_main())
+
+
 def vault_state():
     local, remote = local_ref(VAULT_REF), remote_ref(VAULT_REF)
-    # Remote-only or divergent state is never repaired by an implicit overwrite.
     if remote is not None and remote != local:
-        raise ValueError("Vault replicas differ")
+        # Only a single valid, unacknowledged first vault commit on top
+        # of the exact common empty genesis can be retried. Never accept
+        # remote-only, different content, a later parent, or divergence.
+        if (local is None or remote!=original_empty_main()
+                or git("rev-list","--parents","-n","1",local).stdout.split()
+                   !=[local.encode(),remote.encode()]
+                or git("ls-tree","-r","--name-only",local).stdout!=b"vault.enc\n"
+                or not git("ls-tree","-r",local,"--","vault.enc").stdout.startswith(b"100644 blob ")):
+            raise ValueError("Vault replicas differ")
+        valid_vault(git("show",local+":vault.enc").stdout)
     return local, remote
 
 
 def read_vault():
     local, remote = vault_state()
-    if local is None: raise VaultMissing()
+    if local is None or empty_vault_ref(local,remote): raise VaultMissing()
     body = git("show", local + ":vault.enc").stdout
     return vault_response(body, local == remote)
 
@@ -141,15 +247,15 @@ def store_vault(payload):
         raise ValueError("Invalid encrypted vault request")
     body = valid_vault(base64.b64decode(parsed["ciphertext"], validate=True))
     local, remote = vault_state()
-    if local is None:
-        # Only bootstrap a genuinely empty development tenant. A legacy account
-        # with historical files (even if now deleted) must not get a new key.
-        main = local_ref("refs/heads/main")
-        if (main is None or main != remote_ref("refs/heads/main")
-                or git("rev-list", "--count", main).stdout.strip() != b"1"
-                or git("ls-tree", "-r", "--name-only", main).stdout.strip()):
+    if local is None or empty_vault_ref(local,remote):
+        # Both the legacy missing branch and the signed account's
+        # precreated branch must be genuinely empty, with the original
+        # dual main. Pin the exact parent through the write CAS.
+        main=original_empty_main()
+        if main is None or (local is not None and local!=main):
             raise VaultConflict()
-        commit_file(VAULT_REF, "vault.enc", body, "Create encrypted recovery vault", create_only=True)
+        commit_file(VAULT_REF,"vault.enc",body,"Create encrypted recovery vault",
+                    create_only=local is None,expected_parent=local)
         local = local_ref(VAULT_REF)
     elif not hmac.compare_digest(git("show", local + ":vault.enc").stdout, body):
         raise VaultConflict()
@@ -171,16 +277,25 @@ def settings(body):
     if len(set(recipients)) < 2 or not all(r.startswith("age1") for r in recipients):
         raise ValueError("Independent age recovery recipients required")
     fingerprint = hashlib.sha256(body + b'\x00' + ','.join(sorted(recipients)).encode()).hexdigest()
-    marker = ROOT / "mail-settings.sha256"
-    if marker.exists() and marker.read_text() == fingerprint:
-        git("push", "origin", REF + ":" + REF)
-        return
+    marker = RUNTIME / "mail-settings.sha256"
+    head = local_ref(REF)
+    existing = git("rev-parse", "--verify", head + ":.gtmd/settings.json.age",
+                   check=False) if head else None
+    if existing is not None and existing.returncode == 0:
+        blob = existing.stdout.decode().strip()
+        # The local marker is only a cache: it must identify the actual blob
+        # on the branch, and ACK still requires exact dual replication.
+        if marker.exists() and marker.read_text() == fingerprint + ":" + blob:
+            ensure_mail_base()
+            replicate_ref(REF)
+            return
     args = ["age"]
     for r in recipients: args.extend(["-r", r])
     encrypted = subprocess.run(args, input=body, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, check=True, timeout=30).stdout
     store_file(".gtmd/settings.json.age", encrypted, immutable=False)
-    marker.write_text(fingerprint)
+    blob = git("rev-parse", "--verify", REF + ":.gtmd/settings.json.age").stdout.decode().strip()
+    marker.write_text(fingerprint + ":" + blob)
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
@@ -225,7 +340,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 limit = json.loads(body)["quotaBytes"]
                 if type(limit) is not int or not 0 < limit <= 10 * 1024**4:
                     raise ValueError("Invalid quota")
-                with tempfile.NamedTemporaryFile(dir=ROOT, mode="w", delete=False) as tmp:
+                with tempfile.NamedTemporaryFile(dir=RUNTIME, mode="w", delete=False) as tmp:
                     tmp.write(str(limit))
                     tmp_path = tmp.name
                 os.replace(tmp_path, QUOTA)
@@ -248,8 +363,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except VaultConflict:
             self.send_error(409); return
         except QuotaExceeded:
+            print("mail admission blocked: queue_or_disk_reserve", file=sys.stderr, flush=True)
             self.send_error(507); return
         except RateExceeded:
+            print("mail admission blocked: daily_rate", file=sys.stderr, flush=True)
             self.send_error(429); return
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             # Log only the operation and exit status, never SMTP content,

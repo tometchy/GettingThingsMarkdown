@@ -7,7 +7,7 @@ Reuses the existing replica attestation and anchor transaction.
 import secrets
 
 from recovery_crypto import digest, sign, verify
-from recovery_witness import require, ROLES
+from recovery_witness import require, ROLES, advance_account_watermark
 from provider_migration import snapshot, EVIDENCE_AGE
 
 TTL=3600
@@ -72,6 +72,8 @@ def finalize(w,tenant,envelope,sync,history,*,apply=False,expected_refs_digest=N
         from retention_protection import record_anchor
         import copy
         proposed=copy.deepcopy(s)
+        # Both signed scan payloads are already authenticated by w.evidence.
+        advance_account_watermark(w, proposed, a, sync["payload"], history["payload"])
         record_anchor(proposed,a,generation,now)
         record={"schema":1,"kind":"generation","tenant":tenant,"generation":generation,
                 "previousDigest":s["anchorDigest"],"refsDigest":digest(a),"committedUnix":now}

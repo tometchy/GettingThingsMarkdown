@@ -40,6 +40,10 @@ def bound_mounts(api, cfg, node_name, root):
     ns_path = "/api/v1/namespaces/" + cfg["tenant"]
     _, annotations = namespace_state(api.get(ns_path), cfg)
     require(MARKER not in annotations, "namespace_already_frozen")
+    account = "gtmd.io/account-bootstrap-alias" in annotations
+    if account:
+        require(all("pvUid" in v for v in cfg["volumes"].values()),
+                "account_requires_pinned_pv_slots")
     node = api.get("/api/v1/nodes/" + node_name)
     m = node["metadata"]
     require(m.get("name") == node_name and m.get("uid") == cfg["identity"]["nodeUid"]
@@ -86,12 +90,26 @@ def bound_mounts(api, cfg, node_name, root):
                 and vs.get("accessModes") == ["ReadWriteOnce"]
                 and vs.get("storageClassName") == cs.get("storageClassName"),
                 "pv_binding_mismatch")
+        entry = cfg["volumes"][uid]
         expected = root / uid
+        if "pvUid" in entry:
+            expected = Path(entry["mount"])
+            require(vm["uid"] == entry["pvUid"] and root in expected.parents
+                    and expected.is_dir() and expected.resolve(strict=True) == expected,
+                    "pinned_pv_slot_mismatch")
+        if account:
+            ca = cm.get("annotations", {})
+            require(ca.get("gtmd.io/account-bootstrap-alias") == annotations["gtmd.io/account-bootstrap-alias"]
+                    and ca.get("gtmd.io/target-pv-uid") == entry["pvUid"],
+                    "account_claim_slot_mismatch")
         require(vs.get("local", {}).get("path") == str(expected)
                 and vs.get("nodeAffinity", {}).get("required", {}).get("nodeSelectorTerms") ==
                     [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
                                             "values": [hostname]}]}],
                 "pv_path_or_node_affinity_mismatch")
+        require(all(other != expected and other not in expected.parents
+                    and expected not in other.parents for other in mounts.values()),
+                "overlapping_pv_slots")
         mounts[uid] = expected
         pv_uids.add(vm["uid"])
     require(set(mounts) == set(cfg["identity"]["pvcUids"]), "incomplete_pvc_binding")

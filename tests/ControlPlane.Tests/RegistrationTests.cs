@@ -44,8 +44,20 @@ public sealed class RegistrationTests
             Assert.True((result.Account.TrialUntilUtc - DateTimeOffset.UtcNow).TotalDays > minimumDays - 1);
 
             var duplicate = await client.PostAsJsonAsync("/api/auth/register",
-                new { email = "FIRST@example.com", password = "a long and safe password", plan = "plus" });
+                new { email = "first@EXAMPLE.COM", password = "a long and safe password", plan = "plus" });
             Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+            using var distinct = await client.PostAsJsonAsync("/api/auth/register",
+                new { email = "FIRST@example.com", password = "a different safe password", plan = "basic" });
+            Assert.Equal(HttpStatusCode.Created, distinct.StatusCode);
+            var distinctAccount = (await distinct.Content.ReadFromJsonAsync<AuthResponse>())!;
+            Assert.NotEqual(result.Account.Id, distinctAccount.Account.Id);
+            using var canonicalLogin = await client.PostAsJsonAsync("/api/auth/login",
+                new { email = "first@EXAMPLE.COM", password = "a long and safe password" });
+            Assert.Equal(HttpStatusCode.OK, canonicalLogin.StatusCode);
+            Assert.Equal(result.Account.Id, (await canonicalLogin.Content.ReadFromJsonAsync<AuthResponse>())!.Account.Id);
+            using var wrongMailbox = await client.PostAsJsonAsync("/api/auth/login",
+                new { email = "FIRST@example.com", password = "a long and safe password" });
+            Assert.Equal(HttpStatusCode.Unauthorized, wrongMailbox.StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/account")).StatusCode);
 
             client.DefaultRequestHeaders.Authorization =

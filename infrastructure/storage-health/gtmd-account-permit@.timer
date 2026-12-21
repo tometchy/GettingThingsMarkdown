@@ -1,0 +1,11 @@
+[Unit]
+Description=GTMD independent host permit renewal for %i (development)
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=gtmd-account-permit@%i.service
+
+[Install]
+WantedBy=timers.target

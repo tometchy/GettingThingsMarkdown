@@ -13,10 +13,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 import tempfile
 import time
 
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+RETENTION_ROOT = re.compile(r"refs/gtmd/protected/retention-[0-9a-f]{32}\Z")
 DAY = 86400
 CRITICAL = 2 * DAY
 
@@ -25,7 +27,7 @@ class IntegrityError(Exception):
     pass
 
 
-def git(repo, *args, timeout=DAY, capture=False, output=None):
+def git(repo, *args, timeout=DAY, capture=False, output=None, pinned=False, raw=False):
     # Do not inherit repository/index/alternate overrides from callers.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("GIT_") or k in (
@@ -37,7 +39,17 @@ def git(repo, *args, timeout=DAY, capture=False, output=None):
     command = ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
                "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
                "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false"]
-    if repo is not None:
+    if pinned:
+        # The trusted parent enters a held repository FD before dropping
+        # privileges; never canonicalize inaccessible pool ancestors or
+        # honor a container worktree on the host. There is no network use.
+        if Path(repo)!=Path("."):
+            raise IntegrityError("invalid_pinned_repository")
+        env["GIT_COMMON_DIR"]="."
+        command=["git","--git-dir=.","--bare","-c","protocol.allow=never",
+                 "-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false",
+                 "-c","gc.auto=0","-c","maintenance.auto=false"]
+    elif repo is not None:
         command += ["--git-dir", str(Path(repo).resolve())]
     try:
         result = subprocess.run(command + list(args), env=env,
@@ -48,12 +60,12 @@ def git(repo, *args, timeout=DAY, capture=False, output=None):
         # A chained CalledProcessError includes the complete command and
         # can expose private repository paths or transport arguments.
         raise IntegrityError("git_" + args[0] + "_failed") from None
-    return result.stdout.decode("utf-8", errors="strict") if capture else None
+    return (result.stdout if raw else result.stdout.decode("utf-8", errors="strict")) if capture else None
 
 
-def refs(repo, timeout=60):
+def refs(repo, timeout=60, *, pinned=False):
     output = git(repo, "for-each-ref", "--format=%(refname) %(objectname)",
-                 capture=True, timeout=timeout)
+                 capture=True, timeout=timeout,pinned=pinned)
     result = {}
     for line in output.splitlines():
         name, sep, oid = line.partition(" ")
@@ -75,7 +87,7 @@ def complete_repo(repo):
         raise IntegrityError("partial_clone")
 
 
-def scan(repo, expected=None, timeout=DAY):
+def scan(repo, expected=None, timeout=DAY, *, pinned=False):
     """Verify all stored objects and reflogs, not just main or reachable blobs."""
     repo = Path(repo)
     complete_repo(repo)
@@ -85,28 +97,155 @@ def scan(repo, expected=None, timeout=DAY):
         if budget <= 0:
             raise IntegrityError("scan_timeout")
         return budget
-    before = refs(repo, min(60, remaining()))
+    before = refs(repo, min(60, remaining()),pinned=pinned)
     if "refs/heads/main" not in before:
         raise IntegrityError("main_missing")
     if expected is not None and before != expected:
         raise IntegrityError("manifest_mismatch")
     # fsck reads loose and packed objects; don't skip unreachable objects.
     git(repo, "fsck", "--full", "--strict", "--no-dangling", "--no-progress",
-        timeout=remaining())
+        timeout=remaining(),pinned=pinned)
     # Validate every existing index; detect missing/orphan pack pairs too.
     packs = set((repo / "objects/pack").glob("*.pack"))
     indexes = set((repo / "objects/pack").glob("*.idx"))
     if {p.with_suffix(".idx") for p in packs} != indexes:
         raise IntegrityError("pack_index_mismatch")
     for idx in sorted(indexes):
-        git(repo, "verify-pack", str(idx.resolve()), timeout=remaining())
-    after = refs(repo, min(60, remaining()))
+        git(repo, "verify-pack", str(idx) if pinned else str(idx.resolve()), timeout=remaining(),pinned=pinned)
+    after = refs(repo, min(60, remaining()),pinned=pinned)
     if before != after:
         raise IntegrityError("refs_changed_during_scan")
     if packs != set((repo / "objects/pack").glob("*.pack")) or indexes != set((repo / "objects/pack").glob("*.idx")):
         raise IntegrityError("packs_changed_during_scan")
     return {"refs": len(after), "packs": len(packs),
             "durationSeconds": round(time.monotonic() - started, 3)}
+
+
+def retention_roots(value):
+    if (not isinstance(value,dict) or len(value)>64
+            or any(not isinstance(k,str) or not RETENTION_ROOT.fullmatch(k)
+                   or not isinstance(v,str) or not OID.fullmatch(v) for k,v in value.items())):
+        raise IntegrityError("invalid_retention_roots")
+    return value
+
+
+def install_live_retention_root(ref,oid,timeout=25):
+    """Create exactly one witness-reserved root, never overwrite or delete.
+
+    Trusted parent has authenticated the ticket and pinned the role repo.
+    This subprocess runs as the existing data UID in a private bind.
+    """
+    if not isinstance(ref,str) or not isinstance(oid,str):
+        raise IntegrityError("invalid_retention_roots")
+    retention_roots({ref:oid})
+    started=time.monotonic()
+    def remaining():
+        budget=timeout-(time.monotonic()-started)
+        if budget<=0: raise IntegrityError("scan_timeout")
+        return budget
+    dev=Path(".").stat().st_dev
+    for parent in ("refs","refs/gtmd","refs/gtmd/protected"):
+        try:
+            st=Path(parent).lstat()
+        except FileNotFoundError:
+            if parent=="refs": raise IntegrityError("unsafe_retention_path") from None
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_dev!=dev:
+            raise IntegrityError("unsafe_retention_path")
+    for parent in ("objects","objects/info","objects/pack"):
+        st=Path(parent).lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_dev!=dev:
+            raise IntegrityError("external_or_incomplete_object_store")
+    complete_repo(".")
+    for name in ("config","HEAD","packed-refs",ref):
+        if Path(name).is_symlink():
+            raise IntegrityError("unsafe_retention_path")
+    def command(*args,capture=False):
+        return git(".",*args,timeout=remaining(),capture=capture,pinned=True)
+    before=refs(".",remaining(),pinned=True)
+    main=before.get("refs/heads/main")
+    if main is None or len(main)!=len(oid) or command("cat-file","-t",oid,capture=True).strip()!="commit":
+        raise IntegrityError("retention_root_not_commit")
+    command("merge-base","--is-ancestor",oid,main)
+    if command("for-each-ref","--format=%(symref)",ref,capture=True).strip():
+        raise IntegrityError("symbolic_retention_ref")
+    if ref in before:
+        if before[ref]!=oid:
+            raise IntegrityError("retention_ref_conflict")
+    else:
+        command("-c","core.fsync=all","-c","core.fsyncMethod=fsync",
+                "update-ref","--no-deref",ref,oid,"0"*len(oid))
+    if refs(".",remaining(),pinned=True).get(ref)!=oid or command("for-each-ref","--format=%(symref)",ref,capture=True).strip():
+        raise IntegrityError("retention_root_not_installed")
+    return {"ref":ref,"oid":oid,"alreadyPresent":ref in before}
+
+
+def scan_live_append(previous, timeout=25,authorized_roots=None):
+    """Existing full scanner in a role-UID process with a pinned cwd.
+
+    This is a bounded first-epoch review, not a replacement for the
+    long-running integrity scanner. No changes, external object stores,
+    unexpected refs or non-fast-forward branches are accepted. Only new
+    exact witness-reserved retention roots may be introduced.
+    """
+    if not isinstance(previous,dict) or not previous or len(previous)>10000:
+        raise IntegrityError("invalid_manifest")
+    if any(not isinstance(oid,str) or not OID.fullmatch(oid) for oid in previous.values()):
+        raise IntegrityError("invalid_manifest")
+    allowed=retention_roots(authorized_roots if authorized_roots is not None else {})
+    if set(allowed)&set(previous): raise IntegrityError("invalid_retention_roots")
+    started=time.monotonic()
+    def remaining():
+        budget=timeout-(time.monotonic()-started)
+        if budget<=0: raise IntegrityError("scan_timeout")
+        return budget
+    # Do not let a symlinked object store or pack directory reach data
+    # outside this pinned repository. All content checks run unprivileged.
+    for path in (Path("objects"),Path("objects/info"),Path("objects/pack")):
+        if path.is_symlink() or not path.is_dir():
+            raise IntegrityError("external_or_incomplete_object_store")
+    def direct_refs():
+        if git(".","for-each-ref","--format=%(symref)",timeout=remaining(),capture=True,pinned=True).strip():
+            raise IntegrityError("symbolic_ref")
+        return refs(".",min(60,remaining()),pinned=True)
+    current=direct_refs()
+    mutable={"refs/heads/main","refs/heads/gtm-vault","refs/heads/gtm-mail"}
+    added=set(current)-set(previous)
+    if (not set(previous)<=set(current) or not added<=set(allowed)
+            or any(current[k]!=previous[k] for k in set(previous)-mutable)
+            or any(current[k]!=allowed[k] for k in added)):
+        raise IntegrityError("protected_ref_changed")
+    for name in added:
+        oid=current[name]
+        if git(".","cat-file","-t",oid,timeout=remaining(),capture=True,pinned=True).strip()!="commit":
+            raise IntegrityError("retention_root_not_commit")
+        git(".","merge-base","--is-ancestor",oid,current["refs/heads/main"],timeout=remaining(),pinned=True)
+    for name in mutable & set(previous):
+        if current[name]!=previous[name]:
+            git(".","merge-base","--is-ancestor",previous[name],current[name],timeout=remaining(),pinned=True)
+    vault="refs/heads/gtm-vault"
+    if vault in previous and current[vault]!=previous[vault]:
+        # First vault creation only. A later key rotation/change requires
+        # its own reviewed account operation, never ordinary append.
+        old,new=previous[vault],current[vault]
+        if (git(".","ls-tree","-r",old,timeout=remaining(),capture=True,pinned=True)
+                or git(".","rev-list","--parents","-n","1",new,timeout=remaining(),capture=True,pinned=True).split()!=[new,old]):
+            raise IntegrityError("vault_not_initial_creation")
+        item=git(".","ls-tree","-r",new,timeout=remaining(),capture=True,pinned=True).rstrip("\n")
+        meta,sep,path=item.partition("\t")
+        fields=meta.split()
+        if not sep or path!="vault.enc" or len(fields)!=3 or fields[:2]!=["100644","blob"] or not OID.fullmatch(fields[2]):
+            raise IntegrityError("vault_not_initial_creation")
+        obj=fields[2]
+        if git(".","cat-file","-s",obj,timeout=remaining(),capture=True,pinned=True).strip()!="141":
+            raise IntegrityError("vault_not_initial_creation")
+        body=git(".","cat-file","blob",obj,timeout=remaining(),capture=True,pinned=True,raw=True)
+        if len(body)!=141 or not body.startswith(b"GTMV\x01"):
+            raise IntegrityError("vault_not_initial_creation")
+    scan(".",current,remaining(),pinned=True)
+    if direct_refs()!=current:
+        raise IntegrityError("refs_changed_during_scan")
+    return current
 
 
 def load_manifest(path):
@@ -293,6 +432,10 @@ def main():
     p.add_argument("repo")
     p.add_argument("--manifest")
     p.add_argument("--timeout", type=int, default=DAY)
+    p = sub.add_parser("scan-live-append")
+    p.add_argument("--timeout",type=int,default=25)
+    p = sub.add_parser("install-live-retention-root")
+    p.add_argument("--timeout",type=int,default=25)
     p = sub.add_parser("watch")
     p.add_argument("repo")
     p.add_argument("status")
@@ -330,6 +473,20 @@ def main():
                 severity, reason = status_health(args.status)
                 emit(args.role, "watchdog", severity=severity, reason=reason)
                 time.sleep(60)
+        elif args.action in ("scan-live-append","install-live-retention-root"):
+            import sys
+            raw=sys.stdin.buffer.read(4*1024*1024+1)
+            if len(raw)>4*1024*1024: raise IntegrityError("invalid_manifest")
+            value=json.loads(raw)
+            if args.action=="install-live-retention-root":
+                if not isinstance(value,dict) or set(value)!={"ref","oid"}:
+                    raise IntegrityError("invalid_retention_roots")
+                result=install_live_retention_root(value["ref"],value["oid"],args.timeout)
+            elif isinstance(value,dict) and set(value)=={"previous","retentionRoots"}:
+                result=scan_live_append(value["previous"],args.timeout,value["retentionRoots"])
+            else:
+                result=scan_live_append(value,args.timeout)
+            print(json.dumps(result))
         elif args.action == "scan":
             expected = load_manifest(args.manifest) if args.manifest else None
             print(json.dumps(scan(args.repo, expected, args.timeout)))

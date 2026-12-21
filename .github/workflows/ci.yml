@@ -50,8 +50,12 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Install rootless Podman and graphical test prerequisites
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs xvfb xauth xdotool libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
+          # All these packages are from Ubuntu; .NET was installed above.
+          # Do not let an unrelated third-party repository break this step.
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" update -qq
+          sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs xvfb xauth xdotool libice6 libsm6 libx11-6 libxext6 libxrender1 libfontconfig1
           command -v kubectl
           if ! command -v kind; then
             go install sigs.k8s.io/kind@v0.30.0
@@ -94,6 +98,7 @@ jobs:
           python3 tests/integration/authorized-rebuild.py
           python3 tests/integration/worktree-integrity.py
           python3 tests/integration/recovery-witness.py
+          python3 tests/integration/account-admission.py
           python3 tests/integration/retention-protection.py
           python3 tests/integration/witness-api.py
           python3 tests/integration/stage-runner.py
@@ -116,7 +121,10 @@ jobs:
       - name: Verify independent witness watermark fault handling
         run: python3 tests/integration/witness-watermark.py
       - name: Verify real three-member etcd witness quorum
-        run: bash tests/integration/witness-etcd.sh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+          bash tests/integration/witness-etcd.sh
       - name: Test storage-health Prometheus alert rules
         run: |
           docker run --rm -v "$PWD/infrastructure/storage-health:/rules:ro" \
@@ -133,7 +141,9 @@ jobs:
       - name: Install LVM test prerequisites on ephemeral runner
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age iproute2
+          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age iproute2 openssh-server
+      - name: Verify restricted account host SSH sessions on disposable sshd
+        run: sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/account-ssh.py
       - name: Verify per-PVC isolation on real loop-backed Linux device mapper
         run: sudo --preserve-env=GITHUB_ACTIONS python3 tests/integration/local-lvm-fence-real.py
       - name: Recover actual native Syncthing after SIGKILL via signed staging on two LVs
@@ -298,16 +308,30 @@ jobs:
           done
   storage-controller-kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Native account E2E retains the real 10-minute SMTP cooldown and now
+    # verifies both startup records, immutable runtime projection and permits.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Build only the storage controller
         run: docker build -f server/storage-controller/Dockerfile -t gtm/storage-controller:ci .
+      - name: Prepare disposable role-local mount propagation roots
+        run: |
+          sudo install -d -m 0755 /var/lib/gtmd /var/lib/gtmd/writer-trust
+          for role in sync history; do
+            path="/run/gtmd-account-e2e/$role"
+            sudo install -d -m 0700 "$path"
+            sudo mount --bind "$path" "$path"
+            # A self-bind of a shared source may inherit its peer group.
+            # Detach first, then create a new group for this exact role.
+            sudo mount --make-rprivate "$path"
+            sudo mount --make-shared "$path"
+          done
       - uses: helm/kind-action@v1.14.0
         id: kind_ready
         with:
           cluster_name: gtm
-          config: infrastructure/kind/config.yaml
+          config: tests/integration/account-kind.yaml
       - uses: azure/setup-helm@v4.3.0
         id: helm_ready
         with:
@@ -328,6 +352,17 @@ jobs:
       - name: Verify native static repair allocation against real Kubernetes
         if: ${{ !cancelled() && steps.kind_ready.outcome == 'success' && steps.helm_ready.outcome == 'success' && steps.controller_ready.outcome == 'success' }}
         run: python3 tests/integration/repair-allocator-kind.py
+      - name: Verify native final account allocation and bootstrap admission
+        if: ${{ !cancelled() && steps.kind_ready.outcome == 'success' && steps.helm_ready.outcome == 'success' && steps.controller_ready.outcome == 'success' }}
+        run: python3 tests/integration/account-allocator-kind.py
+      - name: Real public HTTP account recovery on two native pre-writer replicas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lvm2 e2fsprogs age openssh-server podman
+          sudo podman build -f server/history/Dockerfile -t gtm/history:account-e2e .
+          sudo podman build -f server/sync/Dockerfile -t gtm/sync:account-e2e .
+          docker build --target api-runtime -f src/ControlPlane/Dockerfile -t gtm/controlplane:account-e2e .
+          bash tests/integration/witness-etcd.sh --account-http-e2e
   infrastructure:
     runs-on: ubuntu-latest
     steps:
@@ -372,6 +407,23 @@ jobs:
             --set storageController.managedClasses[0]=ci-local > /tmp/storage-controller-write.yaml
           grep -q -- '--reserve-available' /tmp/storage-controller-write.yaml
           grep -q 'kind: ValidatingAdmissionPolicyBinding' /tmp/storage-controller-write.yaml
+      - name: Validate explicit gated account admission and image pins
+        run: |
+          chart=infrastructure/helm/gtm-controlplane
+          helm template gtm "$chart" --show-only templates/account-allocator.yaml \
+            --set accountAllocator.enabled=true --set accountAllocator.storageClass=ci-local > /tmp/gtm-account-closed.yaml
+          ! grep -q 'name: gtmd-account-gated-' /tmp/gtm-account-closed.yaml
+          ! helm template gtm "$chart" --set accountAllocator.enabled=true \
+            --set accountAllocator.storageClass=ci-local --set accountAllocator.writerAdmission.enabled=true
+          pin=$(printf '%064d' 1)
+          helm template gtm "$chart" --show-only templates/account-allocator.yaml \
+            --set accountAllocator.enabled=true --set accountAllocator.storageClass=ci-local \
+            --set accountAllocator.writerAdmission.enabled=true \
+            --set-string "accountAllocator.writerAdmission.syncImage=gtm/sync@sha256:$pin" \
+            --set-string "accountAllocator.writerAdmission.historyImage=gtm/history@sha256:$pin" > /tmp/gtm-account-gated.yaml
+          grep -q 'name: gtmd-account-gated-sync' /tmp/gtm-account-gated.yaml
+          grep -q 'name: gtmd-account-gated-history' /tmp/gtm-account-gated.yaml
+          grep -q 'parameterNotFoundAction: Deny' /tmp/gtm-account-gated.yaml
       - name: Validate optional writer freeze admission policy
         run: |
           helm template gtm infrastructure/helm/gtm-controlplane > /tmp/gtm-no-writer-fence.yaml

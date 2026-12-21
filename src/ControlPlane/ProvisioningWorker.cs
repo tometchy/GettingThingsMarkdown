@@ -24,7 +24,7 @@ public sealed class ProvisioningWorker(
         {
             try { await ReconcileOnceAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { logger.LogError(ex, "Tenant reconciler failed. Retrying."); }
+            catch (Exception ex) { logger.LogError("Tenant reconciler failed: {Reason}. Retrying.", ex.GetType().Name); }
             await Task.Delay(TimeSpan.FromSeconds(20), stoppingToken);
         }
     }
@@ -33,115 +33,69 @@ public sealed class ProvisioningWorker(
     {
         using var scope = scopes.CreateScope();
         var accounts = scope.ServiceProvider.GetRequiredService<AppDb>();
-        var stateDb = scope.ServiceProvider.GetRequiredService<ProvisioningDb>();
         using var kube = new KubeApi();
         foreach (var account in await accounts.Accounts.AsNoTracking().ToListAsync(ct))
         {
-            // Reject free-trial abuse: no cloud resources before confirming ownership.
+            // No allocation before confirming email ownership. Native
+            // resources themselves are the idempotent provisioning projection.
             if (account.EmailVerifiedUtc is null) continue;
-            var state = await stateDb.Tenants.FindAsync([account.Id], ct);
-            if (state is null)
-            {
-                state = new TenantState
-                {
-                    AccountId = account.Id, Namespace = TenantNames.Namespace(account.Id),
-                    Status = "Pending", UpdatedUtc = DateTimeOffset.UtcNow
-                };
-                stateDb.Tenants.Add(state);
-                await stateDb.SaveChangesAsync(ct);
-            }
+            var ns = TenantNames.Namespace(account.Id);
             try
             {
-                // The trial state only determines eligibility to provision. Data is never
-                // deleted on expiration. Storage enforcement is an independent future gate.
-                bool allowed = PlanCatalog.View(account, DateTimeOffset.UtcNow).CanWrite;
+                var now = DateTimeOffset.UtcNow;
+                bool allowed = PlanCatalog.View(account, now).CanWrite;
+                bool syncReady = await kube.StatefulSetReadyAsync(ns, "sync", ct);
                 if (!allowed)
                 {
-                    if (state.Status == "Ready")
+                    if (syncReady)
                     {
-                        var creds = await kube.SecretAsync(state.Namespace, "gtm-credentials", ct);
-                        if (creds is null)
-                            throw new InvalidOperationException("Cannot suspend: missing Syncthing credentials.");
-                        using var syncService = new SyncthingTenantApi(state.Namespace, creds["sync-api-key"]);
-                        await syncService.SetFolderPausedAsync(true, ct);
-                        state.Status = "Suspended";
+                        var creds = await kube.SecretAsync(ns, "gtm-credentials", ct)
+                            ?? throw new InvalidOperationException("tenant_credentials_missing");
+                        using var sync = new SyncthingTenantApi(ns, creds["sync-api-key"]);
+                        await sync.SetFolderPausedAsync(true, ct);
                     }
-                    else if (state.Status == "Pending") state.Status = "Expired";
+                    // Expiry never deletes resources or history.
+                    _lastCapacityCheck.Remove(account.Id);
+                    _lastUsageCheck.Remove(account.Id);
                     continue;
                 }
-                if (state.Status == "Ready")
+
+                bool ready = syncReady && await kube.StatefulSetReadyAsync(ns, "history", ct);
+                if (!ready || !_lastCapacityCheck.TryGetValue(account.Id, out var checkedAt)
+                    || now - checkedAt > TimeSpan.FromMinutes(10))
                 {
-                    var now = DateTimeOffset.UtcNow;
-                    if (!_lastCapacityCheck.TryGetValue(account.Id, out var checkedAt) ||
-                        now - checkedAt > TimeSpan.FromMinutes(10))
-                    {
-                        await EnsureTenantAsync(kube, state.Namespace, account, ct);
-                        await ExpandExistingVolumesAsync(kube, account, ct);
-                        _lastCapacityCheck[account.Id] = now;
-                    }
-                    if (!_lastUsageCheck.TryGetValue(account.Id, out var measured) ||
-                        now - measured > TimeSpan.FromMinutes(1))
-                    {
-                        var creds = await kube.SecretAsync(state.Namespace, "gtm-credentials", ct)
-                            ?? throw new InvalidOperationException("Missing storage credentials.");
-                        using var storage = new TenantStorage(state.Namespace, creds["sync-api-key"]);
-                        using var sync = new SyncthingTenantApi(state.Namespace, creds["sync-api-key"]);
-                        try
-                        {
-                            await storage.SetQuotaAsync(PlanCatalog.EffectiveQuotaBytes(account, now), ct);
-                            var usage = await storage.UsageAsync(ct);
-                            if (usage.Blocked)
-                                logger.LogWarning("Tenant storage limit reached for {Namespace}; no folder-wide pause", state.Namespace);
-                        }
-                        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
-                        {
-                            logger.LogWarning("Tenant storage meter unavailable for {Namespace}; filesystem capacity remains the safety boundary", state.Namespace);
-                        }
-                        // Unpause accounts paused by the previous quota policy.
-                        // Expired subscriptions never reach this code.
-                        await sync.ConfigureStoragePolicyAsync(
-                            await IsolatedLiveVolumeAsync(kube, state.Namespace, ct), ct);
-                        _lastUsageCheck[account.Id] = now;
-                    }
-                    continue;
+                    await EnsureTenantAsync(kube, ns, account, ct);
+                    await ExpandExistingVolumesAsync(kube, account, ct);
+                    _lastCapacityCheck[account.Id] = now;
                 }
-                bool resuming = state.Status == "Suspended";
-                state.Status = "Provisioning";
-                await EnsureTenantAsync(kube, state.Namespace, account, ct);
-                bool ready = await kube.StatefulSetReadyAsync(state.Namespace, "sync", ct) &&
-                             await kube.StatefulSetReadyAsync(state.Namespace, "history", ct);
-                if (ready)
+                if (!ready) continue;
+                if (!_lastUsageCheck.TryGetValue(account.Id, out var measured)
+                    || now - measured > TimeSpan.FromMinutes(1))
                 {
-                    var secret = await kube.SecretAsync(state.Namespace, "gtm-credentials", ct);
-                    if (secret is null) throw new InvalidOperationException("Missing tenant credentials.");
-                    using var sync = new SyncthingTenantApi(state.Namespace, secret["sync-api-key"]);
-                    if (resuming)
+                    var creds = await kube.SecretAsync(ns, "gtm-credentials", ct)
+                        ?? throw new InvalidOperationException("tenant_credentials_missing");
+                    using var storage = new TenantStorage(ns, creds["sync-api-key"]);
+                    using var sync = new SyncthingTenantApi(ns, creds["sync-api-key"]);
+                    try
                     {
-                        using var storage = new TenantStorage(state.Namespace, secret["sync-api-key"]);
-                        try { await storage.SetQuotaAsync(PlanCatalog.EffectiveQuotaBytes(account, DateTimeOffset.UtcNow), ct); }
-                        catch (HttpRequestException) { logger.LogWarning("Quota update pending for {Namespace}", state.Namespace); }
-                        await sync.ConfigureStoragePolicyAsync(await IsolatedLiveVolumeAsync(kube, state.Namespace, ct), ct);
+                        await storage.SetQuotaAsync(PlanCatalog.EffectiveQuotaBytes(account, now), ct);
+                        var usage = await storage.UsageAsync(ct);
+                        if (usage.Blocked)
+                            logger.LogWarning("Tenant storage limit reached for {Namespace}; no folder-wide pause", ns);
                     }
-                    var serverId = await sync.DeviceIdAsync(ct);
-                    if (await GiteaTenantApi.RepositoryReadyAsync(state.Namespace,
-                        await kube.SecretAsync(state.Namespace, "history-ca", ct), secret["reader-pass"], ct))
+                    catch (Exception ex) when (!ct.IsCancellationRequested &&
+                        ex is (HttpRequestException or TaskCanceledException or InvalidOperationException))
                     {
-                        state.ServerDeviceId = serverId;
-                        state.Status = "Ready";
+                        logger.LogWarning("Tenant storage meter unavailable for {Namespace}; filesystem capacity remains the safety boundary", ns);
                     }
+                    await sync.ConfigureStoragePolicyAsync(await IsolatedLiveVolumeAsync(kube, ns, ct), ct);
+                    _lastUsageCheck[account.Id] = now;
                 }
-                state.LastError = null;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Provisioning failed for tenant {Namespace}", state.Namespace);
-                state.Status = "Failed";
-                state.LastError = ex.GetType().Name + ": " + ex.Message[..Math.Min(ex.Message.Length, 240)];
-            }
-            finally
-            {
-                state.UpdatedUtc = DateTimeOffset.UtcNow;
-                await stateDb.SaveChangesAsync(ct);
+                logger.LogWarning("Provisioning failed for {Namespace}: {Reason}", ns, ex.GetType().Name);
             }
         }
     }

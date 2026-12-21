@@ -1,0 +1,24 @@
+# Disposable CI only: propagate each native role pool to exactly one kind node.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: gtm
+nodes:
+  - role: control-plane
+  - role: worker
+    extraMounts:
+      # Public signed trust records only; no role or witness private keys.
+      - hostPath: /var/lib/gtmd/writer-trust
+        containerPath: /var/lib/gtmd/writer-trust
+        readOnly: true
+      - hostPath: /run/gtmd-account-e2e/sync
+        containerPath: /run/gtmd-account-e2e/sync
+        propagation: HostToContainer
+  - role: worker
+    extraMounts:
+      # Public signed trust records only; no role or witness private keys.
+      - hostPath: /var/lib/gtmd/writer-trust
+        containerPath: /var/lib/gtmd/writer-trust
+        readOnly: true
+      - hostPath: /run/gtmd-account-e2e/history
+        containerPath: /run/gtmd-account-e2e/history
+        propagation: HostToContainer

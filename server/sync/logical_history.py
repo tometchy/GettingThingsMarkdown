@@ -17,15 +17,27 @@ MAIN = "refs/heads/main"
 
 
 class Meter:
-    def __init__(self, git_dir, timeout):
+    def __init__(self, git_dir, timeout, *, pinned=False):
         self.root = Path(git_dir).resolve(strict=True)
+        self.pinned=pinned
+        if pinned and Path(git_dir)!=Path("."):
+            raise ValueError("Pinned history must use the current directory")
         self.deadline = time.monotonic()+timeout
         # No caller-controlled alternate/object directory, worktree or
         # replacement refs; no lazy fetch while reporting usage.
         self.env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(GIT_DIR=str(self.root),GIT_NO_REPLACE_OBJECTS="1",
                         GIT_NO_LAZY_FETCH="1",GIT_CONFIG_NOSYSTEM="1",
-                        GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0")
+                        GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0",
+                        GIT_OPTIONAL_LOCKS="0")
+        if pinned:
+            self.env.update(GIT_DIR=".",GIT_COMMON_DIR=".")
+            # Same local-store requirement as the independently pinned
+            # full integrity scanner: a symlink is not a native copy.
+            for name in ("objects","objects/info","objects/pack"):
+                path=self.root/name
+                if path.is_symlink() or not path.is_dir():
+                    raise ValueError("External or incomplete Git history")
         if any((self.root/name).exists() for name in (
                 "objects/info/alternates","objects/info/http-alternates","info/grafts","shallow")):
             raise ValueError("External or incomplete Git history")
@@ -38,8 +50,10 @@ class Meter:
         remaining=self.deadline-time.monotonic()
         if remaining<=0:
             raise TimeoutError("Logical history measurement timed out")
-        return subprocess.run(["git","-c","protocol.allow=never","-c","gc.auto=0",
-                               "-c","maintenance.auto=false",*args],env=self.env,check=True,
+        command=["git",*(["--git-dir=.","--bare"] if self.pinned else []),
+                 "-c","protocol.allow=never","-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false",
+                 "-c","gc.auto=0","-c","maintenance.auto=false",*args]
+        return subprocess.run(command,env=self.env,check=True,
                               timeout=remaining,stderr=subprocess.DEVNULL,**kwargs)
 
     def roots(self):
@@ -103,6 +117,34 @@ def measure(git_dir,timeout=120):
     roots=meter.roots()
     result=meter.count(roots)
     meter.unchanged(roots)
+    return result
+
+
+def measure_anchored(expected,timeout=25):
+    """Measure the exact authenticated main/protected roots, not live main.
+
+    The caller authenticated the full manifest and supplied a private
+    read-only bind of the original role repo as cwd. An unanchored local
+    append may exist; report only the signed generation. No quota admission,
+    deletion or unverified current usage is claimed.
+    """
+    if not isinstance(expected,dict) or not expected or len(expected)>10000:
+        raise ValueError("Invalid history manifest")
+    roots={}
+    for name,oid in sorted(expected.items()):
+        if not isinstance(name,str) or not isinstance(oid,str) or not OID.fullmatch(oid.encode("ascii")):
+            raise ValueError("Invalid history manifest")
+        if name==MAIN or name.startswith(PROTECTED):
+            roots[name]=oid.encode("ascii")
+    if MAIN not in roots or len({len(v) for v in roots.values()})!=1:
+        raise ValueError("Invalid history manifest")
+    meter=Meter(".",timeout,pinned=True)
+    observed=meter.roots()
+    if any(observed.get(name)!=oid for name,oid in roots.items() if name!=MAIN):
+        raise ValueError("Protected root changed")
+    meter.git("merge-base","--is-ancestor",roots[MAIN].decode(),observed[MAIN].decode())
+    result=meter.count(roots)
+    meter.unchanged(observed)
     return result
 
 

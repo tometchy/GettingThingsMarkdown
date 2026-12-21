@@ -33,8 +33,8 @@ def validate(w,tenant,s,p):
             and all(p.get(k)==v for k,v in current.items()),"frozen_migration_plan_stale")
     role=p["role"]
     other="history" if role=="sync" else "sync"
-    require(p["oldCloud"]==w.cfg[tenant][role]["cloud"]
-            and p["survivingCloud"]==w.cfg[tenant][other]["cloud"],
+    require(p["oldCloud"]==w.trust(tenant, s)[role]["cloud"]
+            and p["survivingCloud"]==w.trust(tenant, s)[other]["cloud"],
             "migration_source_changed")
     check_target(w,tenant,s,role,p["target"])
     freeze=s["writerFence"]["freeze"]
@@ -55,12 +55,13 @@ def commit(w,tenant,envelope,old_sync,old_history,candidate,new_cfg,*,apply=Fals
     p=inspect(envelope,w.key,w.now(),private=True)
     with w.transaction(tenant) as s:
         validate(w,tenant,s,p)
+        require(s.get("accountEnrollment") is None, "dynamic_account_trust_handoff_not_supported")
         role,target=p["role"],p["target"]
         other="history" if role=="sync" else "sync"
         require(set(new_cfg)==set(w.cfg) and all(new_cfg[t]==w.cfg[t] for t in w.cfg if t!=tenant),
                 "migration_unrelated_tenant_config_changed")
         require(set(new_cfg[tenant])==set(ROLES)
-                and new_cfg[tenant][other]==w.cfg[tenant][other],
+                and new_cfg[tenant][other]==w.trust(tenant, s)[other],
                 "migration_surviving_replica_changed")
         entry=new_cfg[tenant][role]
         require(entry["cloud"]==target["cloud"] and entry["sourceUrl"]==target["sourceUrl"]

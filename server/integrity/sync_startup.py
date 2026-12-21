@@ -89,7 +89,7 @@ def check_identity(home,cfg):
     verify_device(home,cfg)
 
 
-def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/mountinfo"):
+def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/mountinfo",runtime_data=None):
     root,trust=Path(root),Path(trust)
     started=time.monotonic()
     def remaining():
@@ -121,6 +121,14 @@ def preflight(root,trust,tenant,identity,*,timeout=86400,mountinfo="/proc/self/m
         reject_nested(root,entries,allowed=(str(root/"files"),))
         for name in ("git","syncthing"):
             local_tree(root,root/name,reason="startup_state_path_mismatch")
+        if runtime_data is not None:
+            runtime=root/".gtmd-runtime"
+            require(runtime_data==str(runtime),"startup_runtime_directory_invalid")
+            local_tree(root,runtime,reason="startup_runtime_directory_invalid")
+            st=runtime.stat()
+            require(root.stat().st_uid==0 and not root.stat().st_mode&0o022
+                    and st.st_uid==st.st_gid==1000 and stat.S_IMODE(st.st_mode)==0o700,
+                    "startup_runtime_directory_invalid")
         return data_mount,files_mount
     check_permit()
     observed=check_paths(entries)
@@ -158,7 +166,8 @@ def main():
                   "nodeUid":os.environ["GTM_FENCE_NODE_UID"],
                   "pvcUids":sorted(os.environ["GTM_FENCE_PVC_UIDS"].split(","))}
         print(json.dumps(preflight("/data","/run/gtmd-writer-fence",
-                                   os.environ["GTM_FENCE_TENANT"],identity)),flush=True)
+                                   os.environ["GTM_FENCE_TENANT"],identity,
+                                   runtime_data=os.environ.get("GTM_RUNTIME_DATA_ROOT"))),flush=True)
     except (RecoveryError,IntegrityError,OSError,ValueError,KeyError,TypeError,AttributeError,ET.ParseError) as exc:
         print(json.dumps({"event":"gtmd_sync_startup","state":"blocked",
                           "reason":str(exc) if isinstance(exc,(RecoveryError,IntegrityError)) else type(exc).__name__}),
